@@ -296,6 +296,8 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    border-radius: var(--window-corner-radius, 0px);
+    background-clip: padding-box;
   }
 
   .guide-header {
