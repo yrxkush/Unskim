@@ -1327,7 +1327,9 @@ async fn open_indexed_file(
             if let Some(bytes) = &current_bytes {
                 let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(bytes));
             }
-            let _ = db.set_raw_setting("last_indexed_file_id", &file_id.to_string());
+            if should_mark_read {
+                let _ = db.set_raw_setting("last_indexed_file_id", &file_id.to_string());
+            }
             let baseline = if computed_diff.is_some() || (previous.is_none() && !should_mark_read) {
                 previous
             } else {
@@ -1344,14 +1346,16 @@ async fn open_indexed_file(
             }
         }
 
-        if let Ok(mut active_idx) = state.active_indexed_file.lock() {
-            *active_idx = Some(file_id);
+        if should_mark_read {
+            if let Ok(mut active_idx) = state.active_indexed_file.lock() {
+                *active_idx = Some(file_id);
+            }
+            activate_single_watch(
+                &app,
+                FileId(opened.document.file_id),
+                &opened.canonical_path,
+            )?;
         }
-        activate_single_watch(
-            &app,
-            FileId(opened.document.file_id),
-            &opened.canonical_path,
-        )?;
         if should_mark_read || diff.is_some() {
             let _ = app.emit("inbox-updated", ());
             sync_dock_badge(&app);
@@ -1560,6 +1564,16 @@ async fn copy_path(app: AppHandle, file_id: i64) -> Result<(), String> {
                 .map_err(|err| format!("Could not look up file: {err}"))?
                 .ok_or_else(|| "File is no longer indexed. Refresh the list.".to_string())?
         };
+        let meta = match std::fs::symlink_metadata(&target.canonical_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err("File is missing on disk.".to_string());
+            }
+            Err(err) => return Err(format!("Could not access file: {err}")),
+        };
+        if meta.file_type().is_symlink() {
+            return Err("Cannot copy path for a symlinked file.".to_string());
+        }
         let (canon_path, _file, _meta) =
             open_contained_regular_file(&target.canonical_path, Some(&target.project_root), true)
                 .map_err(|err| format!("Cannot copy path: {err}"))?;
@@ -2875,6 +2889,7 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         &[
             &MenuItem::with_id(app, "open-guide", "Open Guide", true, None::<&str>)?,
+            #[cfg(not(target_os = "macos"))]
             &PredefinedMenuItem::separator(app)?,
             #[cfg(not(target_os = "macos"))]
             &PredefinedMenuItem::about(app, None, Some(about_metadata.clone()))?,
@@ -2896,6 +2911,7 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                     &PredefinedMenuItem::separator(app)?,
                     &PredefinedMenuItem::hide(app, None)?,
                     &PredefinedMenuItem::hide_others(app, None)?,
+                    &PredefinedMenuItem::show_all(app, None)?,
                     &PredefinedMenuItem::separator(app)?,
                     &PredefinedMenuItem::quit(app, None)?,
                 ],

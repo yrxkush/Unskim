@@ -1500,12 +1500,12 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
 
 fn sort_file_rows(rows: &mut [FileRow], sort_by: &str) {
     if sort_by == "name" {
-        rows.sort_by(|a, b| {
-            a.file_name
-                .to_lowercase()
-                .cmp(&b.file_name.to_lowercase())
-                .then_with(|| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()))
-                .then_with(|| a.id.cmp(&b.id))
+        rows.sort_by_cached_key(|row| {
+            (
+                row.file_name.to_lowercase(),
+                row.rel_path.to_lowercase(),
+                row.id,
+            )
         });
     }
 }
