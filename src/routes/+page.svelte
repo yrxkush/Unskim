@@ -5,6 +5,9 @@
   import ALargeSmall from "@lucide/svelte/icons/a-large-small";
   import Bell from "@lucide/svelte/icons/bell";
   import BellOff from "@lucide/svelte/icons/bell-off";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
   import Files from "@lucide/svelte/icons/files";
   import Folder from "@lucide/svelte/icons/folder";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
@@ -19,9 +22,11 @@
   import VirtualList from "$lib/VirtualList.svelte";
   import type {
     AppSettings,
+    DocumentDiff,
     FileEventPayload,
     FileRow,
     IndexedOpenResult,
+    IndexedReloadResult,
     PendingStartup,
     ProjectSummary,
     ReloadResult,
@@ -68,6 +73,9 @@
   let activeFileMeta = $state<{ projectName: string; relPath: string } | null>(
     null,
   );
+  let activeDiff = $state<DocumentDiff | null>(null);
+  let showDiff = $state(false);
+  let activeHunk = $state(0);
   let errorMsg = $state<string | null>(null);
   let fileMissing = $state(false);
   let loading = $state(false);
@@ -588,6 +596,51 @@
     }
   }
 
+  async function toggleDiffView(): Promise<void> {
+    if (!activeDiff && activeIndexedFileId !== null) {
+      try {
+        activeDiff = await invoke<DocumentDiff | null>("get_indexed_diff", {
+          fileId: activeIndexedFileId,
+        });
+      } catch (err) {
+        errorMsg = String(err);
+        return;
+      }
+    }
+    if (!activeDiff || activeDiff.hunkCount === 0) return;
+    showDiff = !showDiff;
+    if (showDiff) {
+      activeHunk = 0;
+      await scrollToHunk(0);
+    }
+  }
+
+  async function jumpHunk(delta: 1 | -1): Promise<void> {
+    if (!activeDiff || activeDiff.hunkCount === 0) return;
+    if (!showDiff) {
+      showDiff = true;
+      activeHunk = delta === 1 ? 0 : activeDiff.hunkCount - 1;
+    } else {
+      activeHunk =
+        (activeHunk + delta + activeDiff.hunkCount) % activeDiff.hunkCount;
+    }
+    await scrollToHunk(activeHunk);
+  }
+
+  async function scrollToHunk(hunkIndex: number): Promise<void> {
+    await tick();
+    const target = readerPaneEl?.querySelector<HTMLElement>(
+      `[data-hunk-start="${hunkIndex}"]`,
+    );
+    target?.scrollIntoView({ block: "center" });
+  }
+
+  function isFirstLineOfHunk(diff: DocumentDiff, idx: number): boolean {
+    const hunk = diff.lines[idx]?.hunkIndex;
+    if (hunk === null) return false;
+    return idx === 0 || diff.lines[idx - 1]?.hunkIndex !== hunk;
+  }
+
   async function openIndexedFile(fileId: number, index?: number): Promise<void> {
     if (typeof index === "number") selectedIndex = index;
     const row = visibleFiles.find((f) => f.id === fileId) ?? null;
@@ -601,7 +654,13 @@
       activeFileMeta = row
         ? { projectName: row.projectName, relPath: row.relPath }
         : null;
+      activeDiff = result.diff;
+      showDiff = !!(result.diff && result.diff.hunkCount > 0);
+      activeHunk = 0;
       await applyDocument(result.document, false);
+      if (showDiff) {
+        await scrollToHunk(0);
+      }
       await refreshLists();
     } catch (err) {
       errorMsg = String(err);
@@ -617,6 +676,9 @@
       const next = await invoke<RenderedDocument>("get_document", { fileId });
       activeIndexedFileId = null;
       activeFileMeta = null;
+      activeDiff = null;
+      showDiff = false;
+      activeHunk = 0;
       await applyDocument(next, false);
     } catch (err) {
       errorMsg = String(err);
@@ -630,6 +692,29 @@
     preserveScroll: boolean,
   ): Promise<void> {
     try {
+      if (activeIndexedFileId !== null) {
+        const result = await invoke<IndexedReloadResult>(
+          "reload_indexed_document",
+          {
+            fileId,
+            indexedFileId: activeIndexedFileId,
+          },
+        );
+        if (result.status === "missing") {
+          fileMissing = true;
+        } else if (result.status === "updated" && result.document) {
+          activeDiff = result.diff;
+          if (result.diff && result.diff.hunkCount > 0 && !showDiff) {
+            showDiff = true;
+            activeHunk = 0;
+          }
+          await applyDocument(result.document, preserveScroll);
+        } else if (result.status === "unchanged" && fileMissing) {
+          fileMissing = false;
+        }
+        return;
+      }
+
       const result = await invoke<ReloadResult>("reload_document", { fileId });
       if (result.status === "missing") {
         fileMissing = true;
@@ -654,6 +739,9 @@
       if (picked) {
         activeIndexedFileId = null;
         activeFileMeta = null;
+        activeDiff = null;
+        showDiff = false;
+        activeHunk = 0;
         await applyDocument(picked, false);
       }
     } catch (err) {
@@ -849,6 +937,21 @@
       if (doc || visibleFiles[selectedIndex]) {
         event.preventDefault();
         void openInEditor();
+      }
+    } else if (event.key === "d") {
+      if (activeDiff && activeDiff.hunkCount > 0) {
+        event.preventDefault();
+        void toggleDiffView();
+      }
+    } else if (event.key === "n") {
+      if (activeDiff && activeDiff.hunkCount > 0) {
+        event.preventDefault();
+        void jumpHunk(1);
+      }
+    } else if (event.key === "p") {
+      if (activeDiff && activeDiff.hunkCount > 0) {
+        event.preventDefault();
+        void jumpHunk(-1);
       }
     }
   }
@@ -1063,6 +1166,19 @@
 
       <div class="reader-actions">
         {#if doc}
+          {#if activeDiff && activeDiff.hunkCount > 0}
+            <button
+              type="button"
+              class={["icon-btn", { "icon-btn-active": showDiff }]}
+              onclick={() => void toggleDiffView()}
+              aria-label="Toggle changes"
+              aria-pressed={showDiff}
+              title="Toggle changes (d)"
+            >
+              <FileDiff size={16} strokeWidth={1.75} />
+            </button>
+          {/if}
+
           <button
             type="button"
             class="icon-btn"
@@ -1209,6 +1325,85 @@
             </p>
           </section>
         {/if}
+      {:else if showDiff && activeDiff}
+        <section
+          class="diff-view"
+          style={`--doc-max-width: ${lineWidth}ch;`}
+          aria-label="Changes since last read"
+        >
+          <div class="diff-bar">
+            <span class="diff-stats">
+              <span class="diff-stat-add">+{activeDiff.addedLines} new</span>
+              <span class="diff-stat-del">-{activeDiff.removedLines} removed</span>
+            </span>
+
+            <div class="diff-nav">
+              <span class="diff-hunk-label">
+                {activeHunk + 1} / {activeDiff.hunkCount}
+              </span>
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => void jumpHunk(-1)}
+                aria-label="Previous change"
+                title="Previous change (p)"
+              >
+                <ChevronUp size={16} strokeWidth={1.75} />
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => void jumpHunk(1)}
+                aria-label="Next change"
+                title="Next change (n)"
+              >
+                <ChevronDown size={16} strokeWidth={1.75} />
+              </button>
+              <button
+                type="button"
+                class="btn"
+                onclick={() => {
+                  showDiff = false;
+                }}
+              >
+                Read view
+              </button>
+            </div>
+          </div>
+
+          <div class="diff-lines" role="region" aria-label="Diff lines">
+            {#each activeDiff.lines as line, idx (idx)}
+              <div
+                class={[
+                  "diff-line",
+                  {
+                    "diff-add": line.kind === "insert",
+                    "diff-del": line.kind === "delete",
+                    "hunk-active":
+                      line.hunkIndex !== null && line.hunkIndex === activeHunk,
+                  },
+                ]}
+                data-hunk-start={isFirstLineOfHunk(activeDiff, idx)
+                  ? line.hunkIndex
+                  : undefined}
+              >
+                <span class="diff-lineno">
+                  {line.kind === "delete"
+                    ? (line.oldLine ?? "")
+                    : (line.newLine ?? "")}
+                </span>
+                <span class="diff-sign" aria-hidden="true">
+                  {line.kind === "insert"
+                    ? "+"
+                    : line.kind === "delete"
+                      ? "-"
+                      : " "}
+                </span>
+                <span class="diff-text">{line.text}</span>
+              </div>
+            {/each}
+          </div>
+        </section>
       {:else if doc.mode === "plainText"}
         <section
           class="doc-wrap"
@@ -1536,6 +1731,8 @@
     --text: #1d1d1f;
     --muted: #5f5f66;
     --accent: #0a5fd1;
+    --diff-add: #e3f4e5;
+    --diff-del: #fbe5e5;
     --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
     --mono-font: ui-monospace, Menlo, monospace;
     color-scheme: light;
@@ -1550,6 +1747,8 @@
     --text: #ececee;
     --muted: #a8a8b0;
     --accent: #7ab0ff;
+    --diff-add: #1f3a27;
+    --diff-del: #44262a;
     color-scheme: dark;
   }
 
@@ -1563,6 +1762,8 @@
       --text: #ececee;
       --muted: #a8a8b0;
       --accent: #7ab0ff;
+      --diff-add: #1f3a27;
+      --diff-del: #44262a;
       color-scheme: dark;
     }
   }
@@ -1853,6 +2054,122 @@
   .icon-btn:disabled {
     opacity: 0.4;
     cursor: default;
+  }
+
+  .icon-btn-active {
+    background: var(--selected);
+    color: var(--text);
+  }
+
+  /* Diff view */
+  .diff-view {
+    max-width: var(--doc-max-width, 72ch);
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .diff-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+  }
+
+  .diff-stats {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-family: var(--mono-font);
+    font-size: 12px;
+  }
+
+  .diff-stat-add,
+  .diff-stat-del {
+    padding: 2px 8px;
+    border-radius: 4px;
+    color: var(--text);
+  }
+
+  .diff-stat-add {
+    background: var(--diff-add);
+  }
+
+  .diff-stat-del {
+    background: var(--diff-del);
+  }
+
+  .diff-nav {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .diff-hunk-label {
+    font-size: 12px;
+    color: var(--muted);
+    padding: 0 8px;
+    font-family: var(--mono-font);
+  }
+
+  .diff-lines {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    overflow: hidden;
+    font-family: var(--mono-font);
+    font-size: 13px;
+    line-height: 1.55;
+    background: var(--reader);
+  }
+
+  .diff-line {
+    display: flex;
+    align-items: stretch;
+    padding: 0 12px 0 8px;
+    gap: 8px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    border-left: 2px solid transparent;
+  }
+
+  .diff-add {
+    background: var(--diff-add);
+  }
+
+  .diff-del {
+    background: var(--diff-del);
+  }
+
+  .diff-line.hunk-active {
+    border-left-color: var(--accent);
+  }
+
+  .diff-lineno {
+    width: 36px;
+    flex-shrink: 0;
+    text-align: right;
+    color: var(--muted);
+    user-select: none;
+    font-size: 12px;
+  }
+
+  .diff-sign {
+    width: 12px;
+    flex-shrink: 0;
+    text-align: center;
+    user-select: none;
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .diff-text {
+    flex: 1;
+    min-width: 0;
   }
 
   .btn {

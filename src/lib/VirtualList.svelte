@@ -81,6 +81,21 @@
     return item.fileName;
   }
 
+  function formatSubtitle(item: FileRow): string {
+    const folder = parentFolder(item);
+    if (item.status !== "changed") return folder;
+    if (item.diffAdded > 0 && item.diffRemoved > 0) {
+      return `${folder} · ${item.diffAdded} new, ${item.diffRemoved} removed`;
+    }
+    if (item.diffAdded > 0) {
+      return `${folder} · ${item.diffAdded} new ${item.diffAdded === 1 ? "line" : "lines"}`;
+    }
+    if (item.diffRemoved > 0) {
+      return `${folder} · ${item.diffRemoved} removed`;
+    }
+    return folder;
+  }
+
   function formatRelativeTime(unixSecs: number): string {
     const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
     if (diff < 60) return "now";
@@ -155,7 +170,7 @@
                 {formatRelativeTime(item.modifiedAt)}
               </span>
             </span>
-            <span class="file-row-sub">{parentFolder(item)}</span>
+            <span class="file-row-sub">{formatSubtitle(item)}</span>
           </span>
         </button>
       {/each}

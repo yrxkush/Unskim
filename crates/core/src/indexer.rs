@@ -314,4 +314,42 @@ mod tests {
         db.mark_unread(b_id).unwrap();
         assert_eq!(db.list_inbox().unwrap()[0].status, FileStatus::Unread);
     }
+
+    #[test]
+    fn demo_flow_saves_snapshot_and_records_diff_counts_on_change() {
+        let dir = TempDir::new().unwrap();
+        let mut db = Database::open_in_memory().unwrap();
+        let (project, _) = db.add_or_get_project(dir.path()).unwrap();
+        scan_project(&mut db, project.id).unwrap();
+
+        let plan = dir.path().join("plan.md");
+        let v1 = b"# Plan: add login\n- add a users table\n";
+        fs::write(&plan, v1).unwrap();
+        scan_project(&mut db, project.id).unwrap();
+
+        let inbox = db.list_inbox().unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].status, FileStatus::Unread);
+        let plan_id = inbox[0].id;
+
+        // Opening marks read and stores snapshot v1.
+        db.mark_read_with_snapshot(plan_id, Some(v1)).unwrap();
+        assert!(db.list_inbox().unwrap().is_empty());
+
+        // Agent appends one line.
+        let v2 = b"# Plan: add login\n- add a users table\n- also drop the old users table\n";
+        fs::write(&plan, v2).unwrap();
+        scan_project(&mut db, project.id).unwrap();
+
+        let inbox2 = db.list_inbox().unwrap();
+        assert_eq!(inbox2.len(), 1);
+        assert_eq!(inbox2[0].status, FileStatus::Changed);
+        assert_eq!(inbox2[0].diff_added, 1);
+        assert_eq!(inbox2[0].diff_removed, 0);
+
+        let snap = db.get_snapshot(plan_id).unwrap().unwrap();
+        let d = crate::diff::compute_diff(&snap, v2).unwrap();
+        assert_eq!(d.lines[2].text, "- also drop the old users table");
+        assert_eq!(d.hunk_count, 1);
+    }
 }

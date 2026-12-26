@@ -1,4 +1,5 @@
 pub mod db;
+pub mod diff;
 pub mod error;
 pub mod images;
 pub mod indexer;
@@ -12,6 +13,7 @@ pub use db::{
     FileStatus, IndexedFileTarget, MAX_FONT_SIZE, MAX_SIDEBAR_WIDTH, MIN_FONT_SIZE,
     MIN_SIDEBAR_WIDTH, ProjectRecord, ProjectSummary, ScanStats,
 };
+pub use diff::{DiffLine, DiffLineKind, DocumentDiff, compute_diff, diff_stats};
 pub use error::CoreError;
 pub use indexer::{
     IGNORED_DIRS, collect_scan_entries, hash_file_streaming, is_ignored_dir_name,

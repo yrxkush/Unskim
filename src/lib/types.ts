@@ -48,11 +48,37 @@ export interface FileRow {
   modifiedAt: number;
   status: FileStatus;
   missing: boolean;
+  diffAdded: number;
+  diffRemoved: number;
+}
+
+export type DiffLineKind = "equal" | "insert" | "delete";
+
+export interface DiffLine {
+  kind: DiffLineKind;
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+  hunkIndex: number | null;
+}
+
+export interface DocumentDiff {
+  lines: DiffLine[];
+  addedLines: number;
+  removedLines: number;
+  hunkCount: number;
 }
 
 export interface IndexedOpenResult {
   indexedFileId: number;
   document: RenderedDocument;
+  diff: DocumentDiff | null;
+}
+
+export interface IndexedReloadResult {
+  status: "unchanged" | "missing" | "updated";
+  document: RenderedDocument | null;
+  diff: DocumentDiff | null;
 }
 
 export interface AppSettings {

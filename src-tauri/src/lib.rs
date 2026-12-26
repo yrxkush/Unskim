@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,9 +9,10 @@ use std::thread;
 
 use md_core::links::validate_external_url;
 use md_core::{
-    AppSettings, DEFAULT_DEBOUNCE, Database, FileId, FileRegistry, FileRow, ProjectFsEvent,
-    ProjectSummary, ProjectWatcher, ReloadResult, RenderedDocument, SingleFileWatcher,
-    collect_scan_entries, is_markdown_path, scan_single_file,
+    AppSettings, DEFAULT_DEBOUNCE, Database, DocumentDiff, FileId, FileRegistry, FileRow,
+    MAX_RENDER_BYTES, ProjectFsEvent, ProjectSummary, ProjectWatcher, ReloadResult,
+    RenderedDocument, SingleFileWatcher, collect_scan_entries, compute_diff, diff_stats,
+    is_markdown_path, scan_single_file,
 };
 use serde::Serialize;
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WindowEvent};
@@ -27,6 +30,9 @@ struct AppState {
     project_watcher: Mutex<Option<ProjectWatcher>>,
     scanning_projects: Mutex<HashSet<i64>>,
     buffered_events: Mutex<HashMap<i64, Vec<PathBuf>>>,
+    /// Last-read snapshot bytes for the active viewing session so `d` toggle and live reload
+    /// keep diffing against the version the user actually last read.
+    session_baselines: Mutex<HashMap<i64, Vec<u8>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,6 +53,15 @@ struct FileEventPayload {
 struct IndexedOpenResult {
     indexed_file_id: i64,
     document: RenderedDocument,
+    diff: Option<DocumentDiff>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexedReloadResult {
+    status: &'static str,
+    document: Option<RenderedDocument>,
+    diff: Option<DocumentDiff>,
 }
 
 #[tauri::command]
@@ -234,13 +249,37 @@ async fn open_indexed_file(
         (doc, canonical)
     };
 
-    {
+    let current_bytes = read_file_for_diff(&target.canonical_path);
+    let (diff, baseline_to_store) = {
         let db = state
             .db
             .lock()
             .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-        db.mark_read(file_id)
+        let previous = db
+            .get_snapshot(file_id)
+            .map_err(|err| format!("Could not read previous snapshot: {err}"))?;
+        let computed = match (&previous, &current_bytes) {
+            (Some(old_bytes), Some(new_bytes)) if old_bytes != new_bytes => {
+                compute_diff(old_bytes, new_bytes).filter(|d| d.hunk_count > 0)
+            }
+            _ => None,
+        };
+        let baseline = if computed.is_some() {
+            previous
+        } else {
+            current_bytes.clone()
+        };
+        db.mark_read_with_snapshot(file_id, current_bytes.as_deref())
             .map_err(|err| format!("Could not mark file read: {err}"))?;
+        (computed, baseline)
+    };
+
+    if let Ok(mut baselines) = state.session_baselines.lock() {
+        if let Some(bytes) = baseline_to_store {
+            baselines.insert(file_id, bytes);
+        } else {
+            baselines.remove(&file_id);
+        }
     }
 
     if let Ok(mut active_idx) = state.active_indexed_file.lock() {
@@ -252,7 +291,107 @@ async fn open_indexed_file(
     Ok(IndexedOpenResult {
         indexed_file_id: file_id,
         document: doc,
+        diff,
     })
+}
+
+#[tauri::command]
+async fn get_indexed_diff(
+    state: State<'_, AppState>,
+    file_id: i64,
+) -> Result<Option<DocumentDiff>, String> {
+    let target = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.get_file_target(file_id)
+            .map_err(|err| format!("Could not look up file: {err}"))?
+    };
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let Some(current_bytes) = read_file_for_diff(&target.canonical_path) else {
+        return Ok(None);
+    };
+    let baseline = state
+        .session_baselines
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&file_id).cloned())
+        .or_else(|| {
+            state
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| db.get_snapshot(file_id).ok().flatten())
+        });
+    let Some(old_bytes) = baseline else {
+        return Ok(None);
+    };
+    if old_bytes == current_bytes {
+        return Ok(None);
+    }
+    Ok(compute_diff(&old_bytes, &current_bytes).filter(|d| d.hunk_count > 0))
+}
+
+#[tauri::command]
+async fn reload_indexed_document(
+    state: State<'_, AppState>,
+    file_id: u64,
+    indexed_file_id: i64,
+) -> Result<IndexedReloadResult, String> {
+    let reload = {
+        let mut registry = state
+            .registry
+            .lock()
+            .map_err(|_| "Internal state lock failed. Restart the app.".to_string())?;
+        registry
+            .reload_if_changed(FileId(file_id))
+            .map_err(|err| format!("Could not reload file: {err}"))?
+    };
+
+    match reload {
+        ReloadResult::Unchanged => Ok(IndexedReloadResult {
+            status: "unchanged",
+            document: None,
+            diff: None,
+        }),
+        ReloadResult::Missing => Ok(IndexedReloadResult {
+            status: "missing",
+            document: None,
+            diff: None,
+        }),
+        ReloadResult::Updated { document } => {
+            let target = state
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| db.get_file_target(indexed_file_id).ok().flatten());
+            let baseline = state
+                .session_baselines
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&indexed_file_id).cloned());
+            let diff = match (target, baseline) {
+                (Some(t), Some(old_bytes)) => {
+                    read_file_for_diff(&t.canonical_path).and_then(|new_bytes| {
+                        if old_bytes != new_bytes {
+                            compute_diff(&old_bytes, &new_bytes).filter(|d| d.hunk_count > 0)
+                        } else {
+                            None
+                        }
+                    })
+                }
+                _ => None,
+            };
+            Ok(IndexedReloadResult {
+                status: "updated",
+                document: Some(document),
+                diff,
+            })
+        }
+    }
 }
 
 #[tauri::command]
@@ -533,6 +672,22 @@ fn open_external_url(url: String) -> Result<(), String> {
         .map_err(|err| format!("Could not open link in default browser: {err}."))
 }
 
+fn read_file_for_diff(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_RENDER_BYTES as u64 {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take((MAX_RENDER_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_RENDER_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
 fn claude_plans_path(app: &AppHandle) -> Option<PathBuf> {
     app.path()
         .home_dir()
@@ -673,15 +828,25 @@ fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Pat
 
     let mark_read_if_new = !project.initial_scan_completed;
     let changed = match scan_single_file(&project.root, changed_path, existing.as_ref()) {
-        Ok(Some(entry)) => state
-            .db
-            .lock()
-            .ok()
-            .and_then(|db| {
+        Ok(Some(entry)) => {
+            let upserted = state.db.lock().ok().and_then(|db| {
                 db.upsert_watched_file(project_id, &entry, mark_read_if_new)
                     .ok()
-            })
-            .unwrap_or(false),
+            });
+            if let Some((file_id, true)) = upserted {
+                if !mark_read_if_new
+                    && let Some(new_bytes) = read_file_for_diff(&entry.canonical_path)
+                    && let Ok(db) = state.db.lock()
+                    && let Ok(Some(snapshot)) = db.get_snapshot(file_id)
+                {
+                    let (added, removed) = diff_stats(&snapshot, &new_bytes);
+                    let _ = db.set_file_diff_counts(file_id, added, removed);
+                }
+                true
+            } else {
+                false
+            }
+        }
         Ok(None) => state
             .db
             .lock()
@@ -827,6 +992,7 @@ pub fn run() {
                 project_watcher: Mutex::new(project_watcher),
                 scanning_projects: Mutex::new(HashSet::new()),
                 buffered_events: Mutex::new(HashMap::new()),
+                session_baselines: Mutex::new(HashMap::new()),
             });
 
             // Reconcile existing watched folders off the main thread at startup.
@@ -878,6 +1044,8 @@ pub fn run() {
             toggle_project_muted,
             remove_project,
             open_indexed_file,
+            get_indexed_diff,
+            reload_indexed_document,
             mark_read,
             mark_unread,
             mark_all_read,

@@ -6,8 +6,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
+use crate::render::MAX_RENDER_BYTES;
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 pub const DEFAULT_SIDEBAR_WIDTH: u32 = 260;
 pub const MIN_SIDEBAR_WIDTH: u32 = 200;
@@ -59,6 +60,8 @@ pub struct FileRow {
     pub modified_at: i64,
     pub status: FileStatus,
     pub missing: bool,
+    pub diff_added: usize,
+    pub diff_removed: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -163,7 +166,7 @@ impl Database {
             .conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))?;
 
-        if version < SCHEMA_VERSION {
+        if version < 1 {
             let tx = self.conn.unchecked_transaction()?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS projects (
@@ -188,7 +191,9 @@ impl Database {
                     read_hash TEXT,
                     read_at INTEGER,
                     modified_at INTEGER NOT NULL,
-                    missing INTEGER NOT NULL DEFAULT 0
+                    missing INTEGER NOT NULL DEFAULT 0,
+                    diff_added INTEGER NOT NULL DEFAULT 0,
+                    diff_removed INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_files_project_state
@@ -201,7 +206,24 @@ impl Database {
                     value TEXT NOT NULL
                 );
 
-                PRAGMA user_version = 1;",
+                CREATE TABLE IF NOT EXISTS snapshots (
+                    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                    content BLOB NOT NULL
+                );
+
+                PRAGMA user_version = 2;",
+            )?;
+            tx.commit()?;
+        } else if version < SCHEMA_VERSION {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS snapshots (
+                    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                    content BLOB NOT NULL
+                );
+                ALTER TABLE files ADD COLUMN diff_added INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE files ADD COLUMN diff_removed INTEGER NOT NULL DEFAULT 0;
+                PRAGMA user_version = 2;",
             )?;
             tx.commit()?;
         }
@@ -395,6 +417,7 @@ impl Database {
 
         let tx = self.conn.transaction()?;
         let mut seen_paths = std::collections::HashSet::with_capacity(entries.len());
+        let mut changed_for_diff: Vec<PathBuf> = Vec::new();
 
         {
             let mut insert_stmt = tx.prepare_cached(
@@ -468,6 +491,9 @@ impl Database {
                             ])?;
                             if prev.current_hash != entry.current_hash || prev.missing {
                                 stats.updated += 1;
+                                if !mark_all_read && prev.current_hash != entry.current_hash {
+                                    changed_for_diff.push(entry.canonical_path.clone());
+                                }
                             }
                         }
                     }
@@ -496,6 +522,17 @@ impl Database {
         }
 
         tx.commit()?;
+
+        for changed_path in changed_for_diff {
+            if let Ok(Some(file_id)) = self.find_file_id_by_path(project_id, &changed_path)
+                && let Ok(Some(snapshot)) = self.get_snapshot(file_id)
+                && let Ok(Some(current_bytes)) = read_bytes_capped(&changed_path)
+            {
+                let (added, removed) = crate::diff::diff_stats(&snapshot, &current_bytes);
+                let _ = self.set_file_diff_counts(file_id, added, removed);
+            }
+        }
+
         Ok(stats)
     }
 
@@ -504,15 +541,15 @@ impl Database {
         project_id: i64,
         entry: &ScannedEntry,
         mark_read_if_new: bool,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<(i64, bool), CoreError> {
         let now = unix_now_secs();
         let path_str = entry.canonical_path.to_string_lossy();
-        let existing: Option<(i64, String, i64)> = self
+        let existing: Option<(i64, String, Option<String>, i64)> = self
             .conn
             .query_row(
-                "SELECT id, current_hash, missing FROM files WHERE path = ?1 AND project_id = ?2",
+                "SELECT id, current_hash, read_hash, missing FROM files WHERE path = ?1 AND project_id = ?2",
                 params![path_str, project_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
 
@@ -528,8 +565,8 @@ impl Database {
                     "INSERT INTO files (
                         project_id, path, rel_path, file_name,
                         size, mtime_secs, mtime_nanos, current_hash,
-                        read_hash, read_at, modified_at, missing
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
+                        read_hash, read_at, modified_at, missing, diff_added, diff_removed
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, 0)",
                     params![
                         project_id,
                         path_str,
@@ -544,10 +581,11 @@ impl Database {
                         entry.mtime_secs,
                     ],
                 )?;
-                Ok(true)
+                Ok((self.conn.last_insert_rowid(), true))
             }
-            Some((_id, old_hash, old_missing)) => {
+            Some((id, old_hash, read_hash, old_missing)) => {
                 let changed = old_hash != entry.current_hash || old_missing != 0;
+                let reset_diff = read_hash.as_deref() == Some(entry.current_hash.as_str());
                 self.conn.execute(
                     "UPDATE files SET
                         rel_path = ?1,
@@ -557,8 +595,10 @@ impl Database {
                         mtime_nanos = ?5,
                         current_hash = ?6,
                         modified_at = ?7,
-                        missing = 0
-                     WHERE path = ?8 AND project_id = ?9",
+                        missing = 0,
+                        diff_added = CASE WHEN ?8 = 1 THEN 0 ELSE diff_added END,
+                        diff_removed = CASE WHEN ?8 = 1 THEN 0 ELSE diff_removed END
+                     WHERE id = ?9",
                     params![
                         &entry.rel_path,
                         &entry.file_name,
@@ -567,13 +607,78 @@ impl Database {
                         i64::from(entry.mtime_nanos),
                         &entry.current_hash,
                         entry.mtime_secs,
-                        path_str,
-                        project_id,
+                        i64::from(reset_diff),
+                        id,
                     ],
                 )?;
-                Ok(changed)
+                Ok((id, changed))
             }
         }
+    }
+
+    pub fn get_snapshot(&self, file_id: i64) -> Result<Option<Vec<u8>>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT content FROM snapshots WHERE file_id = ?1",
+                params![file_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn save_snapshot(&self, file_id: i64, content: &[u8]) -> Result<(), CoreError> {
+        if content.len() > MAX_RENDER_BYTES {
+            self.conn
+                .execute("DELETE FROM snapshots WHERE file_id = ?1", params![file_id])?;
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO snapshots (file_id, content) VALUES (?1, ?2)
+             ON CONFLICT(file_id) DO UPDATE SET content = excluded.content",
+            params![file_id, content],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_file_diff_counts(
+        &self,
+        file_id: i64,
+        added: usize,
+        removed: usize,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE files SET diff_added = ?1, diff_removed = ?2 WHERE id = ?3",
+            params![added as i64, removed as i64, file_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_read_with_snapshot(
+        &self,
+        file_id: i64,
+        snapshot: Option<&[u8]>,
+    ) -> Result<(), CoreError> {
+        let now = unix_now_secs();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE files SET read_hash = current_hash, read_at = ?1, diff_added = 0, diff_removed = 0
+             WHERE id = ?2",
+            params![now, file_id],
+        )?;
+        if let Some(bytes) = snapshot {
+            if bytes.len() <= MAX_RENDER_BYTES {
+                tx.execute(
+                    "INSERT INTO snapshots (file_id, content) VALUES (?1, ?2)
+                     ON CONFLICT(file_id) DO UPDATE SET content = excluded.content",
+                    params![file_id, bytes],
+                )?;
+            } else {
+                tx.execute("DELETE FROM snapshots WHERE file_id = ?1", params![file_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn mark_path_missing(
@@ -593,7 +698,8 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT
                 f.id, f.project_id, p.name, f.rel_path, f.file_name,
-                f.size, f.modified_at, f.read_hash, f.current_hash, f.missing
+                f.size, f.modified_at, f.read_hash, f.current_hash, f.missing,
+                f.diff_added, f.diff_removed
              FROM files f
              JOIN projects p ON p.id = f.project_id
              WHERE f.missing = 0
@@ -611,7 +717,8 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT
                 f.id, f.project_id, p.name, f.rel_path, f.file_name,
-                f.size, f.modified_at, f.read_hash, f.current_hash, f.missing
+                f.size, f.modified_at, f.read_hash, f.current_hash, f.missing,
+                f.diff_added, f.diff_removed
              FROM files f
              JOIN projects p ON p.id = f.project_id
              WHERE f.project_id = ?1 AND f.missing = 0
@@ -669,12 +776,7 @@ impl Database {
     }
 
     pub fn mark_read(&self, file_id: i64) -> Result<(), CoreError> {
-        let now = unix_now_secs();
-        self.conn.execute(
-            "UPDATE files SET read_hash = current_hash, read_at = ?1 WHERE id = ?2",
-            params![now, file_id],
-        )?;
-        Ok(())
+        self.mark_read_with_snapshot(file_id, None)
     }
 
     pub fn mark_unread(&self, file_id: i64) -> Result<(), CoreError> {
@@ -690,7 +792,7 @@ impl Database {
         match project_id {
             Some(pid) => {
                 self.conn.execute(
-                    "UPDATE files SET read_hash = current_hash, read_at = ?1
+                    "UPDATE files SET read_hash = current_hash, read_at = ?1, diff_added = 0, diff_removed = 0
                      WHERE project_id = ?2 AND missing = 0
                        AND (read_hash IS NULL OR read_hash != current_hash)",
                     params![now, pid],
@@ -698,7 +800,7 @@ impl Database {
             }
             None => {
                 self.conn.execute(
-                    "UPDATE files SET read_hash = current_hash, read_at = ?1
+                    "UPDATE files SET read_hash = current_hash, read_at = ?1, diff_added = 0, diff_removed = 0
                      WHERE missing = 0
                        AND (read_hash IS NULL OR read_hash != current_hash)",
                     params![now],
@@ -770,7 +872,25 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
         modified_at: row.get(6)?,
         status,
         missing: row.get::<_, i64>(9)? != 0,
+        diff_added: row.get::<_, i64>(10)? as usize,
+        diff_removed: row.get::<_, i64>(11)? as usize,
     })
+}
+
+fn read_bytes_capped(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_RENDER_BYTES as u64 {
+        return Ok(None);
+    }
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_RENDER_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_RENDER_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 fn unix_now_secs() -> i64 {

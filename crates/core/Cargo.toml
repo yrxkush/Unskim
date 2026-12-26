@@ -16,6 +16,7 @@ ignore = "0.4"
 notify = "9"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
+similar = "3"
 thiserror = "2"
 url = "2.5"
 
