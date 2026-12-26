@@ -2,8 +2,10 @@
   import { onMount, tick } from "svelte";
   import ArrowUpDown from "@lucide/svelte/icons/arrow-up-down";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import ChevronUp from "@lucide/svelte/icons/chevron-up";
-  import Equal from "@lucide/svelte/icons/equal";
+  import GripVertical from "@lucide/svelte/icons/grip-vertical";
   import History from "@lucide/svelte/icons/history";
   import Info from "@lucide/svelte/icons/info";
   import Maximize2 from "@lucide/svelte/icons/maximize-2";
@@ -27,10 +29,13 @@
     historyHealthy: boolean;
     historyEnabled: boolean;
     historyError: string | null;
+    banner?: string | null;
+    onDismissBanner?: () => void;
     versions: VersionMeta[];
     payload: ComparePayload | null;
     loading: boolean;
     onSelectVersions: (versionIds: number[]) => void;
+    onReorderVersions?: (versionIds: number[]) => void;
     onLoadMore: (versionId: number, nextOffset: number) => void;
     onRestore: (versionId: number, expectedHash: string | null) => void;
     onDeleteFileHistory: () => void;
@@ -44,35 +49,35 @@
     historyHealthy,
     historyEnabled,
     historyError,
+    banner = null,
+    onDismissBanner,
     versions,
     payload,
     loading,
     onSelectVersions,
+    onReorderVersions,
     onLoadMore,
     onRestore,
     onDeleteFileHistory,
     onClose,
   }: Props = $props();
 
-  const MIN_CARD_WIDTH = 280;
-  const MAX_CARD_WIDTH = 720;
-  const DEFAULT_CARD_WIDTH = 320;
-  const MAX_DRAG_CARD_WIDTH = 960;
-  const MIN_CARD_HEIGHT = 260;
-  const MAX_CARD_HEIGHT = 900;
-  const DEFAULT_CARD_HEIGHT = 520;
+  const MIN_CARD_WIDTH = 320;
+  const DEFAULT_CARD_WIDTH = 336;
+  const MAX_DRAG_CARD_WIDTH = 1200;
   const MIN_SELECT = 2;
   const MAX_SELECT = 5;
+  const WIDTH_PREFS_KEY = "compare-widths-v1";
 
+  let sameWidth = $state(false);
   let sharedWidth = $state(DEFAULT_CARD_WIDTH);
-  let sharedHeight = $state(DEFAULT_CARD_HEIGHT);
   let customWidths = $state<Record<number, number>>({});
-  let customHeights = $state<Record<number, number>>({});
   let minimizedIds = $state<number[]>([]);
   let maximizedId = $state<number | null>(null);
   let scrollSync = $state(true);
 
   let selectedIds = $state<number[]>([]);
+  let cardOrder = $state<number[]>([]);
   let clearedByUser = $state(false);
   let activeCardId = $state<number | null>(null);
   let activeHunkByCard = $state<Record<number, number>>({});
@@ -87,17 +92,74 @@
 
   let resizeState = $state<{
     cardId: number;
-    axis: "width" | "height";
-    startPos: number;
-    startSize: number;
+    side: "left" | "right";
+    startX: number;
+    startWidth: number;
   } | null>(null);
 
-  // Non-reactive DOM refs and scroll-sync guard to avoid feedback loops.
+  let dragState = $state<{
+    cardId: number;
+    pointerId: number;
+  } | null>(null);
+
   const cardBodyEls = new Map<number, HTMLDivElement>();
   const cardEls = new Map<number, HTMLElement>();
+  let cardsRowEl = $state<HTMLDivElement | null>(null);
   let lastSyncedPayloadKey = "";
   let syncSourceId: number | null = null;
   let syncTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clampWidth(val: number): number {
+    if (!Number.isFinite(val)) return DEFAULT_CARD_WIDTH;
+    return Math.min(MAX_DRAG_CARD_WIDTH, Math.max(MIN_CARD_WIDTH, Math.round(val)));
+  }
+
+  function loadWidthPrefs(): void {
+    try {
+      const raw = localStorage.getItem(WIDTH_PREFS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Partial<{
+        sameWidth: boolean;
+        sharedWidth: number;
+        customWidths: Record<string, number>;
+      }>;
+      if (typeof parsed.sameWidth === "boolean") sameWidth = parsed.sameWidth;
+      if (typeof parsed.sharedWidth === "number") {
+        sharedWidth = clampWidth(parsed.sharedWidth);
+      }
+      if (parsed.customWidths && typeof parsed.customWidths === "object") {
+        const cleaned: Record<number, number> = {};
+        for (const [key, val] of Object.entries(parsed.customWidths)) {
+          const numId = Number(key);
+          if (Number.isInteger(numId) && typeof val === "number") {
+            cleaned[numId] = clampWidth(val);
+          }
+        }
+        customWidths = cleaned;
+      }
+    } catch {
+      // Ignore corrupt persisted widths and keep defaults.
+    }
+  }
+
+  function saveWidthPrefs(): void {
+    try {
+      const serialized: Record<string, number> = {};
+      for (const [key, val] of Object.entries(customWidths)) {
+        serialized[key] = clampWidth(val);
+      }
+      localStorage.setItem(
+        WIDTH_PREFS_KEY,
+        JSON.stringify({
+          sameWidth,
+          sharedWidth: clampWidth(sharedWidth),
+          customWidths: serialized,
+        }),
+      );
+    } catch {
+      // Ignore storage quota errors.
+    }
+  }
 
   function sortChronological(list: VersionMeta[]): VersionMeta[] {
     return [...list].sort(
@@ -111,16 +173,29 @@
   let chronologicalVersions = $derived(sortChronological(versions));
   let newestFirstVersions = $derived([...chronologicalVersions].reverse());
   let versionById = $derived(new Map(versions.map((v) => [v.id, v])));
+  let chronoIndexById = $derived(
+    new Map(chronologicalVersions.map((v, idx) => [v.id, idx])),
+  );
 
   let orderedCards = $derived<CompareCardData[]>(
-    clearedByUser || !payload
-      ? []
-      : [...payload.cards].sort(
-          (a, b) =>
-            a.version.versionNumber - b.version.versionNumber ||
-            a.version.createdAt - b.version.createdAt ||
-            a.version.id - b.version.id,
-        ),
+    (() => {
+      if (clearedByUser || !payload) return [];
+      const byId = new Map(payload.cards.map((c) => [c.version.id, c]));
+      const out: CompareCardData[] = [];
+      for (const id of cardOrder) {
+        const found = byId.get(id);
+        if (found) {
+          out.push(found);
+          byId.delete(id);
+        }
+      }
+      for (const card of payload.cards) {
+        if (byId.has(card.version.id)) {
+          out.push(card);
+        }
+      }
+      return out;
+    })(),
   );
 
   let slotByVersionId = $derived(
@@ -166,9 +241,11 @@
     const key = cards.map((c) => c.version.id).join(",");
     if (key !== lastSyncedPayloadKey) {
       lastSyncedPayloadKey = key;
-      selectedIds = cards.map((c) => c.version.id);
+      const incomingIds = cards.map((c) => c.version.id);
+      selectedIds = incomingIds;
+      cardOrder = incomingIds;
       clearedByUser = false;
-      if (maximizedId !== null && !cards.some((c) => c.version.id === maximizedId)) {
+      if (maximizedId !== null && !incomingIds.includes(maximizedId)) {
         maximizedId = null;
       }
     }
@@ -187,6 +264,26 @@
     }
   });
 
+  function getCardWidth(versionId: number): number {
+    if (sameWidth) return clampWidth(sharedWidth);
+    return clampWidth(customWidths[versionId] ?? sharedWidth);
+  }
+
+  function findStepVersionId(versionId: number, delta: -1 | 1): number | null {
+    const curIdx = chronoIndexById.get(versionId);
+    if (curIdx === undefined) return null;
+    const occupied = new Set(orderedCards.map((c) => c.version.id));
+    let idx = curIdx + delta;
+    while (idx >= 0 && idx < chronologicalVersions.length) {
+      const candidate = chronologicalVersions[idx].id;
+      if (!occupied.has(candidate)) {
+        return candidate;
+      }
+      idx += delta;
+    }
+    return null;
+  }
+
   let railItems = $derived(
     newestFirstVersions.map((ver) => ({
       ver,
@@ -202,8 +299,8 @@
       const isMaximized = maximizedId === card.version.id;
       const isHiddenByMax = maximizedId !== null && !isMaximized;
       const isActive = activeCardId === card.version.id;
+      const isDragging = dragState?.cardId === card.version.id;
       const cardWidth = getCardWidth(card.version.id);
-      const cardHeight = getCardHeight(card.version.id);
       const loadedHunks = getLoadedHunks(card);
       const cardActiveHunk =
         activeHunkByCard[card.version.id] ?? loadedHunks[0] ?? -1;
@@ -211,30 +308,44 @@
         0,
         card.totalRows - (card.loadedOffset + card.rows.length),
       );
+      const prevVersionId = findStepVersionId(card.version.id, -1);
+      const nextVersionId = findStepVersionId(card.version.id, 1);
       return {
         card,
         isMinimized,
         isMaximized,
         isHiddenByMax,
         isActive,
+        isDragging,
         cardWidth,
-        cardHeight,
         cardActiveHunk,
         remainingLines,
+        prevVersionId,
+        nextVersionId,
       };
     }),
   );
 
-  function rowClass(row: CompareLineCell, isActive: boolean, cardActiveHunk: number): (string | false)[] {
+  function rowClass(
+    row: CompareLineCell,
+    isActive: boolean,
+    cardActiveHunk: number,
+  ): (string | false)[] {
     return [
       "diff-line",
       row.kind === "insert" && "diff-add",
       row.kind === "delete" && "diff-del",
-      isActive && row.hunkIndex !== null && row.hunkIndex === cardActiveHunk && "hunk-active",
+      isActive &&
+        row.hunkIndex !== null &&
+        row.hunkIndex === cardActiveHunk &&
+        "hunk-active",
     ];
   }
 
-  function spanClass(kind: CompareLineCell["kind"], changed: boolean): (string | false)[] {
+  function spanClass(
+    kind: CompareLineCell["kind"],
+    changed: boolean,
+  ): (string | false)[] {
     return [
       changed && kind === "insert" && "diff-word-add",
       changed && kind === "delete" && "diff-word-del",
@@ -267,27 +378,20 @@
     const timePart = date.toLocaleTimeString(undefined, {
       hour: "2-digit",
       minute: "2-digit",
+      hour12: false,
     });
-    if (sameDay) return `Today, ${timePart}`;
+    if (sameDay) return `Today ${timePart}`;
     const datePart = date.toLocaleDateString(undefined, {
       month: "short",
       day: "numeric",
     });
-    return `${datePart}, ${timePart}`;
+    return `${datePart} ${timePart}`;
   }
 
   function formatBytes(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
-  function getCardWidth(versionId: number): number {
-    return customWidths[versionId] ?? sharedWidth;
-  }
-
-  function getCardHeight(versionId: number): number {
-    return customHeights[versionId] ?? sharedHeight;
   }
 
   function selectSorted(ids: number[]): number[] {
@@ -298,9 +402,10 @@
   }
 
   function commitSelection(ids: number[]): void {
-    const next = selectSorted(ids);
+    const next = ids.length > 0 ? Array.from(new Set(ids)) : [];
     clearedByUser = next.length === 0;
     selectedIds = next;
+    cardOrder = next;
     onSelectVersions(next);
   }
 
@@ -331,6 +436,7 @@
       const next = selectSorted([...selectedIds, versionId]);
       if (versions.length >= MIN_SELECT && next.length < MIN_SELECT) {
         selectedIds = next;
+        cardOrder = next;
         return;
       }
       commitSelection(next);
@@ -339,9 +445,10 @@
     if (versions.length >= MIN_SELECT && selectedIds.length === MIN_SELECT) {
       return;
     }
-    const next = selectedIds.filter((id) => id !== versionId);
+    const next = cardOrder.filter((id) => id !== versionId);
     if (versions.length >= MIN_SELECT && next.length < MIN_SELECT) {
       selectedIds = next;
+      cardOrder = next;
       return;
     }
     commitSelection(next);
@@ -356,37 +463,50 @@
     return selectedIds.length >= MAX_SELECT;
   }
 
-  function handleSharedWidthInput(event: Event): void {
-    const target = event.currentTarget as HTMLInputElement;
-    const next = Math.min(
-      MAX_CARD_WIDTH,
-      Math.max(MIN_CARD_WIDTH, Number(target.value)),
-    );
-    sharedWidth = next;
-    customWidths = {};
+  function stepCardVersion(cardId: number, delta: -1 | 1): void {
+    const targetId = findStepVersionId(cardId, delta);
+    if (targetId === null) return;
+    const nextOrder = cardOrder.map((id) => (id === cardId ? targetId : id));
+    if (!sameWidth && customWidths[cardId] !== undefined) {
+      customWidths = { ...customWidths, [targetId]: customWidths[cardId] };
+      saveWidthPrefs();
+    }
+    activeCardId = targetId;
+    minimizedIds = minimizedIds.map((id) => (id === cardId ? targetId : id));
+    if (maximizedId === cardId) maximizedId = targetId;
+    commitSelection(nextOrder);
   }
 
-  function handleSharedHeightInput(event: Event): void {
-    const target = event.currentTarget as HTMLInputElement;
-    const next = Math.min(
-      MAX_CARD_HEIGHT,
-      Math.max(MIN_CARD_HEIGHT, Number(target.value)),
-    );
-    sharedHeight = next;
-    customHeights = {};
+  function handleSameWidthChange(event: Event): void {
+    const checked = (event.currentTarget as HTMLInputElement).checked;
+    if (checked) {
+      const targetId = activeCardId ?? orderedCards[0]?.version.id ?? null;
+      const targetWidth =
+        targetId !== null ? getCardWidth(targetId) : sharedWidth;
+      sharedWidth = clampWidth(targetWidth);
+      customWidths = {};
+      sameWidth = true;
+    } else {
+      const next: Record<number, number> = { ...customWidths };
+      for (const card of orderedCards) {
+        next[card.version.id] = clampWidth(sharedWidth);
+      }
+      customWidths = next;
+      sameWidth = false;
+    }
+    saveWidthPrefs();
   }
 
-  function equaliseWidths(): void {
-    customWidths = {};
-  }
-
-  function resetLayout(): void {
-    sharedWidth = DEFAULT_CARD_WIDTH;
-    sharedHeight = DEFAULT_CARD_HEIGHT;
-    customWidths = {};
-    customHeights = {};
-    minimizedIds = [];
-    maximizedId = null;
+  function resetCardWidth(cardId: number): void {
+    if (sameWidth) {
+      sharedWidth = DEFAULT_CARD_WIDTH;
+      customWidths = {};
+    } else {
+      const next = { ...customWidths };
+      delete next[cardId];
+      customWidths = next;
+    }
+    saveWidthPrefs();
   }
 
   function toggleMinimise(versionId: number): void {
@@ -429,9 +549,160 @@
       commitSelection(remaining);
     } else {
       clearedByUser = true;
-      selectedIds = [];
+      selectedIds = remaining;
+      cardOrder = remaining;
       onSelectVersions([]);
     }
+  }
+
+  function startDragReorder(cardId: number, event: PointerEvent): void {
+    if (event.button !== 0 || maximizedId !== null || orderedCards.length < 2) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const handle = event.currentTarget as HTMLElement;
+    handle.setPointerCapture(event.pointerId);
+    activeCardId = cardId;
+    dragState = { cardId, pointerId: event.pointerId };
+  }
+
+  function moveDragReorder(event: PointerEvent): void {
+    if (!dragState || event.pointerId !== dragState.pointerId) return;
+    const draggingId = dragState.cardId;
+    const pointerX = event.clientX;
+    const currentIdx = cardOrder.indexOf(draggingId);
+    if (currentIdx === -1) return;
+
+    let targetIdx = currentIdx;
+    for (let i = 0; i < cardOrder.length; i++) {
+      const id = cardOrder[i];
+      if (id === draggingId) continue;
+      const el = cardEls.get(id);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      const midX = rect.left + rect.width / 2;
+      if (i < currentIdx && pointerX < midX) {
+        targetIdx = i;
+        break;
+      }
+      if (i > currentIdx && pointerX > midX) {
+        targetIdx = i;
+      }
+    }
+
+    if (targetIdx !== currentIdx) {
+      const next = [...cardOrder];
+      const [moved] = next.splice(currentIdx, 1);
+      next.splice(targetIdx, 0, moved);
+      cardOrder = next;
+      selectedIds = next;
+      onReorderVersions?.(next);
+    }
+  }
+
+  function endDragReorder(event: PointerEvent): void {
+    if (!dragState || event.pointerId !== dragState.pointerId) return;
+    const handle = event.currentTarget as HTMLElement;
+    if (handle.hasPointerCapture(event.pointerId)) {
+      handle.releasePointerCapture(event.pointerId);
+    }
+    dragState = null;
+  }
+
+  function handleGripKeydown(cardId: number, event: KeyboardEvent): void {
+    if (!event.altKey || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const curIdx = cardOrder.indexOf(cardId);
+    const nextIdx =
+      event.key === "ArrowLeft"
+        ? Math.max(0, curIdx - 1)
+        : Math.min(cardOrder.length - 1, curIdx + 1);
+    if (curIdx === -1 || nextIdx === curIdx) return;
+    const next = [...cardOrder];
+    const [moved] = next.splice(curIdx, 1);
+    next.splice(nextIdx, 0, moved);
+    cardOrder = next;
+    selectedIds = next;
+    onReorderVersions?.(next);
+  }
+
+  function startResize(
+    cardId: number,
+    side: "left" | "right",
+    event: PointerEvent,
+  ): void {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const handle = event.currentTarget as HTMLElement;
+    handle.setPointerCapture(event.pointerId);
+    activeCardId = cardId;
+    resizeState = {
+      cardId,
+      side,
+      startX: event.clientX,
+      startWidth: getCardWidth(cardId),
+    };
+  }
+
+  function moveResize(event: PointerEvent): void {
+    if (!resizeState) return;
+    const rawDelta = event.clientX - resizeState.startX;
+    const delta = resizeState.side === "right" ? rawDelta : -rawDelta;
+    const clamped = clampWidth(resizeState.startWidth + delta);
+    if (sameWidth) {
+      sharedWidth = clamped;
+      customWidths = {};
+    } else {
+      customWidths = { ...customWidths, [resizeState.cardId]: clamped };
+    }
+  }
+
+  function endResize(event: PointerEvent): void {
+    if (!resizeState) return;
+    const handle = event.currentTarget as HTMLElement;
+    if (handle.hasPointerCapture(event.pointerId)) {
+      handle.releasePointerCapture(event.pointerId);
+    }
+    resizeState = null;
+    saveWidthPrefs();
+  }
+
+  function handleResizeKeydown(
+    cardId: number,
+    side: "left" | "right",
+    event: KeyboardEvent,
+  ): void {
+    if (event.key === "Enter" || event.key === "Home") {
+      event.preventDefault();
+      event.stopPropagation();
+      resetCardWidth(cardId);
+      return;
+    }
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    event.stopPropagation();
+    const step = event.shiftKey ? 40 : 16;
+    const dir =
+      side === "right"
+        ? event.key === "ArrowRight"
+          ? 1
+          : -1
+        : event.key === "ArrowLeft"
+          ? 1
+          : -1;
+    const next = clampWidth(getCardWidth(cardId) + dir * step);
+    if (sameWidth) {
+      sharedWidth = next;
+      customWidths = {};
+    } else {
+      customWidths = { ...customWidths, [cardId]: next };
+    }
+    saveWidthPrefs();
   }
 
   function attachCardBody(versionId: number) {
@@ -565,80 +836,6 @@
     }
   }
 
-  function startResize(
-    cardId: number,
-    axis: "width" | "height",
-    event: PointerEvent,
-  ): void {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const handle = event.currentTarget as HTMLElement;
-    handle.setPointerCapture(event.pointerId);
-    resizeState = {
-      cardId,
-      axis,
-      startPos: axis === "width" ? event.clientX : event.clientY,
-      startSize: axis === "width" ? getCardWidth(cardId) : getCardHeight(cardId),
-    };
-  }
-
-  function moveResize(event: PointerEvent): void {
-    if (!resizeState) return;
-    const currentPos =
-      resizeState.axis === "width" ? event.clientX : event.clientY;
-    const rawSize = resizeState.startSize + (currentPos - resizeState.startPos);
-    if (resizeState.axis === "width") {
-      const clamped = Math.min(
-        MAX_DRAG_CARD_WIDTH,
-        Math.max(MIN_CARD_WIDTH, Math.round(rawSize)),
-      );
-      customWidths = { ...customWidths, [resizeState.cardId]: clamped };
-    } else {
-      const clamped = Math.min(
-        MAX_CARD_HEIGHT,
-        Math.max(MIN_CARD_HEIGHT, Math.round(rawSize)),
-      );
-      customHeights = { ...customHeights, [resizeState.cardId]: clamped };
-    }
-  }
-
-  function endResize(event: PointerEvent): void {
-    if (!resizeState) return;
-    const handle = event.currentTarget as HTMLElement;
-    if (handle.hasPointerCapture(event.pointerId)) {
-      handle.releasePointerCapture(event.pointerId);
-    }
-    resizeState = null;
-  }
-
-  function handleResizeKeydown(
-    cardId: number,
-    axis: "width" | "height",
-    event: KeyboardEvent,
-  ): void {
-    const step = event.shiftKey ? 40 : 16;
-    if (axis === "width" && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
-      event.preventDefault();
-      event.stopPropagation();
-      const dir = event.key === "ArrowRight" ? 1 : -1;
-      const next = Math.min(
-        MAX_DRAG_CARD_WIDTH,
-        Math.max(MIN_CARD_WIDTH, getCardWidth(cardId) + dir * step),
-      );
-      customWidths = { ...customWidths, [cardId]: next };
-    } else if (axis === "height" && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
-      event.preventDefault();
-      event.stopPropagation();
-      const dir = event.key === "ArrowDown" ? 1 : -1;
-      const next = Math.min(
-        MAX_CARD_HEIGHT,
-        Math.max(MIN_CARD_HEIGHT, getCardHeight(cardId) + dir * step),
-      );
-      customHeights = { ...customHeights, [cardId]: next };
-    }
-  }
-
   function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
     if (!container) return [];
     const selector =
@@ -657,7 +854,8 @@
     }
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
-    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (!active || !dialog?.contains(active)) {
       event.preventDefault();
       (event.shiftKey ? last : first).focus();
@@ -681,7 +879,10 @@
     }
   }
 
-  async function openRestoreModal(version: VersionMeta, event: MouseEvent): Promise<void> {
+  async function openRestoreModal(
+    version: VersionMeta,
+    event: MouseEvent,
+  ): Promise<void> {
     lastTriggerEl = event.currentTarget as HTMLElement;
     restoreTarget = version;
     await tick();
@@ -772,7 +973,9 @@
       return;
     }
     if (event.metaKey || event.ctrlKey || event.altKey) return;
-    if (isEditableTarget(event.target) || isResizeSliderTarget(event.target)) return;
+    if (isEditableTarget(event.target) || isResizeSliderTarget(event.target)) {
+      return;
+    }
 
     if (event.key === "ArrowLeft") {
       event.preventDefault();
@@ -794,6 +997,7 @@
   }
 
   onMount(() => {
+    loadWidthPrefs();
     document.addEventListener("keydown", handleWindowKeydown, true);
     return () => {
       document.removeEventListener("keydown", handleWindowKeydown, true);
@@ -805,244 +1009,220 @@
   });
 </script>
 
-<div class="compare-root" role="region" aria-label="Compare versions">
-  <!-- Left narrow history rail -->
-  <aside class="history-rail" aria-label="Version history">
-    <div class="rail-header">
-      <div class="rail-title-group">
-        <History size={16} strokeWidth={1.75} aria-hidden="true" />
-        <span class="rail-filename truncate">{fileName}</span>
-      </div>
+<div
+  class={["compare-root", resizeState !== null && "is-resizing", dragState !== null && "is-dragging"]}
+  role="region"
+  aria-label="Compare versions"
+>
+  <!-- Single 52px top bar: Same width, Scroll sync, change arrows, Back -->
+  <header class="compare-topbar" data-tauri-drag-region>
+    <div class="topbar-controls">
+      <label class="same-width-toggle">
+        <input
+          type="checkbox"
+          checked={sameWidth}
+          onchange={handleSameWidthChange}
+        />
+        <span>Same width</span>
+      </label>
+
       <button
         type="button"
-        class="icon-btn"
-        aria-label="Delete file history"
+        class={["btn btn-compact", scrollSync && "btn-active"]}
+        aria-pressed={scrollSync}
+        onclick={() => (scrollSync = !scrollSync)}
+        aria-label="Toggle vertical scroll sync"
         data-tooltip
-        disabled={versions.length === 0}
-        onclick={(e) => void openDeleteModal(e)}
       >
-        <Trash2 size={16} strokeWidth={1.75} aria-hidden="true" />
+        <ArrowUpDown size={14} strokeWidth={1.75} aria-hidden="true" />
+        <span>Scroll sync</span>
       </button>
-    </div>
 
-    <div class="rail-notices">
-      {#if !historyHealthy}
-        <div class="rail-alert rail-alert-error" role="alert">
-          <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" />
-          <div class="rail-alert-body">
-            <strong>History unavailable</strong>
-            <span>
-              {historyError ?? "Files are still readable, but version history could not be loaded."}
-            </span>
-          </div>
-        </div>
-      {/if}
-
-      <p class="rail-notice">
-        <Info size={14} strokeWidth={1.75} aria-hidden="true" />
-        <span>Changes made while the app is closed appear as one version at next launch.</span>
-      </p>
-
-      {#if likelyRenamed}
-        <p class="rail-notice">
-          <Info size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span>Renamed files are tracked as new files.</span>
-        </p>
-      {/if}
-
-      {#if fileMissing}
-        <p class="rail-notice rail-notice-warn">
-          <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span>File deleted on disk. History is kept.</span>
-        </p>
-      {/if}
-    </div>
-
-    <div class="rail-list-header">
-      <span class="rail-section-label">Versions ({versions.length})</span>
-      {#if versions.length >= MIN_SELECT}
-        <span class="rail-hint">Select {MIN_SELECT}–{MAX_SELECT}</span>
-      {/if}
-    </div>
-
-    <div class="rail-list" role="list">
-      {#if versions.length === 0}
-        <p class="rail-empty">No history saved yet.</p>
-      {:else}
-        {#if versions.length === 1}
-          <p class="rail-single-note">No earlier version yet</p>
-        {/if}
-        {#each railItems as item (item.ver.id)}
-          <div
-            class={["version-row", item.isSelected && "selected"]}
-            role="listitem"
-          >
-            <input
-              type="checkbox"
-              class="version-checkbox"
-              checked={item.isSelected}
-              disabled={item.isDisabled}
-              aria-label={`Include v${item.ver.versionNumber} in comparison`}
-              onchange={(e) => {
-                e.stopPropagation();
-                handleCheckboxChange(item.ver.id, (e.currentTarget as HTMLInputElement).checked);
-              }}
-            />
-            <button
-              type="button"
-              class="version-row-btn"
-              onclick={() => handleVersionRowClick(item.ver.id)}
-            >
-              <div class="version-row-top">
-                <span class="version-id">
-                  {#if item.slot !== undefined}
-                    <span
-                      class="version-dot"
-                      style:background={`var(--slot-${item.slot})`}
-                      aria-hidden="true"
-                    ></span>
-                  {/if}
-                  <span class="version-num">v{item.ver.versionNumber}</span>
-                  {#if item.ver.isCurrent}
-                    <span class="version-current">current</span>
-                  {/if}
-                </span>
-                <span class="version-time">{formatRelativeTime(item.ver.createdAt)}</span>
-              </div>
-              <div class="version-row-meta">
-                <span class="source-badge">{item.ver.source}</span>
-                <span class="version-delta">
-                  <span class="delta-add">+{item.ver.addedLines}</span>
-                  <span class="delta-del">-{item.ver.removedLines}</span>
-                </span>
-              </div>
-            </button>
-          </div>
-        {/each}
-      {/if}
-    </div>
-  </aside>
-
-  <!-- Right main compare workspace -->
-  <div class="compare-main">
-    <div class="compare-toolbar" role="toolbar" aria-label="Compare controls">
-      <div class="toolbar-group">
-        <label class="range-control">
-          <span class="control-label">Width</span>
-          <input
-            type="range"
-            min={MIN_CARD_WIDTH}
-            max={MAX_CARD_WIDTH}
-            step="10"
-            value={sharedWidth}
-            oninput={handleSharedWidthInput}
-            aria-label="Shared card width"
-          />
-          <span class="control-value">{sharedWidth}px</span>
-        </label>
-
-        <label class="range-control">
-          <span class="control-label">Height</span>
-          <input
-            type="range"
-            min={MIN_CARD_HEIGHT}
-            max={MAX_CARD_HEIGHT}
-            step="10"
-            value={sharedHeight}
-            oninput={handleSharedHeightInput}
-            aria-label="Shared card height"
-          />
-          <span class="control-value">{sharedHeight}px</span>
-        </label>
-      </div>
-
-      <div class="toolbar-group">
-        <button
-          type="button"
-          class="btn btn-compact"
-          onclick={equaliseWidths}
-          aria-label="Equalise card widths"
-          data-tooltip
-        >
-          <Equal size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span>Equalise</span>
-        </button>
-
-        <button
-          type="button"
-          class="btn btn-compact"
-          onclick={resetLayout}
-          aria-label="Reset layout"
-          data-tooltip
-        >
-          <RotateCcw size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span>Reset</span>
-        </button>
-
-        <button
-          type="button"
-          class={["btn btn-compact", scrollSync && "btn-active"]}
-          aria-pressed={scrollSync}
-          onclick={() => (scrollSync = !scrollSync)}
-          aria-label="Toggle vertical scroll sync"
-          data-tooltip
-        >
-          <ArrowUpDown size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span>Scroll sync</span>
-        </button>
-      </div>
-
-      <div class="toolbar-group toolbar-group-end">
-        <div class="hunk-nav">
-          <button
-            type="button"
-            class="icon-btn"
-            aria-label="Previous change (p)"
-            data-tooltip
-            disabled={activeCardLoadedHunks.length === 0}
-            onclick={() => jumpHunk(-1)}
-          >
-            <ChevronUp size={16} strokeWidth={1.75} aria-hidden="true" />
-          </button>
-          <span class="hunk-status">
-            {#if activeCard && activeCardLoadedHunks.length > 0}
-              {activeCardHunkPos >= 0 ? activeCardHunkPos + 1 : 1}/{activeCardLoadedHunks.length}{#if activeCard.hasMore && activeCardHunkCount > activeCardLoadedHunks.length}+{/if}
-            {:else if activeCard && activeCardHunkCount > 0}
-              0 loaded
-            {:else if activeCard}
-              0 changes
-            {:else}
-              —
-            {/if}
-          </span>
-          <button
-            type="button"
-            class="icon-btn"
-            aria-label="Next change (n)"
-            data-tooltip
-            disabled={activeCardLoadedHunks.length === 0}
-            onclick={() => jumpHunk(1)}
-          >
-            <ChevronDown size={16} strokeWidth={1.75} aria-hidden="true" />
-          </button>
-        </div>
-
-        {#if loading && orderedCards.length > 0}
-          <span class="toolbar-loading">Updating…</span>
-        {/if}
-
+      <div class="hunk-nav">
         <button
           type="button"
           class="icon-btn"
-          aria-label="Close compare (Esc)"
+          aria-label="Previous change (p)"
           data-tooltip
-          onclick={onClose}
+          disabled={activeCardLoadedHunks.length === 0}
+          onclick={() => jumpHunk(-1)}
         >
-          <X size={16} strokeWidth={1.75} aria-hidden="true" />
+          <ChevronUp size={16} strokeWidth={1.75} aria-hidden="true" />
+        </button>
+        <span class="hunk-status">
+          {#if activeCard && activeCardLoadedHunks.length > 0}
+            {activeCardHunkPos >= 0 ? activeCardHunkPos + 1 : 1}/{activeCardLoadedHunks.length}{#if activeCard.hasMore && activeCardHunkCount > activeCardLoadedHunks.length}+{/if}
+          {:else if activeCard && activeCardHunkCount > 0}
+            0 loaded
+          {:else if activeCard}
+            0 changes
+          {:else}
+            —
+          {/if}
+        </span>
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Next change (n)"
+          data-tooltip
+          disabled={activeCardLoadedHunks.length === 0}
+          onclick={() => jumpHunk(1)}
+        >
+          <ChevronDown size={16} strokeWidth={1.75} aria-hidden="true" />
         </button>
       </div>
+
+      {#if loading && orderedCards.length > 0}
+        <span class="toolbar-loading">Updating…</span>
+      {/if}
     </div>
 
+    <div class="topbar-drag-spacer" data-tauri-drag-region></div>
+
+    <button
+      type="button"
+      class="btn"
+      onclick={onClose}
+      aria-label="Back (Esc)"
+      data-tooltip
+    >
+      Back
+    </button>
+  </header>
+
+  {#if banner}
+    <div class="compare-banner-strip" role="status">
+      <span>{banner}</span>
+      {#if onDismissBanner}
+        <button type="button" class="btn btn-compact" onclick={onDismissBanner}>
+          Dismiss
+        </button>
+      {/if}
+    </div>
+  {/if}
+
+  <div class="compare-body">
+    <!-- Left narrow history rail -->
+    <aside class="history-rail" aria-label="Version history">
+      <div class="rail-header">
+        <div class="rail-title-group">
+          <History size={16} strokeWidth={1.75} aria-hidden="true" />
+          <span class="rail-filename truncate">{fileName}</span>
+        </div>
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Delete file history"
+          data-tooltip
+          disabled={versions.length === 0}
+          onclick={(e) => void openDeleteModal(e)}
+        >
+          <Trash2 size={16} strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      </div>
+
+      <div class="rail-notices">
+        {#if !historyHealthy}
+          <div class="rail-alert rail-alert-error" role="alert">
+            <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" />
+            <div class="rail-alert-body">
+              <strong>History unavailable</strong>
+              <span>
+                {historyError ?? "Files are still readable, but version history could not be loaded."}
+              </span>
+            </div>
+          </div>
+        {/if}
+
+        <p class="rail-notice">
+          <Info size={14} strokeWidth={1.75} aria-hidden="true" />
+          <span>Changes made while the app is closed appear as one version at next launch.</span>
+        </p>
+
+        {#if likelyRenamed}
+          <p class="rail-notice">
+            <Info size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>Renamed files are tracked as new files.</span>
+          </p>
+        {/if}
+
+        {#if fileMissing}
+          <p class="rail-notice rail-notice-warn">
+            <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>File deleted on disk. History is kept.</span>
+          </p>
+        {/if}
+      </div>
+
+      <div class="rail-list-header">
+        <span class="rail-section-label">Versions ({versions.length})</span>
+        {#if versions.length >= MIN_SELECT}
+          <span class="rail-hint">Select {MIN_SELECT}–{MAX_SELECT}</span>
+        {/if}
+      </div>
+
+      <div class="rail-list" role="list">
+        {#if versions.length === 0}
+          <p class="rail-empty">No history saved yet.</p>
+        {:else}
+          {#if versions.length === 1}
+            <p class="rail-single-note">No earlier version yet</p>
+          {/if}
+          {#each railItems as item (item.ver.id)}
+            <div
+              class={["version-row", item.isSelected && "selected"]}
+              role="listitem"
+            >
+              <input
+                type="checkbox"
+                class="version-checkbox"
+                checked={item.isSelected}
+                disabled={item.isDisabled}
+                aria-label={`Include v${item.ver.versionNumber} in comparison`}
+                onchange={(e) => {
+                  e.stopPropagation();
+                  handleCheckboxChange(
+                    item.ver.id,
+                    (e.currentTarget as HTMLInputElement).checked,
+                  );
+                }}
+              />
+              <button
+                type="button"
+                class="version-row-btn"
+                onclick={() => handleVersionRowClick(item.ver.id)}
+              >
+                <div class="version-row-top">
+                  <span class="version-id">
+                    {#if item.slot !== undefined}
+                      <span
+                        class="version-dot"
+                        style:background={`var(--slot-${item.slot})`}
+                        aria-hidden="true"
+                      ></span>
+                    {/if}
+                    <span class="version-num">v{item.ver.versionNumber}</span>
+                    {#if item.ver.isCurrent}
+                      <span class="version-current">current</span>
+                    {/if}
+                  </span>
+                  <span class="version-time">{formatRelativeTime(item.ver.createdAt)}</span>
+                </div>
+                <div class="version-row-meta">
+                  <span class="source-badge">{item.ver.source}</span>
+                  <span class="version-delta">
+                    <span class="delta-add">+{item.ver.addedLines}</span>
+                    <span class="delta-del">-{item.ver.removedLines}</span>
+                  </span>
+                </div>
+              </button>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </aside>
+
+    <!-- Full-height horizontally scrolling tiled card strip -->
     <div class="cards-stage">
       {#if loading && orderedCards.length === 0}
         <div class="stage-empty">
@@ -1063,7 +1243,10 @@
           </p>
         </div>
       {:else}
-        <div class={["cards-row", maximizedId !== null && "cards-row-max"]}>
+        <div
+          class={["cards-row", maximizedId !== null && "cards-row-max"]}
+          bind:this={cardsRowEl}
+        >
           {#each cardViewItems as view (view.card.version.id)}
             {#if view.isMinimized && !view.isHiddenByMax}
               <button
@@ -1088,31 +1271,105 @@
                   view.isActive && "card-active",
                   view.isMaximized && "card-maximized",
                   view.isHiddenByMax && "card-hidden",
+                  view.isDragging && "card-dragging",
                 ]}
                 data-active={view.isActive ? "true" : "false"}
                 style:--card-accent={`var(--slot-${view.card.colorSlot})`}
                 style:width={view.isMaximized ? undefined : `${view.cardWidth}px`}
-                style:height={view.isMaximized ? undefined : `${view.cardHeight}px`}
                 {@attach attachCardEl(view.card.version.id)}
                 onpointerdown={() => (activeCardId = view.card.version.id)}
               >
                 <header class="card-header">
-                  <div class="card-header-top">
+                  <div class="card-toolbar-row">
+                    <button
+                      type="button"
+                      class="icon-btn icon-btn-sm drag-grip"
+                      aria-label={`Reorder v${view.card.version.versionNumber} (drag or Alt+Arrow)`}
+                      data-tooltip
+                      disabled={maximizedId !== null || orderedCards.length < 2}
+                      onpointerdown={(e) => startDragReorder(view.card.version.id, e)}
+                      onpointermove={moveDragReorder}
+                      onpointerup={endDragReorder}
+                      onpointercancel={endDragReorder}
+                      onkeydown={(e) => handleGripKeydown(view.card.version.id, e)}
+                    >
+                      <GripVertical size={14} strokeWidth={1.75} aria-hidden="true" />
+                    </button>
+
+                    <button
+                      type="button"
+                      class="icon-btn icon-btn-sm"
+                      aria-label={`Previous version for v${view.card.version.versionNumber}`}
+                      data-tooltip
+                      disabled={loading || view.prevVersionId === null}
+                      onclick={() => stepCardVersion(view.card.version.id, -1)}
+                    >
+                      <ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />
+                    </button>
+
+                    <button
+                      type="button"
+                      class="icon-btn icon-btn-sm"
+                      aria-label={`Next version for v${view.card.version.versionNumber}`}
+                      data-tooltip
+                      disabled={loading || view.nextVersionId === null}
+                      onclick={() => stepCardVersion(view.card.version.id, 1)}
+                    >
+                      <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
+                    </button>
+
                     <div class="card-title-group">
                       <span
                         class="version-dot"
                         style:background={`var(--slot-${view.card.colorSlot})`}
                         aria-hidden="true"
                       ></span>
-                      <span class="card-version">v{view.card.version.versionNumber}</span>
-                      <span class="card-time truncate">
-                        {formatExactTimestamp(view.card.version.createdAt)}
+                      <span class="card-summary truncate">
+                        v{view.card.version.versionNumber} · {formatExactTimestamp(view.card.version.createdAt)} · {view.card.version.source}
                       </span>
                     </div>
+                  </div>
+
+                  <div class="card-toolbar-sub">
+                    <div class="card-stats">
+                      {#if view.card.baseVersionId !== null}
+                        <span class="version-delta">
+                          <span class="delta-add">+{view.card.addedLines}</span>
+                          <span class="delta-del">-{view.card.removedLines}</span>
+                        </span>
+                      {:else}
+                        <span class="card-base-label">Baseline</span>
+                      {/if}
+                    </div>
+
                     <div class="card-window-actions">
                       <button
                         type="button"
-                        class="icon-btn"
+                        class="btn btn-restore"
+                        disabled={loading || (view.card.version.isCurrent && !fileMissing)}
+                        aria-label={view.card.version.isCurrent && !fileMissing
+                          ? `v${view.card.version.versionNumber} is already on disk`
+                          : `Restore v${view.card.version.versionNumber}`}
+                        data-tooltip
+                        onclick={(e) => void openRestoreModal(view.card.version, e)}
+                      >
+                        <RotateCcw size={13} strokeWidth={1.75} aria-hidden="true" />
+                        <span>{view.card.version.isCurrent && !fileMissing ? "Current" : "Restore"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        class="icon-btn icon-btn-sm"
+                        aria-label={`Minimise v${view.card.version.versionNumber}`}
+                        data-tooltip
+                        onclick={() => toggleMinimise(view.card.version.id)}
+                      >
+                        <Minus size={14} strokeWidth={1.75} aria-hidden="true" />
+                      </button>
+
+                      <button
+                        type="button"
+                        class="icon-btn icon-btn-sm"
                         aria-label={view.isMaximized
                           ? `Restore v${view.card.version.versionNumber} size`
                           : `Maximise v${view.card.version.versionNumber}`}
@@ -1125,18 +1382,10 @@
                           <Maximize2 size={14} strokeWidth={1.75} aria-hidden="true" />
                         {/if}
                       </button>
+
                       <button
                         type="button"
-                        class="icon-btn"
-                        aria-label={`Minimise v${view.card.version.versionNumber}`}
-                        data-tooltip
-                        onclick={() => toggleMinimise(view.card.version.id)}
-                      >
-                        <Minus size={14} strokeWidth={1.75} aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        class="icon-btn"
+                        class="icon-btn icon-btn-sm"
                         aria-label={`Close v${view.card.version.versionNumber}`}
                         data-tooltip
                         onclick={() => closeCard(view.card.version.id)}
@@ -1144,33 +1393,6 @@
                         <X size={14} strokeWidth={1.75} aria-hidden="true" />
                       </button>
                     </div>
-                  </div>
-
-                  <div class="card-header-sub">
-                    <div class="card-stats">
-                      <span class="source-badge">{view.card.version.source}</span>
-                      {#if view.card.baseVersionId !== null}
-                        <span class="version-delta">
-                          <span class="delta-add">+{view.card.addedLines}</span>
-                          <span class="delta-del">-{view.card.removedLines}</span>
-                        </span>
-                      {:else}
-                        <span class="card-base-label">Baseline</span>
-                      {/if}
-                    </div>
-                    <button
-                      type="button"
-                      class="btn btn-compact"
-                      disabled={loading || (view.card.version.isCurrent && !fileMissing)}
-                      aria-label={view.card.version.isCurrent && !fileMissing
-                        ? `v${view.card.version.versionNumber} is already on disk`
-                        : `Restore this version (v${view.card.version.versionNumber})`}
-                      data-tooltip
-                      onclick={(e) => void openRestoreModal(view.card.version, e)}
-                    >
-                      <RotateCcw size={13} strokeWidth={1.75} aria-hidden="true" />
-                      <span>{view.card.version.isCurrent && !fileMissing ? "Current" : "Restore"}</span>
-                    </button>
                   </div>
                 </header>
 
@@ -1223,34 +1445,46 @@
 
                 {#if !view.isMaximized}
                   <div
-                    class="resize-handle-right"
+                    class={[
+                      "resize-handle resize-handle-left",
+                      resizeState?.cardId === view.card.version.id &&
+                        resizeState.side === "left" &&
+                        "active",
+                    ]}
                     role="slider"
                     aria-orientation="vertical"
-                    aria-label={`Resize v${view.card.version.versionNumber} width`}
+                    aria-label={`Resize v${view.card.version.versionNumber} left edge`}
                     aria-valuenow={view.cardWidth}
                     aria-valuemin={MIN_CARD_WIDTH}
                     aria-valuemax={MAX_DRAG_CARD_WIDTH}
                     tabindex="0"
-                    onpointerdown={(e) => startResize(view.card.version.id, "width", e)}
+                    onpointerdown={(e) => startResize(view.card.version.id, "left", e)}
                     onpointermove={moveResize}
                     onpointerup={endResize}
                     onpointercancel={endResize}
-                    onkeydown={(e) => handleResizeKeydown(view.card.version.id, "width", e)}
+                    ondblclick={() => resetCardWidth(view.card.version.id)}
+                    onkeydown={(e) => handleResizeKeydown(view.card.version.id, "left", e)}
                   ></div>
                   <div
-                    class="resize-handle-bottom"
+                    class={[
+                      "resize-handle resize-handle-right",
+                      resizeState?.cardId === view.card.version.id &&
+                        resizeState.side === "right" &&
+                        "active",
+                    ]}
                     role="slider"
-                    aria-orientation="horizontal"
-                    aria-label={`Resize v${view.card.version.versionNumber} height`}
-                    aria-valuenow={view.cardHeight}
-                    aria-valuemin={MIN_CARD_HEIGHT}
-                    aria-valuemax={MAX_CARD_HEIGHT}
+                    aria-orientation="vertical"
+                    aria-label={`Resize v${view.card.version.versionNumber} right edge`}
+                    aria-valuenow={view.cardWidth}
+                    aria-valuemin={MIN_CARD_WIDTH}
+                    aria-valuemax={MAX_DRAG_CARD_WIDTH}
                     tabindex="0"
-                    onpointerdown={(e) => startResize(view.card.version.id, "height", e)}
+                    onpointerdown={(e) => startResize(view.card.version.id, "right", e)}
                     onpointermove={moveResize}
                     onpointerup={endResize}
                     onpointercancel={endResize}
-                    onkeydown={(e) => handleResizeKeydown(view.card.version.id, "height", e)}
+                    ondblclick={() => resetCardWidth(view.card.version.id)}
+                    onkeydown={(e) => handleResizeKeydown(view.card.version.id, "right", e)}
                   ></div>
                 {/if}
               </article>
@@ -1391,15 +1625,27 @@
     --warn-border: #c2410c;
     --warn-bg: #fff3eb;
 
-    position: fixed;
-    inset: 52px 0 0 0;
-    z-index: 35;
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
     display: flex;
+    flex-direction: column;
     background: var(--reader);
     color: var(--text);
     font-family: var(--ui-font);
     font-size: 13px;
-    border-top: 1px solid var(--line);
+  }
+
+  .compare-root.is-resizing {
+    cursor: col-resize;
+    user-select: none;
+  }
+
+  .compare-root.is-dragging {
+    cursor: grabbing;
+    user-select: none;
   }
 
   :global(html[data-theme="dark"]) .compare-root {
@@ -1434,6 +1680,99 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* Single 52px top bar (Same width, Scroll sync, change arrows, Back) */
+  .compare-topbar {
+    height: 52px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 16px 0 84px;
+    background: var(--sidebar);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .topbar-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .topbar-drag-spacer {
+    flex: 1;
+    height: 100%;
+    min-width: 16px;
+  }
+
+  .same-width-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 6px;
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+  }
+
+  .same-width-toggle:hover {
+    background: var(--selected);
+  }
+
+  .same-width-toggle input[type="checkbox"] {
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .hunk-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding-left: 8px;
+    border-left: 1px solid var(--line);
+  }
+
+  .hunk-status {
+    min-width: 56px;
+    text-align: center;
+    font-family: var(--mono-font);
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .toolbar-loading {
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .compare-banner-strip {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 16px;
+    background: var(--list);
+    border-bottom: 1px solid var(--line);
+    color: var(--text);
+    font-size: 13px;
+  }
+
+  .compare-body {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
   }
 
   /* Left history rail */
@@ -1694,89 +2033,6 @@
     border-radius: 4px;
   }
 
-  /* Main compare workspace */
-  .compare-main {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    background: var(--reader);
-  }
-
-  .compare-toolbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 12px;
-    padding: 8px 16px;
-    background: var(--list);
-    border-bottom: 1px solid var(--line);
-    flex-shrink: 0;
-  }
-
-  .toolbar-group {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .toolbar-group-end {
-    margin-left: auto;
-  }
-
-  .range-control {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-
-  .range-control input[type="range"] {
-    width: 88px;
-    accent-color: var(--accent);
-    cursor: pointer;
-  }
-
-  .control-label {
-    white-space: nowrap;
-  }
-
-  .control-value {
-    width: 40px;
-    font-family: var(--mono-font);
-    font-size: 11px;
-    color: var(--text);
-    text-align: right;
-    flex-shrink: 0;
-  }
-
-  .hunk-nav {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding-left: 8px;
-    border-left: 1px solid var(--line);
-  }
-
-  .hunk-status {
-    min-width: 56px;
-    text-align: center;
-    font-family: var(--mono-font);
-    font-size: 11px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
-
-  .toolbar-loading {
-    font-size: 12px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
-
   /* Buttons */
   .icon-btn {
     appearance: none;
@@ -1794,6 +2050,11 @@
     flex-shrink: 0;
   }
 
+  .icon-btn-sm {
+    width: 24px;
+    height: 24px;
+  }
+
   .icon-btn:hover:not(:disabled) {
     background: var(--selected);
     color: var(--text);
@@ -1802,6 +2063,15 @@
   .icon-btn:disabled {
     opacity: 0.4;
     cursor: default;
+  }
+
+  .drag-grip {
+    cursor: grab;
+    touch-action: none;
+  }
+
+  .drag-grip:active:not(:disabled) {
+    cursor: grabbing;
   }
 
   .btn {
@@ -1830,6 +2100,15 @@
   .btn-compact {
     font-size: 12px;
     padding: 4px 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .btn-restore {
+    font-size: 11px;
+    padding: 2px 8px;
+    height: 24px;
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -1873,23 +2152,27 @@
     opacity: 0.9;
   }
 
-  /* Cards stage */
+  /* Tiled full-height horizontal card strip */
   .cards-stage {
     flex: 1;
     min-width: 0;
     min-height: 0;
     overflow-x: auto;
-    overflow-y: auto;
-    padding: 16px;
-    background: var(--reader);
+    overflow-y: hidden;
+    padding: 8px;
+    background: var(--sidebar);
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
   }
 
   .stage-empty {
     height: 100%;
-    min-height: 240px;
     display: flex;
     align-items: center;
     justify-content: center;
+    border-radius: 8px;
+    background: var(--reader);
+    border: 1px solid var(--line);
   }
 
   .stage-empty-text {
@@ -1900,19 +2183,21 @@
 
   .cards-row {
     display: flex;
-    align-items: flex-start;
-    gap: 12px;
-    min-height: 100%;
+    align-items: stretch;
+    gap: 8px;
+    height: 100%;
+    min-width: min-content;
   }
 
   .cards-row-max {
-    height: 100%;
+    min-width: 0;
+    width: 100%;
   }
 
   .card-minimized {
     appearance: none;
-    width: 40px;
-    min-height: 160px;
+    width: 36px;
+    height: 100%;
     flex-shrink: 0;
     padding: 12px 4px;
     border-radius: 8px;
@@ -1941,8 +2226,8 @@
 
   .version-card {
     position: relative;
-    min-width: 280px;
-    min-height: 260px;
+    min-width: 320px;
+    height: 100%;
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
@@ -1957,11 +2242,15 @@
     border-color: var(--card-accent);
   }
 
+  .version-card.card-dragging {
+    opacity: 0.72;
+  }
+
   .version-card.card-maximized {
     flex: 1;
     width: auto;
+    min-width: 0;
     height: 100%;
-    min-height: 260px;
   }
 
   .version-card.card-hidden {
@@ -1972,7 +2261,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    padding: 8px;
+    padding: 6px 8px;
     border-bottom: 1px solid var(--line);
     background: color-mix(in srgb, var(--card-accent) 6%, var(--list));
     flex-shrink: 0;
@@ -1982,53 +2271,42 @@
     background: color-mix(in srgb, var(--card-accent) 11%, var(--list));
   }
 
-  .card-header-top {
+  .card-toolbar-row {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+    gap: 2px;
+    min-width: 0;
   }
 
   .card-title-group {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
     flex: 1;
+    padding-left: 4px;
   }
 
-  .card-version {
+  .card-summary {
     font-family: var(--mono-font);
-    font-size: 13px;
+    font-size: 11px;
     font-weight: 600;
     color: var(--text);
-    flex-shrink: 0;
-  }
-
-  .card-time {
-    font-size: 11px;
-    color: var(--muted);
     min-width: 0;
   }
 
-  .card-window-actions {
-    display: flex;
-    align-items: center;
-    gap: 0;
-    flex-shrink: 0;
-  }
-
-  .card-header-sub {
+  .card-toolbar-sub {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    padding-left: 4px;
   }
 
   .card-stats {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
   }
 
@@ -2037,12 +2315,20 @@
     color: var(--muted);
   }
 
-  /* Diff lines (plain text only) */
+  .card-window-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  /* Diff lines (plain text, wrapped so horizontal swipe always scrolls the strip) */
   .card-body {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
+    overscroll-behavior-x: auto;
     padding: 8px 0 16px;
     font-family: var(--mono-font);
     font-size: 12px;
@@ -2059,6 +2345,7 @@
     border-left: 2px solid transparent;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   .diff-line.diff-add {
@@ -2110,6 +2397,9 @@
   .diff-text {
     flex: 1;
     min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   .diff-word-add {
@@ -2140,47 +2430,52 @@
     color: var(--muted);
   }
 
-  /* Resize handles */
-  .resize-handle-right {
+  /* Edge resize handles with col-resize cursor and thin highlight */
+  .resize-handle {
     position: absolute;
     top: 0;
-    right: 0;
-    bottom: 8px;
+    bottom: 0;
     width: 8px;
     cursor: col-resize;
     background: transparent;
     touch-action: none;
+    z-index: 4;
   }
 
-  .resize-handle-right:hover {
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
-  }
-
-  .resize-handle-right:focus-visible {
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
-    outline: 2px solid var(--accent);
-    outline-offset: -2px;
-  }
-
-  .resize-handle-bottom {
-    position: absolute;
+  .resize-handle-left {
     left: 0;
-    right: 8px;
+  }
+
+  .resize-handle-right {
+    right: 0;
+  }
+
+  .resize-handle::after {
+    content: "";
+    position: absolute;
+    top: 0;
     bottom: 0;
-    height: 8px;
-    cursor: row-resize;
+    width: 2px;
     background: transparent;
-    touch-action: none;
+    transition: background-color 120ms ease;
   }
 
-  .resize-handle-bottom:hover {
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
+  .resize-handle-left::after {
+    left: 0;
   }
 
-  .resize-handle-bottom:focus-visible {
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
-    outline: 2px solid var(--accent);
-    outline-offset: -2px;
+  .resize-handle-right::after {
+    right: 0;
+  }
+
+  .resize-handle:hover::after,
+  .resize-handle.active::after,
+  .resize-handle:focus-visible::after {
+    background: var(--accent);
+  }
+
+  .resize-handle:focus-visible {
+    outline: none;
   }
 
   /* Confirm modals (10px radius) */

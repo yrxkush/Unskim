@@ -261,17 +261,38 @@ pub fn build_compare_payload(
         chunk_offset,
         chunk_limit,
     } = req;
-    let all_versions = history.list_versions(canonical_path)?;
-    let by_id: HashMap<i64, VersionMeta> = all_versions.into_iter().map(|v| (v.id, v)).collect();
-
-    let mut chosen: Vec<VersionMeta> = version_ids
+    let mut chrono_versions = history.list_versions(canonical_path)?;
+    chrono_versions.sort_by_key(|v| (v.version_number, v.created_at, v.id));
+    let pos_by_id: HashMap<i64, usize> = chrono_versions
         .iter()
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .filter_map(|id| by_id.get(id).cloned())
+        .enumerate()
+        .map(|(idx, v)| (v.id, idx))
         .collect();
-    chosen.sort_by_key(|v| v.version_number);
-    chosen.truncate(5);
+
+    // Preserve caller's requested card order (deduplicating while keeping first occurrence).
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+    let mut chosen: Vec<(usize, VersionMeta)> = Vec::new();
+    for id in version_ids {
+        if seen_ids.insert(*id)
+            && let Some(&pos) = pos_by_id.get(id)
+        {
+            chosen.push((pos, chrono_versions[pos].clone()));
+            if chosen.len() == 5 {
+                break;
+            }
+        }
+    }
+
+    // Assign stable color slots by chronological rank among the chosen cards so reordering
+    // never swaps card colors or gutter dot colors.
+    let mut chrono_chosen_ids: Vec<(usize, i64)> =
+        chosen.iter().map(|(pos, v)| (*pos, v.id)).collect();
+    chrono_chosen_ids.sort_by_key(|(pos, _)| *pos);
+    let slot_by_id: HashMap<i64, u8> = chrono_chosen_ids
+        .iter()
+        .enumerate()
+        .map(|(rank, (_, id))| (*id, (rank % 5) as u8))
+        .collect();
 
     let (file_missing, disk_hash) = match read_file_bytes_contained(
         canonical_path,
@@ -285,22 +306,35 @@ pub fn build_compare_payload(
         Err(_) => (true, None),
     };
 
-    let limit = chunk_limit.clamp(50, 2000);
-    let mut cards: Vec<CompareCardData> = Vec::with_capacity(chosen.len());
-    let mut prev_bytes: Option<Vec<u8>> = None;
-    let mut prev_version_id: Option<i64> = None;
-    // Track line text -> introducing version id across chosen cards (simple deterministic origin map).
+    // Track line text -> introducing version id in chronological order across the chosen cards
+    // so gutter dot colors remain invariant when cards are reordered.
+    struct ComputedCardDiff {
+        base_version_id: Option<i64>,
+        all_rows: Vec<CompareLineCell>,
+        added_lines: usize,
+        removed_lines: usize,
+        hunk_count: usize,
+    }
+
     let mut line_origins: HashMap<String, i64> = HashMap::new();
+    let mut computed_by_id: HashMap<i64, ComputedCardDiff> = HashMap::new();
+    let mut byte_cache: HashMap<i64, Vec<u8>> = HashMap::new();
 
-    for (slot_idx, version) in chosen.into_iter().enumerate() {
-        let bytes = history
-            .get_version_bytes(canonical_path, version.id)?
-            .unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes);
-        let color_slot = (slot_idx % 5) as u8;
-
-        let (all_rows, added_lines, removed_lines, hunk_count) = match &prev_bytes {
+    for (pos, version_id) in chrono_chosen_ids {
+        let version = &chrono_versions[pos];
+        let bytes = if let Some(b) = byte_cache.get(&version_id) {
+            b.clone()
+        } else {
+            let b = history
+                .get_version_bytes(canonical_path, version_id)?
+                .unwrap_or_default();
+            byte_cache.insert(version_id, b.clone());
+            b
+        };
+        let prev_meta = pos.checked_sub(1).map(|i| &chrono_versions[i]);
+        let (base_version_id, all_rows, added_lines, removed_lines, hunk_count) = match prev_meta {
             None => {
+                let text = String::from_utf8_lossy(&bytes);
                 let mut rows = Vec::new();
                 for (i, line) in text.lines().enumerate() {
                     let owned = line.to_string();
@@ -314,10 +348,19 @@ pub fn build_compare_payload(
                         hunk_index: None,
                     });
                 }
-                (rows, 0, 0, 0)
+                (None, rows, 0, 0, 0)
             }
-            Some(base) => {
-                if let Some(diff) = compute_diff(base, &bytes) {
+            Some(prev) => {
+                let prev_bytes = if let Some(b) = byte_cache.get(&prev.id) {
+                    b.clone()
+                } else {
+                    let b = history
+                        .get_version_bytes(canonical_path, prev.id)?
+                        .unwrap_or_default();
+                    byte_cache.insert(prev.id, b.clone());
+                    b
+                };
+                if let Some(diff) = compute_diff(&prev_bytes, &bytes) {
                     let mut rows = Vec::with_capacity(diff.lines.len());
                     for line in diff.lines {
                         let line_no = match line.kind {
@@ -328,7 +371,7 @@ pub fn build_compare_payload(
                             line_origins.entry(line.text.clone()).or_insert(version.id);
                             Some(version.id)
                         } else {
-                            line_origins.get(&line.text).copied().or(prev_version_id)
+                            line_origins.get(&line.text).copied().or(Some(prev.id))
                         };
                         rows.push(CompareLineCell {
                             line_no,
@@ -339,13 +382,44 @@ pub fn build_compare_payload(
                             hunk_index: line.hunk_index,
                         });
                     }
-                    (rows, diff.added_lines, diff.removed_lines, diff.hunk_count)
+                    (
+                        Some(prev.id),
+                        rows,
+                        diff.added_lines,
+                        diff.removed_lines,
+                        diff.hunk_count,
+                    )
                 } else {
-                    (Vec::new(), 0, 0, 0)
+                    (Some(prev.id), Vec::new(), 0, 0, 0)
                 }
             }
         };
+        computed_by_id.insert(
+            version_id,
+            ComputedCardDiff {
+                base_version_id,
+                all_rows,
+                added_lines,
+                removed_lines,
+                hunk_count,
+            },
+        );
+    }
 
+    let limit = chunk_limit.clamp(50, 2000);
+    let mut cards: Vec<CompareCardData> = Vec::with_capacity(chosen.len());
+    for (_, version) in chosen {
+        let Some(ComputedCardDiff {
+            base_version_id,
+            all_rows,
+            added_lines,
+            removed_lines,
+            hunk_count,
+        }) = computed_by_id.remove(&version.id)
+        else {
+            continue;
+        };
+        let color_slot = slot_by_id.get(&version.id).copied().unwrap_or(0);
         let total_rows = all_rows.len();
         let start = chunk_offset.min(total_rows);
         let end = (start + limit).min(total_rows);
@@ -353,9 +427,9 @@ pub fn build_compare_payload(
         let has_more = end < total_rows;
 
         cards.push(CompareCardData {
-            version: version.clone(),
+            version,
             color_slot,
-            base_version_id: prev_version_id,
+            base_version_id,
             added_lines,
             removed_lines,
             hunk_count,
@@ -364,9 +438,6 @@ pub fn build_compare_payload(
             rows,
             has_more,
         });
-
-        prev_version_id = Some(version.id);
-        prev_bytes = Some(bytes);
     }
 
     Ok(ComparePayload {
@@ -615,5 +686,251 @@ mod tests {
         .unwrap();
         assert_eq!(db.get_snapshot(fid).unwrap().unwrap(), b"# V2\n");
         assert!(!db.is_file_clean(fid).unwrap());
+    }
+
+    #[test]
+    fn header_counts_match_diff_rows_and_reorder_preserves_diffs() {
+        let v1 = b"# Release Plan\n\nGoal: calm editing.\n";
+        let (dir, db, mut history, pid, fid, canon) = setup_file(v1);
+        let mut self_writes = HashMap::new();
+
+        // v2 adds a line tagged "(v2)"
+        let v2 = b"# Release Plan\n\nGoal: calm editing.\n- Note from agent (v2)\n";
+        let h1 = md_core::blake3_hex(v1);
+        write_and_sync_file(
+            &db,
+            Some(&mut history),
+            &mut self_writes,
+            fid,
+            pid,
+            dir.path(),
+            &canon,
+            v2,
+            Some(&h1),
+            false,
+        )
+        .unwrap();
+
+        // v3 removes the "(v2)" line and adds 4 new lines -> exactly +4 -1 vs v2.
+        let v3 = b"# Release Plan\n\nGoal: calm editing.\n- Tile cards full height\n- Wrap long lines inside cards\n- Drag grip to reorder\n- Remember card widths\n";
+        let h2 = md_core::blake3_hex(v2);
+        write_and_sync_file(
+            &db,
+            Some(&mut history),
+            &mut self_writes,
+            fid,
+            pid,
+            dir.path(),
+            &canon,
+            v3,
+            Some(&h2),
+            false,
+        )
+        .unwrap();
+
+        // v4 edits one line and adds another.
+        let v4 = b"# Release Plan\n\nGoal: calm tiled editing.\n- Tile cards full height\n- Wrap long lines inside cards\n- Drag grip to reorder\n- Remember card widths\n- Step prev and next version\n";
+        let h3 = md_core::blake3_hex(v3);
+        write_and_sync_file(
+            &db,
+            Some(&mut history),
+            &mut self_writes,
+            fid,
+            pid,
+            dir.path(),
+            &canon,
+            v4,
+            Some(&h3),
+            false,
+        )
+        .unwrap();
+
+        // v5 removes one line.
+        let v5 = b"# Release Plan\n\nGoal: calm tiled editing.\n- Tile cards full height\n- Wrap long lines inside cards\n- Drag grip to reorder\n- Step prev and next version\n";
+        let h4 = md_core::blake3_hex(v4);
+        write_and_sync_file(
+            &db,
+            Some(&mut history),
+            &mut self_writes,
+            fid,
+            pid,
+            dir.path(),
+            &canon,
+            v5,
+            Some(&h4),
+            false,
+        )
+        .unwrap();
+
+        let all = history.list_versions(&canon).unwrap();
+        assert_eq!(all.len(), 5);
+        let id = |n: usize| all.iter().find(|v| v.version_number == n).unwrap().id;
+
+        // Request [v3, v4, v5] even though v1 and v2 are NOT selected.
+        let ordered = build_compare_payload(
+            &history,
+            ComparePayloadRequest {
+                file_id: fid,
+                file_name: "note.md".to_string(),
+                canonical_path: &canon,
+                project_root: dir.path(),
+                version_ids: &[id(3), id(4), id(5)],
+                chunk_offset: 0,
+                chunk_limit: 400,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            ordered
+                .cards
+                .iter()
+                .map(|c| c.version.version_number)
+                .collect::<Vec<_>>(),
+            vec![3, 4, 5]
+        );
+
+        for card in &ordered.cards {
+            let insert_rows = card
+                .rows
+                .iter()
+                .filter(|r| r.kind == DiffLineKind::Insert)
+                .count();
+            let delete_rows = card
+                .rows
+                .iter()
+                .filter(|r| r.kind == DiffLineKind::Delete)
+                .count();
+            assert_eq!(
+                card.added_lines, insert_rows,
+                "v{} added_lines must match insert rows",
+                card.version.version_number
+            );
+            assert_eq!(
+                card.removed_lines, delete_rows,
+                "v{} removed_lines must match delete rows",
+                card.version.version_number
+            );
+            assert_eq!(
+                card.added_lines, card.version.added_lines,
+                "v{} card added_lines must match stored version metadata",
+                card.version.version_number
+            );
+            assert_eq!(
+                card.removed_lines, card.version.removed_lines,
+                "v{} card removed_lines must match stored version metadata",
+                card.version.removed_lines
+            );
+        }
+
+        let card_v3 = &ordered.cards[0];
+        assert_eq!(card_v3.base_version_id, Some(id(2)));
+        assert_eq!(card_v3.added_lines, 4);
+        assert_eq!(card_v3.removed_lines, 1);
+        assert!(
+            card_v3
+                .rows
+                .iter()
+                .any(|r| r.kind == DiffLineKind::Delete && r.text.contains("(v2)")),
+            "v3 must show the removed (v2) line"
+        );
+
+        // Reorder to [v5, v3, v4]: order is preserved AND every diff, base, color slot, and row matches.
+        let reordered = build_compare_payload(
+            &history,
+            ComparePayloadRequest {
+                file_id: fid,
+                file_name: "note.md".to_string(),
+                canonical_path: &canon,
+                project_root: dir.path(),
+                version_ids: &[id(5), id(3), id(4)],
+                chunk_offset: 0,
+                chunk_limit: 400,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            reordered
+                .cards
+                .iter()
+                .map(|c| c.version.version_number)
+                .collect::<Vec<_>>(),
+            vec![5, 3, 4]
+        );
+        for orig in &ordered.cards {
+            let moved = reordered
+                .cards
+                .iter()
+                .find(|c| c.version.id == orig.version.id)
+                .unwrap();
+            assert_eq!(moved.base_version_id, orig.base_version_id);
+            assert_eq!(moved.color_slot, orig.color_slot);
+            assert_eq!(moved.added_lines, orig.added_lines);
+            assert_eq!(moved.removed_lines, orig.removed_lines);
+            assert_eq!(moved.hunk_count, orig.hunk_count);
+            assert_eq!(moved.rows.len(), orig.rows.len());
+            for (a, b) in orig.rows.iter().zip(moved.rows.iter()) {
+                assert_eq!(a.kind, b.kind);
+                assert_eq!(a.text, b.text);
+                assert_eq!(a.introduced_by_version_id, b.introduced_by_version_id);
+            }
+        }
+
+        // True baseline v1 has no predecessor and 0/0 counts.
+        let with_v1 = build_compare_payload(
+            &history,
+            ComparePayloadRequest {
+                file_id: fid,
+                file_name: "note.md".to_string(),
+                canonical_path: &canon,
+                project_root: dir.path(),
+                version_ids: &[id(1), id(2)],
+                chunk_offset: 0,
+                chunk_limit: 400,
+            },
+        )
+        .unwrap();
+        assert_eq!(with_v1.cards[0].base_version_id, None);
+        assert_eq!(with_v1.cards[0].added_lines, 0);
+        assert_eq!(with_v1.cards[0].removed_lines, 0);
+        assert!(
+            with_v1.cards[0]
+                .rows
+                .iter()
+                .all(|r| r.kind == DiffLineKind::Equal)
+        );
+        assert_eq!(with_v1.cards[1].base_version_id, Some(id(1)));
+        assert_eq!(with_v1.cards[1].added_lines, 1);
+        assert_eq!(with_v1.cards[1].removed_lines, 0);
+
+        // Optional fixture export for real-payload screenshot verification.
+        if let Ok(out_dir) = std::env::var("EXPORT_COMPARE_FIXTURE_DIR") {
+            let out_path = Path::new(&out_dir);
+            std::fs::create_dir_all(out_path).unwrap();
+            let five = build_compare_payload(
+                &history,
+                ComparePayloadRequest {
+                    file_id: fid,
+                    file_name: "note.md".to_string(),
+                    canonical_path: &canon,
+                    project_root: dir.path(),
+                    version_ids: &[id(1), id(2), id(3), id(4), id(5)],
+                    chunk_offset: 0,
+                    chunk_limit: 400,
+                },
+            )
+            .unwrap();
+            let bundle = serde_json::json!({
+                "versions": all,
+                "three": ordered,
+                "five": five,
+            });
+            std::fs::write(
+                out_path.join("compare-real.json"),
+                serde_json::to_string_pretty(&bundle).unwrap(),
+            )
+            .unwrap();
+        }
     }
 }

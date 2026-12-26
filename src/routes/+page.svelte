@@ -3541,62 +3541,35 @@
 
 {#if compareOpen}
   <div class="compare-shell">
-    <header class="compare-topbar" data-tauri-drag-region>
-      <div class="compare-topbar-title" data-tauri-drag-region>
-        <History size={16} strokeWidth={1.75} />
-        <span class="reader-filename">{compareFileName}</span>
-        <span class="reader-path">Version history</span>
-      </div>
-      <div class="reader-actions">
-        <button
-          type="button"
-          class="btn"
-          onclick={closeCompareView}
-        >
-          Back
-        </button>
-      </div>
-    </header>
-
-    {#if compareBanner}
-      <div class="compare-banner-strip" role="status">
-        <span>{compareBanner}</span>
-        <button
-          type="button"
-          class="btn"
-          onclick={() => (compareBanner = null)}
-        >
-          Dismiss
-        </button>
-      </div>
-    {/if}
-
-    <div class="compare-body-wrap">
-      <CompareView
-        fileName={compareFileName}
-        fileMissing={compareHistory?.fileMissing ?? false}
-        likelyRenamed={compareHistory?.likelyRenamed ?? false}
-        historyHealthy={compareHistory?.historyHealthy ?? historyStatus.healthy}
-        historyEnabled={compareHistory?.historyEnabled ?? historyStatus.enabled}
-        historyError={compareHistory?.errorMessage ?? historyStatus.errorMessage}
-        versions={compareHistory?.versions ?? []}
-        payload={comparePayload}
-        loading={compareLoading}
-        onSelectVersions={(ids) => {
-          void selectCompareVersions(ids);
-        }}
-        onLoadMore={(versionId, nextOffset) => {
-          void loadMoreCompareRows(versionId, nextOffset);
-        }}
-        onRestore={(versionId, expectedHash) => {
-          void handleCompareRestore(versionId, expectedHash, false);
-        }}
-        onDeleteFileHistory={() => {
-          void handleDeleteFileHistory();
-        }}
-        onClose={closeCompareView}
-      />
-    </div>
+    <CompareView
+      fileName={compareFileName}
+      fileMissing={compareHistory?.fileMissing ?? false}
+      likelyRenamed={compareHistory?.likelyRenamed ?? false}
+      historyHealthy={compareHistory?.historyHealthy ?? historyStatus.healthy}
+      historyEnabled={compareHistory?.historyEnabled ?? historyStatus.enabled}
+      historyError={compareHistory?.errorMessage ?? historyStatus.errorMessage}
+      banner={compareBanner}
+      onDismissBanner={() => (compareBanner = null)}
+      versions={compareHistory?.versions ?? []}
+      payload={comparePayload}
+      loading={compareLoading}
+      onSelectVersions={(ids) => {
+        void selectCompareVersions(ids);
+      }}
+      onReorderVersions={(ids) => {
+        compareSelectedIds = ids;
+      }}
+      onLoadMore={(versionId, nextOffset) => {
+        void loadMoreCompareRows(versionId, nextOffset);
+      }}
+      onRestore={(versionId, expectedHash) => {
+        void handleCompareRestore(versionId, expectedHash, false);
+      }}
+      onDeleteFileHistory={() => {
+        void handleDeleteFileHistory();
+      }}
+      onClose={closeCompareView}
+    />
   </div>
 {/if}
 
@@ -4375,8 +4348,7 @@
     overflow: hidden;
   }
 
-  .editor-notice-strip,
-  .compare-banner-strip {
+  .editor-notice-strip {
     flex-shrink: 0;
     display: flex;
     align-items: center;
@@ -4396,33 +4368,6 @@
     flex-direction: column;
     overflow: hidden;
     background: var(--reader);
-  }
-
-  .compare-topbar {
-    height: 52px;
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 0 16px 0 84px;
-    background: var(--sidebar);
-    border-bottom: 1px solid var(--line);
-  }
-
-  .compare-topbar-title {
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .compare-body-wrap {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    overflow: hidden;
   }
 
   .history-alert {
