@@ -2,57 +2,60 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
-  import ALargeSmall from "@lucide/svelte/icons/a-large-small";
   import Bell from "@lucide/svelte/icons/bell";
   import BellOff from "@lucide/svelte/icons/bell-off";
   import BookOpen from "@lucide/svelte/icons/book-open";
-  import Check from "@lucide/svelte/icons/check";
   import CheckCheck from "@lucide/svelte/icons/check-check";
-  import ChevronDown from "@lucide/svelte/icons/chevron-down";
-  import ChevronUp from "@lucide/svelte/icons/chevron-up";
-  import Copy from "@lucide/svelte/icons/copy";
-  import FileDiff from "@lucide/svelte/icons/file-diff";
   import Files from "@lucide/svelte/icons/files";
   import Folder from "@lucide/svelte/icons/folder";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
-  import History from "@lucide/svelte/icons/history";
   import Inbox from "@lucide/svelte/icons/inbox";
-  import Mail from "@lucide/svelte/icons/mail";
-  import MessageSquare from "@lucide/svelte/icons/message-square";
-  import MessageSquarePlus from "@lucide/svelte/icons/message-square-plus";
   import Minus from "@lucide/svelte/icons/minus";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
-  import Pencil from "@lucide/svelte/icons/pencil";
   import Plus from "@lucide/svelte/icons/plus";
-  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Search from "@lucide/svelte/icons/search";
   import Settings from "@lucide/svelte/icons/settings";
-  import SquarePen from "@lucide/svelte/icons/square-pen";
-  import Trash2 from "@lucide/svelte/icons/trash-2";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import X from "@lucide/svelte/icons/x";
   import CompareView from "$lib/CompareView.svelte";
-  import EditorPane from "$lib/EditorPane.svelte";
+  import DocumentPane from "$lib/DocumentPane.svelte";
   import Guide from "$lib/Guide.svelte";
+  import TiledStrip, { type TiledHeaderContext } from "$lib/TiledStrip.svelte";
   import Tooltip from "$lib/Tooltip.svelte";
   import VirtualList from "$lib/VirtualList.svelte";
+  import {
+    createAutoHideSidebar,
+    type AutoHideSidebarController,
+  } from "$lib/autoHideSidebar";
+  import {
+    isNativeMenuOpen,
+    showFileListMenu,
+    showPaneToolbarMenu,
+    showProjectMenu,
+    showReaderMenu,
+    showSidebarMenu,
+  } from "$lib/contextMenus";
   import type {
     AppearanceCapabilities,
     AppSettings,
     CommentRow,
     ComparePayload,
-    CopiedFeedback,
     DemoState,
+    DocFont,
     DocumentDiff,
+    DocumentPaneState,
     EditableSource,
     ExternalUrlInfo,
     FileEventPayload,
     FileHistoryPayload,
     FileRow,
     HistoryStatus,
+    IndexedFileChangedPayload,
     IndexedOpenResult,
     IndexedReloadResult,
     LastFileMeta,
+    LineWidth,
+    OpenPanesState,
     PendingStartup,
     ProjectSummary,
     ReloadResult,
@@ -60,15 +63,13 @@
     RestoreResult,
     SaveFileResponse,
     SearchHit,
-    SplitDiffRow,
+    SortMode,
   } from "$lib/types";
 
   type ViewMode = "inbox" | "all" | number;
   type ThemePref = "system" | "light" | "dark";
   type SurfaceMode = "solid" | "translucent";
   type TranslucentArea = "full" | "sidebars" | "document";
-  type DocFont = "serif" | "sans";
-  type LineWidth = 60 | 72 | 84;
 
   const MIN_BLUR_RADIUS = 1;
   const MAX_BLUR_RADIUS = 64;
@@ -87,15 +88,12 @@
   const MAX_LIST_WIDTH = 400;
   const DEFAULT_LIST_WIDTH = 280;
   const NARROW_BREAKPOINT = 900;
+  const MAX_OPEN_PANES = 8;
   const UI_PREFS_KEY = "ui-prefs-v1";
   const GUIDE_SEEN_KEY = "guide-seen-v1";
   const SAFE_DATA_URI = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
   const ALLOWED_LINK_SCHEME = /^(https?:\/\/|mailto:)/i;
   const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
-  const DIFF_CONTEXT_LINES = 2;
-  const DIFF_COLLAPSE_MIN_RUN = 6;
-  const READER_SPLIT_BREAKPOINT = 800;
-  const MAX_PLAIN_TEXT_PREVIEW = 262_144;
   const COMPARE_CHUNK_LIMIT = 400;
 
   const EDITORS = [
@@ -112,41 +110,42 @@
   let projectFiles = $state<FileRow[]>([]);
   let viewMode = $state<ViewMode>("inbox");
   let selectedIndex = $state(0);
+  let selectedFileIds = $state<number[]>([]);
+  let selectionAnchorIndex = $state<number | null>(null);
 
-  let doc = $state<RenderedDocument | null>(null);
-  let activeIndexedFileId = $state<number | null>(null);
-  let activeFileMeta = $state<{ projectName: string; relPath: string } | null>(
-    null,
+  // Multi-file pane state (max 8)
+  let panes = $state<DocumentPaneState[]>([]);
+  let focusedPaneId = $state<string | null>(null);
+  let minimizedPaneIds = $state<string[]>([]);
+  let maximizedPaneId = $state<string | null>(null);
+  let panesSameWidth = $state(false);
+  let paneCounter = 0;
+  let docRenderKey = $state(0);
+  let stripHostEl = $state<HTMLDivElement | null>(null);
+  let stripRootEl = $derived<HTMLElement | null>(
+    stripHostEl?.querySelector<HTMLElement>(".cards-stage") ?? null,
   );
-  let activeDiff = $state<DocumentDiff | null>(null);
-  let showDiff = $state(false);
-  let activeHunk = $state(0);
-
-  // Comments state (Phase 7)
-  let comments = $state<CommentRow[]>([]);
-  let showComments = $state(false);
-  let commentDraft = $state<{
-    quote: string;
-    lineStart: number | null;
-    lineEnd: number | null;
-    body: string;
-  } | null>(null);
-  let selectedDiffRange = $state<{ startIdx: number; endIdx: number } | null>(
-    null,
-  );
+  let paneNotice = $state<string | null>(null);
+  let globalError = $state<string | null>(null);
   let copiedFeedback = $state(false);
-  let commentTextareaEl = $state<HTMLTextAreaElement | null>(null);
-  let commentsSectionEl = $state<HTMLElement | null>(null);
-  let errorMsg = $state<string | null>(null);
-  let fileMissing = $state(false);
-  let loading = $state(false);
   let dragActive = $state(false);
   let hasClaudePlans = $state(false);
 
-  // Persisted UI preferences
+  // Persisted core settings (SQLite single source of truth)
   let sidebarWidth = $state(DEFAULT_SIDEBAR_WIDTH);
+  let fontSize = $state(DEFAULT_FONT_SIZE);
+  let editorCommand = $state("default");
+  let autoHideSidebar = $state(false);
+  let sortBy = $state<SortMode>("date");
+  let docFont = $state<DocFont>("serif");
+  let lineWidth = $state<LineWidth>(72);
+
+  // Local appearance prefs
   let listWidth = $state(DEFAULT_LIST_WIDTH);
   let sidebarOpen = $state(true);
+  let autoHideVisible = $state(false);
+  let sidebarEl = $state<HTMLElement | null>(null);
+  let autoHideCtrl: AutoHideSidebarController | null = null;
   let isNarrow = $state(false);
   let theme = $state<ThemePref>("system");
   let surface = $state<SurfaceMode>("solid");
@@ -155,10 +154,6 @@
   let bgOpacity = $state(DEFAULT_BG_OPACITY);
   let blurAvailable = $state(true);
   let reduceTransparency = $state(false);
-  let docFont = $state<DocFont>("serif");
-  let lineWidth = $state<LineWidth>(72);
-  let fontSize = $state(DEFAULT_FONT_SIZE);
-  let editorCommand = $state("default");
 
   let effectiveSurface = $derived<SurfaceMode>(
     reduceTransparency ? "solid" : surface,
@@ -176,7 +171,10 @@
       (translucentArea === "full" || translucentArea === "document"),
   );
   let surfaceControlsDisabled = $derived(effectiveSurface === "solid");
+  let sidebarDockedVisible = $derived(!autoHideSidebar && sidebarOpen);
+  let sidebarOverlayShown = $derived(autoHideSidebar && autoHideVisible);
 
+  // Modals / overlays
   let settingsOpen = $state(false);
   let guideOpen = $state(false);
   let demoState = $state<DemoState>({
@@ -186,7 +184,6 @@
     fileId: null,
   });
   let demoBusy = $state(false);
-  let textPopoverOpen = $state(false);
   let paletteOpen = $state(false);
   let paletteQuery = $state("");
   let paletteHits = $state<SearchHit[]>([]);
@@ -194,10 +191,6 @@
   let paletteInputEl = $state<HTMLInputElement | null>(null);
   let paletteSeq = 0;
   let paletteTimer: ReturnType<typeof setTimeout> | null = null;
-
-  let findOpen = $state(false);
-  let findQuery = $state("");
-  let findInputEl = $state<HTMLInputElement | null>(null);
   let resizingCol = $state<"sidebar" | "list" | null>(null);
 
   let pendingUrl = $state<string | null>(null);
@@ -206,37 +199,16 @@
   let linkError = $state<string | null>(null);
   let lastFocusedLink: HTMLAnchorElement | null = null;
   let cancelBtnEl = $state<HTMLButtonElement | null>(null);
-  let docArticleEl = $state<HTMLElement | null>(null);
-  let readerPaneEl = $state<HTMLElement | null>(null);
 
-  let expandedDiffRuns = $state<number[]>([]);
-  let readerWidth = $state(900);
-  let showFullPlainText = $state(false);
-  let docRenderKey = $state(0);
-
-  // Built-in editor state
-  let editMode = $state(false);
-  let editorFileId = $state<number | null>(null);
-  let editorFileName = $state("");
-  let editorSource = $state<EditableSource | null>(null);
-  let editorCurrentText = $state("");
-  let editorDirty = $state(false);
-  let editorSaving = $state(false);
-  let editorConflict = $state<{ diskHash: string; diskContent: string | null } | null>(
-    null,
-  );
-  let editorSaveError = $state<string | null>(null);
-  let editorNotice = $state<string | null>(null);
-  let editorShowPreview = $state(true);
-  let editorPreviewDoc = $state<RenderedDocument | null>(null);
-  let editorWrapperEl = $state<HTMLDivElement | null>(null);
-  let pendingDiscardAction = $state<(() => void) | null>(null);
+  let pendingDiscard = $state<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => void;
+  } | null>(null);
   let discardCancelBtnEl = $state<HTMLButtonElement | null>(null);
-  let editorPreviewSeq = 0;
-  let editorPreviewTimer: ReturnType<typeof setTimeout> | null = null;
-  let editorSavedSinceOpen = false;
 
-  // Version history & compare view state
+  // Version history & compare view
   let historyStatus = $state<HistoryStatus>({
     enabled: true,
     healthy: true,
@@ -263,14 +235,16 @@
   let compareSeq = 0;
   let compareRestoredSinceOpen = false;
 
-  let renderToken = 0;
-  let openSeq = 0;
-  let commentsSeq = 0;
+  // Non-reactive timers/sequence counters
   let listSeq = 0;
-  let diffSeq = 0;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
-  let fontSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let settingsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let persistPanesTimer: ReturnType<typeof setTimeout> | null = null;
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+  const paneOpenSeq = new Map<string, number>();
+  const panePreviewSeq = new Map<string, number>();
+  const panePreviewTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const paneRenderTokens = new Map<string, number>();
 
   let visibleFiles = $derived(
     viewMode === "inbox"
@@ -288,9 +262,6 @@
       ? (projects.find((p) => p.id === viewMode) ?? null)
       : null,
   );
-  let openCommentCount = $derived(
-    comments.filter((c) => c.status !== "resolved").length,
-  );
   let listHeaderTitle = $derived(
     viewMode === "inbox"
       ? "Inbox"
@@ -298,91 +269,13 @@
         ? "All files"
         : (activeProject?.name ?? "Files"),
   );
-  let readerPathText = $derived(
-    activeFileMeta
-      ? `${activeFileMeta.projectName} / ${activeFileMeta.relPath}`
-      : "",
+  let focusedPane = $derived<DocumentPaneState | null>(
+    panes.find((p) => p.paneId === focusedPaneId) ?? panes[0] ?? null,
   );
   let docFontStack = $derived(
     docFont === "serif"
       ? "Charter, ui-serif, Georgia, serif"
       : '-apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif',
-  );
-  let readerSplitMode = $derived(readerWidth >= READER_SPLIT_BREAKPOINT);
-
-  type DisplayDiffItem<T> =
-    | { kind: "row"; row: T; idx: number }
-    | { kind: "collapsed"; runId: number; count: number };
-
-  function buildCollapsibleItems<T extends { hunkIndex: number | null }>(
-    rows: T[],
-    expandedRuns: number[],
-  ): DisplayDiffItem<T>[] {
-    const out: DisplayDiffItem<T>[] = [];
-    const expanded = new Set(expandedRuns);
-    let i = 0;
-    while (i < rows.length) {
-      if (rows[i].hunkIndex !== null) {
-        out.push({ kind: "row", row: rows[i], idx: i });
-        i++;
-        continue;
-      }
-      const start = i;
-      while (i < rows.length && rows[i].hunkIndex === null) i++;
-      const end = i; // exclusive
-      const runLen = end - start;
-      const keepLeading = start === 0 ? 0 : DIFF_CONTEXT_LINES;
-      const keepTrailing = end === rows.length ? 0 : DIFF_CONTEXT_LINES;
-      const collapsibleCount = runLen - keepLeading - keepTrailing;
-
-      if (collapsibleCount < DIFF_COLLAPSE_MIN_RUN || expanded.has(start)) {
-        for (let k = start; k < end; k++) {
-          out.push({ kind: "row", row: rows[k], idx: k });
-        }
-      } else {
-        for (let k = start; k < start + keepLeading; k++) {
-          out.push({ kind: "row", row: rows[k], idx: k });
-        }
-        out.push({ kind: "collapsed", runId: start, count: collapsibleCount });
-        for (let k = end - keepTrailing; k < end; k++) {
-          out.push({ kind: "row", row: rows[k], idx: k });
-        }
-      }
-    }
-    return out;
-  }
-
-  let displayedSplitItems = $derived(
-    activeDiff
-      ? buildCollapsibleItems<SplitDiffRow>(
-          activeDiff.splitRows ?? [],
-          expandedDiffRuns,
-        )
-      : [],
-  );
-  let displayedUnifiedItems = $derived(
-    activeDiff
-      ? buildCollapsibleItems(activeDiff.lines, expandedDiffRuns)
-      : [],
-  );
-
-  function expandDiffRun(runId: number): void {
-    if (!expandedDiffRuns.includes(runId)) {
-      expandedDiffRuns = [...expandedDiffRuns, runId];
-    }
-  }
-  let plainTextTruncated = $derived(
-    doc !== null &&
-      doc.mode === "plainText" &&
-      doc.plainText.length > MAX_PLAIN_TEXT_PREVIEW &&
-      !showFullPlainText,
-  );
-  let displayedPlainText = $derived(
-    doc && doc.mode === "plainText"
-      ? plainTextTruncated
-        ? doc.plainText.slice(0, MAX_PLAIN_TEXT_PREVIEW)
-        : doc.plainText
-      : "",
   );
 
   $effect(() => {
@@ -391,8 +284,31 @@
     }
   });
 
+  $effect(() => {
+    const enabled = autoHideSidebar;
+    autoHideCtrl?.setEnabled(enabled);
+  });
+
+  $effect(() => {
+    if (typeof document === "undefined") return;
+    const onUnload = () => {
+      void flushPersistOpenPanes();
+    };
+    window.addEventListener("beforeunload", onUnload);
+    return () => window.removeEventListener("beforeunload", onUnload);
+  });
+
   onMount(() => {
     loadUiPrefs();
+
+    autoHideCtrl = createAutoHideSidebar({
+      delayMs: 300,
+      isMenuOpen: isNativeMenuOpen,
+      onVisibleChange: (visible) => {
+        autoHideVisible = visible;
+      },
+    });
+    autoHideCtrl.setEnabled(autoHideSidebar);
 
     const syncViewport = () => {
       const nowNarrow = window.innerWidth < NARROW_BREAKPOINT;
@@ -409,20 +325,11 @@
 
     const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
     const onSchemeChange = () => {
-      if (theme === "system" && doc?.hasMermaid) {
-        void rerenderForTheme();
+      if (theme === "system" && panes.some((p) => p.document?.hasMermaid)) {
+        docRenderKey += 1;
       }
     };
     mediaQuery.addEventListener("change", onSchemeChange);
-
-    let readerObserver: ResizeObserver | null = null;
-    if (readerPaneEl) {
-      readerWidth = readerPaneEl.clientWidth || 900;
-      readerObserver = new ResizeObserver(() => {
-        if (readerPaneEl) readerWidth = readerPaneEl.clientWidth || 900;
-      });
-      readerObserver.observe(readerPaneEl);
-    }
 
     const unlisteners: UnlistenFn[] = [];
     let disposed = false;
@@ -438,8 +345,7 @@
         ]);
         if (disposed) return;
         hasClaudePlans = hasPlans;
-        fontSize = clampFontSize(saved.fontSize);
-        editorCommand = saved.editorCommand;
+        applySettingsSnapshot(saved);
         blurAvailable = caps.blurAvailable;
         reduceTransparency = caps.reduceTransparency;
         applyCornerRadius(caps.cornerRadius);
@@ -465,12 +371,18 @@
           void openBySessionFileId(event.payload.fileId);
         }),
         listen<string>("open-error", (event) => {
-          errorMsg = event.payload;
+          globalError = event.payload;
         }),
         listen<FileEventPayload>("file-changed", (event) => {
-          if (doc && doc.fileId === event.payload.fileId && !editMode) {
-            void reloadFile(event.payload.fileId, true);
+          const match = panes.find(
+            (p) => p.sessionFileId === event.payload.fileId && !p.editMode,
+          );
+          if (match) {
+            void reloadPaneDocument(match.paneId, true);
           }
+        }),
+        listen<IndexedFileChangedPayload>("indexed-file-changed", (event) => {
+          handleIndexedFileChanged(event.payload);
         }),
         listen<boolean>("drag-state", (event) => {
           dragActive = event.payload;
@@ -480,6 +392,9 @@
         }),
         listen("open-guide", () => {
           openGuide();
+        }),
+        listen("close-focused-pane", () => {
+          requestCloseFocusedPane();
         }),
       ]);
 
@@ -492,38 +407,75 @@
       try {
         const startup = await invoke<PendingStartup>("take_pending_opens");
         if (startup.errors.length > 0) {
-          errorMsg = startup.errors[startup.errors.length - 1];
+          globalError = startup.errors[startup.errors.length - 1];
         }
         if (startup.fileIds.length > 0) {
           await openBySessionFileId(startup.fileIds[startup.fileIds.length - 1]);
         } else {
-          // Restore last opened indexed file on regular launch.
-          const last = await invoke<LastFileMeta | null>("get_last_file_meta");
-          if (last) {
-            await openIndexedFile(last.fileId, undefined, {
-              projectName: last.projectName,
-              relPath: last.relPath,
-            });
+          const savedPanes = await invoke<OpenPanesState>("get_open_panes").catch(
+            () => null,
+          );
+          if (savedPanes && savedPanes.fileIds.length > 0) {
+            await restoreOpenPanes(savedPanes);
+          } else {
+            const last = await invoke<LastFileMeta | null>("get_last_file_meta");
+            if (last) {
+              await openFileInPane(last.fileId, "replace", {
+                projectName: last.projectName,
+                relPath: last.relPath,
+                fileName: fileNameFromRelPath(last.relPath),
+              });
+            }
           }
         }
       } catch (err) {
-        errorMsg = String(err);
+        globalError = String(err);
       }
     })();
 
     return () => {
       disposed = true;
+      autoHideCtrl?.destroy();
+      autoHideCtrl = null;
       window.removeEventListener("resize", syncViewport);
       mediaQuery.removeEventListener("change", onSchemeChange);
-      readerObserver?.disconnect();
       if (refreshTimer) clearTimeout(refreshTimer);
-      if (fontSaveTimer) clearTimeout(fontSaveTimer);
+      if (settingsSaveTimer) clearTimeout(settingsSaveTimer);
+      if (persistPanesTimer) clearTimeout(persistPanesTimer);
       if (copiedTimer) clearTimeout(copiedTimer);
       if (paletteTimer) clearTimeout(paletteTimer);
-      if (editorPreviewTimer) clearTimeout(editorPreviewTimer);
+      for (const t of panePreviewTimers.values()) clearTimeout(t);
+      panePreviewTimers.clear();
       for (const unlisten of unlisteners) unlisten();
     };
   });
+
+  function fileNameFromRelPath(relPath: string): string {
+    const parts = relPath.split(/[\\/]/).filter(Boolean);
+    return parts[parts.length - 1] ?? relPath;
+  }
+
+  function applySettingsSnapshot(s: AppSettings): void {
+    sidebarWidth = clampSidebarWidth(s.sidebarWidth);
+    fontSize = clampFontSize(s.fontSize);
+    editorCommand = s.editorCommand;
+    autoHideSidebar = s.autoHideSidebar;
+    sortBy = s.sortBy === "name" ? "name" : "date";
+    docFont = s.docFont === "sans" ? "sans" : "serif";
+    lineWidth = s.lineWidth === 60 || s.lineWidth === 84 ? s.lineWidth : 72;
+  }
+
+  function currentSettingsPayload(): AppSettings {
+    return {
+      sidebarWidth: clampSidebarWidth(sidebarWidth),
+      fontSize: clampFontSize(fontSize),
+      editorCommand,
+      autoHideSidebar,
+      sortBy,
+      docFont,
+      lineWidth,
+    };
+  }
 
   function loadUiPrefs(): void {
     try {
@@ -536,9 +488,6 @@
         translucentArea: TranslucentArea;
         blurRadius: number;
         bgOpacity: number;
-        docFont: DocFont;
-        lineWidth: LineWidth;
-        sidebarWidth: number;
         listWidth: number;
       }>;
       if (
@@ -565,24 +514,11 @@
       if (typeof parsed.bgOpacity === "number") {
         bgOpacity = clampBgOpacity(parsed.bgOpacity);
       }
-      if (parsed.docFont === "serif" || parsed.docFont === "sans") {
-        docFont = parsed.docFont;
-      }
-      if (
-        parsed.lineWidth === 60 ||
-        parsed.lineWidth === 72 ||
-        parsed.lineWidth === 84
-      ) {
-        lineWidth = parsed.lineWidth;
-      }
-      if (typeof parsed.sidebarWidth === "number") {
-        sidebarWidth = clampSidebarWidth(parsed.sidebarWidth);
-      }
       if (typeof parsed.listWidth === "number") {
         listWidth = clampListWidth(parsed.listWidth);
       }
     } catch {
-      // Ignore corrupt local UI prefs and keep defaults.
+      // Ignore corrupt local UI prefs.
     }
   }
 
@@ -596,14 +532,11 @@
           translucentArea,
           blurRadius,
           bgOpacity,
-          docFont,
-          lineWidth,
-          sidebarWidth,
           listWidth,
         }),
       );
     } catch {
-      // Ignore storage quota errors.
+      // Ignore quota errors.
     }
   }
 
@@ -622,27 +555,36 @@
     return Math.min(MAX_LIST_WIDTH, Math.max(MIN_LIST_WIDTH, Math.round(width)));
   }
 
+  function clampBlurRadius(val: number): number {
+    return Math.min(MAX_BLUR_RADIUS, Math.max(MIN_BLUR_RADIUS, Math.round(val)));
+  }
+
+  function clampBgOpacity(val: number): number {
+    return Math.min(MAX_BG_OPACITY, Math.max(MIN_BG_OPACITY, Math.round(val)));
+  }
+
   async function persistCoreSettings(): Promise<void> {
     try {
-      await invoke("update_settings", {
-        settings: {
-          sidebarWidth: Math.max(200, Math.min(420, sidebarWidth)),
-          fontSize,
-          editorCommand,
-        },
+      const saved = await invoke<AppSettings>("update_settings", {
+        settings: currentSettingsPayload(),
       });
+      applySettingsSnapshot(saved);
     } catch {
-      // Keep UI responsive on background preference saves.
+      // Keep UI responsive on background save failures.
     }
+  }
+
+  function schedulePersistCoreSettings(): void {
+    if (settingsSaveTimer) clearTimeout(settingsSaveTimer);
+    settingsSaveTimer = setTimeout(() => {
+      settingsSaveTimer = null;
+      void persistCoreSettings();
+    }, 150);
   }
 
   function setFontSize(next: number): void {
     fontSize = clampFontSize(next);
-    if (fontSaveTimer) clearTimeout(fontSaveTimer);
-    fontSaveTimer = setTimeout(() => {
-      fontSaveTimer = null;
-      void persistCoreSettings();
-    }, 250);
+    schedulePersistCoreSettings();
   }
 
   function setEditor(next: string): void {
@@ -650,27 +592,989 @@
     void persistCoreSettings();
   }
 
+  function setDocFont(next: DocFont): void {
+    docFont = next;
+    void persistCoreSettings();
+  }
+
+  function setLineWidth(next: LineWidth): void {
+    lineWidth = next;
+    void persistCoreSettings();
+  }
+
+  function setAutoHideSidebar(next: boolean): void {
+    autoHideSidebar = next;
+    if (!next) {
+      sidebarOpen = true;
+    }
+    void persistCoreSettings();
+  }
+
+  async function setSortBy(next: SortMode): Promise<void> {
+    sortBy = next;
+    await persistCoreSettings();
+    await refreshLists();
+  }
+
   function setTheme(next: ThemePref): void {
     theme = next;
     saveUiPrefs();
-    if (doc?.hasMermaid) {
-      void rerenderForTheme();
+    if (panes.some((p) => p.document?.hasMermaid)) {
+      docRenderKey += 1;
     }
   }
 
-  async function rerenderForTheme(): Promise<void> {
-    if (!doc || doc.mode !== "markdown") return;
-    const currentDoc = doc;
-    const scroller = readerPaneEl;
-    const savedScroll = scroller ? scroller.scrollTop : 0;
-    const token = ++renderToken;
+  function applyCornerRadius(radius: number): void {
+    if (typeof document === "undefined") return;
+    const safe = Number.isFinite(radius) ? Math.max(0, Math.round(radius)) : 0;
+    document.documentElement.style.setProperty(
+      "--window-corner-radius",
+      `${safe}px`,
+    );
+  }
+
+  async function syncWindowAppearance(): Promise<void> {
+    try {
+      const caps = await invoke<AppearanceCapabilities>("set_window_appearance", {
+        translucent: surface === "translucent",
+        blurRadius: clampBlurRadius(blurRadius),
+      });
+      blurAvailable = caps.blurAvailable;
+      reduceTransparency = caps.reduceTransparency;
+      applyCornerRadius(caps.cornerRadius);
+    } catch {
+      // Keep CSS appearance responsive outside native macOS runtime.
+    }
+  }
+
+  function setSurface(next: SurfaceMode): void {
+    surface = next;
+    saveUiPrefs();
+    void syncWindowAppearance();
+  }
+
+  function setTranslucentArea(next: TranslucentArea): void {
+    translucentArea = next;
+    saveUiPrefs();
+  }
+
+  function setBlurRadius(next: number): void {
+    blurRadius = clampBlurRadius(next);
+    saveUiPrefs();
+    void syncWindowAppearance();
+  }
+
+  function setBgOpacity(next: number): void {
+    bgOpacity = clampBgOpacity(next);
+    saveUiPrefs();
+  }
+
+  function resetAppearance(): void {
+    theme = "system";
+    surface = "solid";
+    translucentArea = "sidebars";
+    blurRadius = DEFAULT_BLUR_RADIUS;
+    bgOpacity = DEFAULT_BG_OPACITY;
+    saveUiPrefs();
+    void syncWindowAppearance();
+    if (panes.some((p) => p.document?.hasMermaid)) {
+      docRenderKey += 1;
+    }
+  }
+
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function createEmptyPane(overrides: Partial<DocumentPaneState> = {}): DocumentPaneState {
+    paneCounter += 1;
+    return {
+      paneId: `pane-${paneCounter}`,
+      indexedFileId: null,
+      sessionFileId: null,
+      projectName: "",
+      relPath: "",
+      fileName: "Untitled",
+      document: null,
+      diff: null,
+      showDiff: false,
+      activeHunk: 0,
+      expandedDiffRuns: [],
+      comments: [],
+      showComments: false,
+      commentDraft: null,
+      selectedDiffRange: null,
+      scrollTop: 0,
+      navHistory: [],
+      navIndex: -1,
+      fileMissing: false,
+      errorMsg: null,
+      loading: false,
+      editMode: false,
+      editorSource: null,
+      editorCurrentText: "",
+      editorDirty: false,
+      editorSaving: false,
+      editorConflict: null,
+      editorSaveError: null,
+      editorNotice: null,
+      editorShowPreview: true,
+      editorPreviewDoc: null,
+      editorSavedSinceOpen: false,
+      visibleMarkedRead: false,
+      ...overrides,
+    };
+  }
+
+  function updatePane(
+    paneId: string,
+    patch:
+      | Partial<DocumentPaneState>
+      | ((prev: DocumentPaneState) => DocumentPaneState),
+  ): void {
+    panes = panes.map((p) =>
+      p.paneId === paneId ? (typeof patch === "function" ? patch(p) : { ...p, ...patch }) : p,
+    );
+  }
+
+  function currentOpenPanesPayload(): OpenPanesState {
+    const fileIds = panes
+      .map((p) => p.indexedFileId)
+      .filter((id): id is number => id !== null)
+      .slice(0, MAX_OPEN_PANES);
+    const focused =
+      panes.find((p) => p.paneId === focusedPaneId)?.indexedFileId ??
+      fileIds[0] ??
+      null;
+    const minFileIds = minimizedPaneIds
+      .map((pid) => panes.find((p) => p.paneId === pid)?.indexedFileId ?? null)
+      .filter((id): id is number => id !== null);
+    return {
+      fileIds,
+      focusedFileId: focused,
+      minimizedFileIds: minFileIds,
+    };
+  }
+
+  async function flushPersistOpenPanes(): Promise<void> {
+    if (persistPanesTimer) {
+      clearTimeout(persistPanesTimer);
+      persistPanesTimer = null;
+    }
+    try {
+      await invoke("save_open_panes", { panes: currentOpenPanesPayload() });
+    } catch {
+      // Non-fatal background state persistence.
+    }
+  }
+
+  function schedulePersistOpenPanes(): void {
+    if (persistPanesTimer) clearTimeout(persistPanesTimer);
+    persistPanesTimer = setTimeout(() => {
+      persistPanesTimer = null;
+      void flushPersistOpenPanes();
+    }, 150);
+  }
+
+  function focusExistingPane(pane: DocumentPaneState): void {
+    focusedPaneId = pane.paneId;
+    if (minimizedPaneIds.includes(pane.paneId)) {
+      minimizedPaneIds = minimizedPaneIds.filter((id) => id !== pane.paneId);
+    }
+    if (maximizedPaneId !== null && maximizedPaneId !== pane.paneId) {
+      maximizedPaneId = null;
+    }
+    schedulePersistOpenPanes();
+  }
+
+  function findFileRow(fileId: number): FileRow | null {
+    return (
+      visibleFiles.find((f) => f.id === fileId) ??
+      inboxFiles.find((f) => f.id === fileId) ??
+      allFiles.find((f) => f.id === fileId) ??
+      projectFiles.find((f) => f.id === fileId) ??
+      null
+    );
+  }
+
+  async function loadIndexedIntoPane(
+    paneId: string,
+    fileId: number,
+    fallbackMeta?: { projectName: string; relPath: string; fileName: string },
+    pushHistory = true,
+    forceDiff = false,
+  ): Promise<void> {
+    const seq = (paneOpenSeq.get(paneId) ?? 0) + 1;
+    paneOpenSeq.set(paneId, seq);
+    const row = findFileRow(fileId);
+
+    updatePane(paneId, (prev) => {
+      const nextHistory = pushHistory
+        ? [...prev.navHistory.slice(0, prev.navIndex + 1), fileId]
+        : prev.navHistory.length > 0
+          ? prev.navHistory
+          : [fileId];
+      const nextIdx = pushHistory
+        ? nextHistory.length - 1
+        : Math.max(0, Math.min(prev.navIndex, nextHistory.length - 1));
+      return {
+        ...prev,
+        indexedFileId: fileId,
+        projectName: row?.projectName ?? fallbackMeta?.projectName ?? prev.projectName,
+        relPath: row?.relPath ?? fallbackMeta?.relPath ?? prev.relPath,
+        fileName: row?.fileName ?? fallbackMeta?.fileName ?? prev.fileName,
+        loading: true,
+        errorMsg: null,
+        editMode: false,
+        editorSource: null,
+        editorCurrentText: "",
+        editorDirty: false,
+        editorSaving: false,
+        editorConflict: null,
+        editorSaveError: null,
+        editorNotice: null,
+        editorPreviewDoc: null,
+        editorSavedSinceOpen: false,
+        commentDraft: null,
+        selectedDiffRange: null,
+        scrollTop: 0,
+        visibleMarkedRead: false,
+        navHistory: nextHistory,
+        navIndex: nextIdx,
+      };
+    });
+
+    try {
+      const result = await invoke<IndexedOpenResult>("open_indexed_file", {
+        fileId,
+        markRead: false,
+      });
+      if (paneOpenSeq.get(paneId) !== seq) return;
+      const showDiff =
+        forceDiff
+          ? !!(result.diff && result.diff.hunkCount > 0)
+          : !!(result.diff && result.diff.hunkCount > 0);
+      const nextComments = await invoke<CommentRow[]>("list_comments", {
+        fileId: result.indexedFileId,
+      }).catch(() => []);
+      if (paneOpenSeq.get(paneId) !== seq) return;
+
+      updatePane(paneId, {
+        indexedFileId: result.indexedFileId,
+        sessionFileId: result.document.fileId,
+        fileName: result.document.fileName,
+        document: result.document,
+        diff: result.diff,
+        showDiff,
+        activeHunk: 0,
+        expandedDiffRuns: [],
+        comments: nextComments,
+        showComments: nextComments.some((c) => c.status !== "resolved"),
+        fileMissing: false,
+        loading: false,
+      });
+      schedulePersistOpenPanes();
+    } catch (err) {
+      if (paneOpenSeq.get(paneId) === seq) {
+        updatePane(paneId, {
+          loading: false,
+          errorMsg: String(err),
+        });
+      }
+    }
+  }
+
+  async function restoreOpenPanes(saved: OpenPanesState): Promise<void> {
+    const ids = Array.from(new Set(saved.fileIds)).slice(0, MAX_OPEN_PANES);
+    const created: DocumentPaneState[] = [];
+    for (const fid of ids) {
+      const row = findFileRow(fid);
+      created.push(
+        createEmptyPane({
+          indexedFileId: fid,
+          projectName: row?.projectName ?? "",
+          relPath: row?.relPath ?? "",
+          fileName: row?.fileName ?? "Loading…",
+          navHistory: [fid],
+          navIndex: 0,
+        }),
+      );
+    }
+    panes = created;
+    const minSet = new Set(saved.minimizedFileIds);
+    minimizedPaneIds = created
+      .filter((p) => p.indexedFileId !== null && minSet.has(p.indexedFileId))
+      .map((p) => p.paneId);
+    const focusMatch = created.find(
+      (p) => p.indexedFileId === saved.focusedFileId,
+    );
+    focusedPaneId = focusMatch?.paneId ?? created[0]?.paneId ?? null;
+    await Promise.all(
+      created.map((p) =>
+        p.indexedFileId !== null
+          ? loadIndexedIntoPane(p.paneId, p.indexedFileId, undefined, false)
+          : Promise.resolve(),
+      ),
+    );
+  }
+
+  function promptDiscard(
+    title: string,
+    message: string,
+    confirmLabel: string,
+    onConfirm: () => void,
+  ): void {
+    pendingDiscard = { title, message, confirmLabel, onConfirm };
+    void tick().then(() => discardCancelBtnEl?.focus());
+  }
+
+  async function openFileInPane(
+    fileId: number,
+    mode: "replace" | "beside" | "split",
+    fallbackMeta?: { projectName: string; relPath: string; fileName: string },
+    forceDiff = false,
+  ): Promise<void> {
+    paneNotice = null;
+    const existing = panes.find((p) => p.indexedFileId === fileId);
+    if (existing) {
+      focusExistingPane(existing);
+      if (forceDiff && existing.diff && existing.diff.hunkCount > 0) {
+        updatePane(existing.paneId, { showDiff: true });
+      }
+      return;
+    }
+
+    if (mode === "replace" && focusedPane) {
+      const target = focusedPane;
+      if (target.editorDirty) {
+        promptDiscard(
+          "Unsaved changes",
+          `Your edits to ${target.fileName} have not been saved yet.`,
+          "Discard",
+          () => {
+            void loadIndexedIntoPane(target.paneId, fileId, fallbackMeta, true, forceDiff);
+          },
+        );
+        return;
+      }
+      if (minimizedPaneIds.includes(target.paneId)) {
+        minimizedPaneIds = minimizedPaneIds.filter((id) => id !== target.paneId);
+      }
+      await loadIndexedIntoPane(target.paneId, fileId, fallbackMeta, true, forceDiff);
+      return;
+    }
+
+    if (panes.length >= MAX_OPEN_PANES) {
+      paneNotice = `Maximum ${MAX_OPEN_PANES} panes open. Close a pane to open another.`;
+      return;
+    }
+
+    const row = findFileRow(fileId);
+    const created = createEmptyPane({
+      indexedFileId: fileId,
+      projectName: row?.projectName ?? fallbackMeta?.projectName ?? "",
+      relPath: row?.relPath ?? fallbackMeta?.relPath ?? "",
+      fileName: row?.fileName ?? fallbackMeta?.fileName ?? "Loading…",
+      navHistory: [fileId],
+      navIndex: 0,
+    });
+    if (mode === "beside" && focusedPaneId !== null) {
+      const idx = panes.findIndex((p) => p.paneId === focusedPaneId);
+      const next = [...panes];
+      next.splice(idx >= 0 ? idx + 1 : next.length, 0, created);
+      panes = next;
+    } else {
+      panes = [...panes, created];
+    }
+    if (maximizedPaneId !== null) maximizedPaneId = null;
+    focusedPaneId = created.paneId;
+    await loadIndexedIntoPane(created.paneId, fileId, fallbackMeta, false, forceDiff);
+  }
+
+  async function openMultipleInSplit(fileIds: number[]): Promise<void> {
+    paneNotice = null;
+    const unique = Array.from(new Set(fileIds));
+    if (unique.length === 0) return;
+
+    let truncated = false;
+    let firstFocus: string | null = null;
+    const toOpen: number[] = [];
+
+    for (const fid of unique) {
+      const existing = panes.find((p) => p.indexedFileId === fid);
+      if (existing) {
+        if (!firstFocus) firstFocus = existing.paneId;
+        if (minimizedPaneIds.includes(existing.paneId)) {
+          minimizedPaneIds = minimizedPaneIds.filter((id) => id !== existing.paneId);
+        }
+        continue;
+      }
+      if (panes.length + toOpen.length >= MAX_OPEN_PANES) {
+        truncated = true;
+        break;
+      }
+      toOpen.push(fid);
+    }
+
+    const newPanes: DocumentPaneState[] = [];
+    for (const fid of toOpen) {
+      const row = findFileRow(fid);
+      const p = createEmptyPane({
+        indexedFileId: fid,
+        projectName: row?.projectName ?? "",
+        relPath: row?.relPath ?? "",
+        fileName: row?.fileName ?? "Loading…",
+        navHistory: [fid],
+        navIndex: 0,
+      });
+      newPanes.push(p);
+      if (!firstFocus) firstFocus = p.paneId;
+    }
+
+    if (newPanes.length > 0) {
+      panes = [...panes, ...newPanes];
+      if (maximizedPaneId !== null) maximizedPaneId = null;
+    }
+    if (firstFocus) {
+      focusedPaneId = firstFocus;
+    }
+    if (truncated) {
+      paneNotice = `Opened up to ${MAX_OPEN_PANES} panes (the maximum). Close a pane to open more.`;
+    }
+    await Promise.all(
+      newPanes.map((p) =>
+        p.indexedFileId !== null
+          ? loadIndexedIntoPane(p.paneId, p.indexedFileId, undefined, false)
+          : Promise.resolve(),
+      ),
+    );
+    schedulePersistOpenPanes();
+  }
+
+  async function openBySessionFileId(fileId: number): Promise<void> {
+    try {
+      const next = await invoke<RenderedDocument>("get_document", { fileId });
+      await openStandaloneDoc(next);
+    } catch (err) {
+      globalError = String(err);
+    }
+  }
+
+  async function openStandaloneDoc(next: RenderedDocument): Promise<void> {
+    const apply = () => {
+      if (focusedPane) {
+        updatePane(focusedPane.paneId, {
+          indexedFileId: null,
+          sessionFileId: next.fileId,
+          projectName: "",
+          relPath: "",
+          fileName: next.fileName,
+          document: next,
+          diff: null,
+          showDiff: false,
+          activeHunk: 0,
+          expandedDiffRuns: [],
+          comments: [],
+          showComments: false,
+          commentDraft: null,
+          fileMissing: false,
+          errorMsg: null,
+          loading: false,
+          editMode: false,
+          editorSource: null,
+          editorCurrentText: "",
+          editorDirty: false,
+          editorConflict: null,
+          editorSaveError: null,
+          editorNotice: null,
+          editorPreviewDoc: null,
+          navHistory: [],
+          navIndex: -1,
+          visibleMarkedRead: true,
+        });
+      } else {
+        const created = createEmptyPane({
+          sessionFileId: next.fileId,
+          fileName: next.fileName,
+          document: next,
+          visibleMarkedRead: true,
+        });
+        panes = [created];
+        focusedPaneId = created.paneId;
+      }
+      schedulePersistOpenPanes();
+    };
+
+    if (focusedPane?.editorDirty) {
+      promptDiscard(
+        "Unsaved changes",
+        `Your edits to ${focusedPane.fileName} have not been saved yet.`,
+        "Discard",
+        apply,
+      );
+      return;
+    }
+    apply();
+  }
+
+  async function openFile(): Promise<void> {
+    try {
+      const picked = await invoke<RenderedDocument | null>(
+        "pick_and_open_markdown",
+      );
+      if (picked) {
+        await openStandaloneDoc(picked);
+      }
+    } catch (err) {
+      globalError = String(err);
+    }
+  }
+
+  function closePaneNow(paneId: string): void {
+    const timer = panePreviewTimers.get(paneId);
+    if (timer) {
+      clearTimeout(timer);
+      panePreviewTimers.delete(paneId);
+    }
+    const idx = panes.findIndex((p) => p.paneId === paneId);
+    if (idx === -1) return;
+    const nextPanes = panes.filter((p) => p.paneId !== paneId);
+    panes = nextPanes;
+    minimizedPaneIds = minimizedPaneIds.filter((id) => id !== paneId);
+    if (maximizedPaneId === paneId) maximizedPaneId = null;
+    if (focusedPaneId === paneId) {
+      const fallback = nextPanes[Math.min(idx, nextPanes.length - 1)] ?? null;
+      focusedPaneId = fallback?.paneId ?? null;
+    }
+    void flushPersistOpenPanes();
+  }
+
+  function requestClosePane(paneId: string): void {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane) return;
+    if (pane.editorDirty) {
+      promptDiscard(
+        "Unsaved changes",
+        `Your edits to ${pane.fileName} have not been saved yet.`,
+        "Discard and close",
+        () => closePaneNow(paneId),
+      );
+      return;
+    }
+    closePaneNow(paneId);
+  }
+
+  function requestCloseFocusedPane(): void {
+    if (compareOpen) {
+      closeCompareView();
+      return;
+    }
+    if (focusedPaneId) {
+      requestClosePane(focusedPaneId);
+    }
+  }
+
+  function requestCloseOtherPanes(keepPaneId: string): void {
+    const others = panes.filter((p) => p.paneId !== keepPaneId);
+    if (others.length === 0) return;
+    const dirtyOthers = others.filter((p) => p.editorDirty);
+    const execute = () => {
+      for (const p of others) {
+        const timer = panePreviewTimers.get(p.paneId);
+        if (timer) {
+          clearTimeout(timer);
+          panePreviewTimers.delete(p.paneId);
+        }
+      }
+      panes = panes.filter((p) => p.paneId === keepPaneId);
+      minimizedPaneIds = minimizedPaneIds.filter((id) => id === keepPaneId);
+      if (maximizedPaneId !== keepPaneId) maximizedPaneId = null;
+      focusedPaneId = keepPaneId;
+      void flushPersistOpenPanes();
+    };
+    if (dirtyOthers.length > 0) {
+      promptDiscard(
+        "Unsaved changes",
+        `${dirtyOthers.length} other ${dirtyOthers.length === 1 ? "pane has" : "panes have"} unsaved edits.`,
+        "Discard and close others",
+        execute,
+      );
+      return;
+    }
+    execute();
+  }
+
+  function togglePaneMinimize(paneId: string): void {
+    if (minimizedPaneIds.includes(paneId)) {
+      minimizedPaneIds = minimizedPaneIds.filter((id) => id !== paneId);
+      focusedPaneId = paneId;
+    } else {
+      if (maximizedPaneId === paneId) maximizedPaneId = null;
+      minimizedPaneIds = [...minimizedPaneIds, paneId];
+      if (focusedPaneId === paneId) {
+        const next = panes.find(
+          (p) => p.paneId !== paneId && !minimizedPaneIds.includes(p.paneId),
+        );
+        if (next) focusedPaneId = next.paneId;
+      }
+    }
+    schedulePersistOpenPanes();
+  }
+
+  function togglePaneMaximize(paneId: string): void {
+    if (maximizedPaneId === paneId) {
+      maximizedPaneId = null;
+      return;
+    }
+    minimizedPaneIds = minimizedPaneIds.filter((id) => id !== paneId);
+    maximizedPaneId = paneId;
+    focusedPaneId = paneId;
+  }
+
+  function handleReorderPanes(ids: string[]): void {
+    const byId = new Map(panes.map((p) => [p.paneId, p]));
+    const reordered: DocumentPaneState[] = [];
+    for (const id of ids) {
+      const p = byId.get(id);
+      if (p) {
+        reordered.push(p);
+        byId.delete(id);
+      }
+    }
+    for (const p of byId.values()) reordered.push(p);
+    panes = reordered;
+    schedulePersistOpenPanes();
+  }
+
+  function handlePaneBack(paneId: string): void {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.navIndex <= 0) return;
+    const targetIdx = pane.navIndex - 1;
+    const targetId = pane.navHistory[targetIdx];
+    const go = () => {
+      updatePane(paneId, { navIndex: targetIdx });
+      void loadIndexedIntoPane(paneId, targetId, undefined, false);
+    };
+    if (pane.editorDirty) {
+      promptDiscard(
+        "Unsaved changes",
+        `Your edits to ${pane.fileName} have not been saved yet.`,
+        "Discard",
+        go,
+      );
+      return;
+    }
+    go();
+  }
+
+  function handlePaneForward(paneId: string): void {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.navIndex >= pane.navHistory.length - 1) return;
+    const targetIdx = pane.navIndex + 1;
+    const targetId = pane.navHistory[targetIdx];
+    const go = () => {
+      updatePane(paneId, { navIndex: targetIdx });
+      void loadIndexedIntoPane(paneId, targetId, undefined, false);
+    };
+    if (pane.editorDirty) {
+      promptDiscard(
+        "Unsaved changes",
+        `Your edits to ${pane.fileName} have not been saved yet.`,
+        "Discard",
+        go,
+      );
+      return;
+    }
+    go();
+  }
+
+  async function handlePaneBecameVisible(indexedFileId: number): Promise<void> {
+    const matching = panes.filter((p) => p.indexedFileId === indexedFileId);
+    if (matching.length === 0 || matching.every((p) => p.visibleMarkedRead)) {
+      return;
+    }
+    for (const p of matching) {
+      updatePane(p.paneId, { visibleMarkedRead: true });
+    }
+    try {
+      await invoke("mark_pane_visible_read", { fileId: indexedFileId });
+      await refreshLists();
+    } catch {
+      // Leave unread state retryable if IPC fails.
+    }
+  }
+
+  function handleIndexedFileChanged(payload: IndexedFileChangedPayload): void {
+    for (const pane of panes) {
+      if (pane.indexedFileId !== payload.fileId) continue;
+      if (payload.missing) {
+        // Keep unsaved editor drafts completely intact!
+        updatePane(pane.paneId, { fileMissing: true });
+      } else if (!pane.editMode) {
+        void reloadPaneDocument(pane.paneId, true);
+      } else {
+        updatePane(pane.paneId, { fileMissing: false });
+      }
+    }
+  }
+
+  async function reloadPaneDocument(
+    paneId: string,
+    preserveScroll: boolean,
+  ): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.sessionFileId === null) return;
+    try {
+      if (pane.indexedFileId !== null) {
+        const result = await invoke<IndexedReloadResult>(
+          "reload_indexed_document",
+          {
+            fileId: pane.sessionFileId,
+            indexedFileId: pane.indexedFileId,
+          },
+        );
+        if (result.status === "missing") {
+          updatePane(paneId, { fileMissing: true });
+        } else if (result.status === "updated" && result.document) {
+          const nextComments = await invoke<CommentRow[]>("list_comments", {
+            fileId: pane.indexedFileId,
+          }).catch(() => pane.comments);
+          updatePane(paneId, (prev) => ({
+            ...prev,
+            document: result.document,
+            diff: result.diff,
+            fileName: result.document?.fileName ?? prev.fileName,
+            expandedDiffRuns: [],
+            showDiff: !!(result.diff && result.diff.hunkCount > 0 && prev.showDiff),
+            comments: nextComments,
+            fileMissing: false,
+            scrollTop: preserveScroll ? prev.scrollTop : 0,
+          }));
+        } else if (result.status === "unchanged" && pane.fileMissing) {
+          updatePane(paneId, { fileMissing: false });
+        }
+        return;
+      }
+
+      const result = await invoke<ReloadResult>("reload_document", {
+        fileId: pane.sessionFileId,
+      });
+      if (result.status === "missing") {
+        updatePane(paneId, { fileMissing: true });
+      } else if (result.status === "updated") {
+        updatePane(paneId, {
+          document: result.document,
+          fileMissing: false,
+          scrollTop: preserveScroll ? pane.scrollTop : 0,
+        });
+      }
+    } catch (err) {
+      updatePane(paneId, { errorMsg: String(err) });
+    }
+  }
+
+  // Per-pane editing
+  async function togglePaneEdit(paneId: string): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) return;
+    if (pane.editMode) {
+      if (pane.editorDirty) {
+        promptDiscard(
+          "Unsaved changes",
+          `Your edits to ${pane.fileName} have not been saved yet.`,
+          "Discard",
+          () => closePaneEditNow(paneId),
+        );
+        return;
+      }
+      closePaneEditNow(paneId);
+      return;
+    }
+
+    try {
+      const [src] = await Promise.all([
+        invoke<EditableSource>("get_file_source", { fileId: pane.indexedFileId }),
+        refreshHistoryStatus(),
+      ]);
+      updatePane(paneId, {
+        editMode: true,
+        editorSource: src,
+        editorCurrentText: src.content,
+        editorDirty: false,
+        editorSaving: false,
+        editorConflict: null,
+        editorSaveError: null,
+        editorNotice: null,
+        editorSavedSinceOpen: false,
+      });
+      if (pane.editorShowPreview) {
+        await runPanePreviewRender(paneId, src.content);
+      }
+    } catch (err) {
+      updatePane(paneId, { errorMsg: String(err) });
+    }
+  }
+
+  function closePaneEditNow(paneId: string): void {
+    const t = panePreviewTimers.get(paneId);
+    if (t) {
+      clearTimeout(t);
+      panePreviewTimers.delete(paneId);
+    }
+    updatePane(paneId, {
+      editMode: false,
+      editorSource: null,
+      editorCurrentText: "",
+      editorDirty: false,
+      editorSaving: false,
+      editorConflict: null,
+      editorSaveError: null,
+      editorNotice: null,
+      editorPreviewDoc: null,
+      editorSavedSinceOpen: false,
+    });
     docRenderKey += 1;
+  }
 
-    await tick();
-    if (token !== renderToken || !docArticleEl) return;
+  function schedulePanePreview(paneId: string, content: string): void {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane?.editorShowPreview) return;
+    const prev = panePreviewTimers.get(paneId);
+    if (prev) clearTimeout(prev);
+    panePreviewTimers.set(
+      paneId,
+      setTimeout(() => {
+        panePreviewTimers.delete(paneId);
+        void runPanePreviewRender(paneId, content);
+      }, 150),
+    );
+  }
 
-    const container = docArticleEl;
-    const isStale = () => token !== renderToken;
+  async function runPanePreviewRender(
+    paneId: string,
+    content: string,
+  ): Promise<void> {
+    const seq = (panePreviewSeq.get(paneId) ?? 0) + 1;
+    panePreviewSeq.set(paneId, seq);
+    try {
+      const rendered = await invoke<RenderedDocument>("render_preview_markdown", {
+        content,
+      });
+      if (panePreviewSeq.get(paneId) !== seq) return;
+      updatePane(paneId, { editorPreviewDoc: rendered });
+    } catch {
+      // Keep prior preview visible on transient errors.
+    }
+  }
+
+  async function handlePaneSave(
+    paneId: string,
+    content: string,
+    expectedHash: string,
+  ): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || !pane.editorSource || pane.indexedFileId === null || pane.editorSaving) {
+      return;
+    }
+    const src = pane.editorSource;
+    const fileId = pane.indexedFileId;
+    updatePane(paneId, {
+      editorSaving: true,
+      editorSaveError: null,
+      editorNotice: null,
+    });
+    try {
+      const resp = await invoke<SaveFileResponse>("save_file", {
+        fileId,
+        content,
+        expectedHash,
+        lineEnding: src.lineEnding,
+        trailingNewline: src.trailingNewline,
+      });
+      if (resp.status === "conflict") {
+        updatePane(paneId, {
+          editorSaving: false,
+          editorConflict: {
+            diskHash: resp.diskHash,
+            diskContent: resp.diskContent,
+          },
+        });
+        return;
+      }
+      updatePane(paneId, {
+        editorSaving: false,
+        editorConflict: null,
+        editorSource: {
+          ...src,
+          content,
+          hash: resp.newHash,
+          byteLen: resp.byteLen,
+        },
+        editorCurrentText: content,
+        editorDirty: false,
+        editorSavedSinceOpen: true,
+        editorNotice: resp.backupStored
+          ? null
+          : "Saved without a backup copy because version history is off or unavailable.",
+      });
+      await reloadPaneDocument(paneId, true);
+      await Promise.all([refreshLists(), refreshHistoryStatus()]);
+    } catch (err) {
+      updatePane(paneId, {
+        editorSaving: false,
+        editorSaveError: String(err),
+      });
+    }
+  }
+
+  async function handlePaneTakeTheirs(paneId: string): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) return;
+    updatePane(paneId, {
+      editorSaveError: null,
+      editorConflict: null,
+      editorNotice: null,
+    });
+    try {
+      const src = await invoke<EditableSource>("get_file_source", {
+        fileId: pane.indexedFileId,
+      });
+      updatePane(paneId, {
+        editorSource: src,
+        editorCurrentText: src.content,
+        editorDirty: false,
+      });
+      if (pane.editorShowPreview) {
+        await runPanePreviewRender(paneId, src.content);
+      }
+    } catch (err) {
+      updatePane(paneId, { editorSaveError: String(err) });
+    }
+  }
+
+  function handlePaneTogglePreview(paneId: string): void {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane) return;
+    const next = !pane.editorShowPreview;
+    updatePane(paneId, { editorShowPreview: next });
+    if (next && pane.editorSource) {
+      void runPanePreviewRender(paneId, pane.editorCurrentText || pane.editorSource.content);
+    }
+  }
+
+  // Enhancements (local images, syntax highlight, Mermaid) per pane
+  async function enhanceRenderedArticle(
+    container: HTMLElement,
+    pane: DocumentPaneState,
+  ): Promise<void> {
+    const currentDoc = pane.document;
+    if (!currentDoc || currentDoc.mode !== "markdown") return;
+    const token = (paneRenderTokens.get(pane.paneId) ?? 0) + 1;
+    paneRenderTokens.set(pane.paneId, token);
+    const isStale = () => paneRenderTokens.get(pane.paneId) !== token;
+
     const tasks: Promise<void>[] = [];
     if (currentDoc.localImages.length > 0) {
       tasks.push(hydrateLocalImages(container, currentDoc.fileId, isStale));
@@ -688,231 +1592,19 @@
       tasks.push(
         import("$lib/mermaid")
           .then(({ renderMermaidBlocks }) =>
-            !isStale()
-              ? renderMermaidBlocks(container, isStale, theme)
-              : undefined,
+            !isStale() ? renderMermaidBlocks(container, isStale, theme) : undefined,
           )
           .catch(() => {}),
       );
     }
-    restoreScroll(savedScroll);
     await Promise.all(tasks);
-    if (!isStale()) restoreScroll(savedScroll);
   }
 
-  function clampBlurRadius(val: number): number {
-    return Math.min(MAX_BLUR_RADIUS, Math.max(MIN_BLUR_RADIUS, Math.round(val)));
-  }
-
-  function clampBgOpacity(val: number): number {
-    return Math.min(MAX_BG_OPACITY, Math.max(MIN_BG_OPACITY, Math.round(val)));
-  }
-
-  function applyCornerRadius(radius: number): void {
-    if (typeof document === "undefined") return;
-    const safe = Number.isFinite(radius) ? Math.max(0, Math.round(radius)) : 0;
-    document.documentElement.style.setProperty(
-      "--window-corner-radius",
-      `${safe}px`,
-    );
-  }
-
-  function formatBytes(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
-  async function refreshHistoryStatus(): Promise<void> {
-    try {
-      historyStatus = await invoke<HistoryStatus>("get_history_status");
-    } catch {
-      // Keep previous status if background refresh fails.
-    }
-  }
-
-  async function toggleHistoryEnabled(enabled: boolean): Promise<void> {
-    if (historyBusy) return;
-    historyBusy = true;
-    try {
-      historyStatus = await invoke<HistoryStatus>("set_history_enabled", {
-        enabled,
-      });
-      if (compareOpen && compareFileId !== null) {
-        await refreshCompareHistory(compareFileId, compareSelectedIds);
-      }
-    } catch (err) {
-      errorMsg = String(err);
-    } finally {
-      historyBusy = false;
-    }
-  }
-
-  async function openDeleteAllHistoryConfirm(): Promise<void> {
-    confirmDeleteAllHistory = true;
-    await tick();
-    deleteAllCancelBtnEl?.focus();
-  }
-
-  async function confirmAndDeleteAllHistory(): Promise<void> {
-    if (historyBusy) return;
-    historyBusy = true;
-    confirmDeleteAllHistory = false;
-    try {
-      historyStatus = await invoke<HistoryStatus>("delete_all_history");
-      if (compareOpen && compareFileId !== null) {
-        await refreshCompareHistory(compareFileId, []);
-      }
-    } catch (err) {
-      errorMsg = String(err);
-    } finally {
-      historyBusy = false;
-    }
-  }
-
-  function openSettingsModal(): void {
-    textPopoverOpen = false;
-    paletteOpen = false;
-    settingsOpen = true;
-    confirmDeleteAllHistory = false;
-    void refreshHistoryStatus();
-  }
-
-  function guardUnsavedChanges(action: () => void): void {
-    if (editMode && editorDirty) {
-      pendingDiscardAction = action;
-      void tick().then(() => discardCancelBtnEl?.focus());
-      return;
-    }
-    action();
-  }
-
-  function closeEditorNow(): void {
-    if (editorPreviewTimer) {
-      clearTimeout(editorPreviewTimer);
-      editorPreviewTimer = null;
-    }
-    const shouldRefreshView = editorSavedSinceOpen;
-    editMode = false;
-    editorFileId = null;
-    editorFileName = "";
-    editorSource = null;
-    editorCurrentText = "";
-    editorDirty = false;
-    editorSaving = false;
-    editorConflict = null;
-    editorSaveError = null;
-    editorNotice = null;
-    editorPreviewDoc = null;
-    editorSavedSinceOpen = false;
-    if (shouldRefreshView && doc && doc.mode === "markdown") {
-      void rerenderForTheme();
-    } else if (doc && doc.mode === "markdown") {
-      void rerenderForTheme();
-    }
-  }
-
-  function requestCloseEditor(): void {
-    guardUnsavedChanges(closeEditorNow);
-  }
-
-  async function openEditorMode(): Promise<void> {
-    const fileId = activeIndexedFileId;
-    if (fileId === null) {
-      errorMsg =
-        "Editing is available for indexed project files. Add this folder first.";
-      return;
-    }
-    if (editMode && editorFileId === fileId) return;
-    errorMsg = null;
-    editorSaveError = null;
-    editorNotice = null;
-    editorConflict = null;
-    try {
-      const [src] = await Promise.all([
-        invoke<EditableSource>("get_file_source", { fileId }),
-        refreshHistoryStatus(),
-      ]);
-      editorFileId = fileId;
-      editorFileName = doc?.fileName ?? activeFileMeta?.relPath ?? "document.md";
-      editorSource = src;
-      editorCurrentText = src.content;
-      editorDirty = false;
-      editorSavedSinceOpen = false;
-      editMode = true;
-      textPopoverOpen = false;
-      findOpen = false;
-      if (editorShowPreview) {
-        await runEditorPreviewRender(src.content);
-      }
-    } catch (err) {
-      errorMsg = String(err);
-    }
-  }
-
-  async function toggleEditMode(): Promise<void> {
-    if (editMode) {
-      requestCloseEditor();
-    } else {
-      await openEditorMode();
-    }
-  }
-
-  function scheduleEditorPreview(content: string): void {
-    if (!editorShowPreview) return;
-    if (editorPreviewTimer) clearTimeout(editorPreviewTimer);
-    editorPreviewTimer = setTimeout(() => {
-      editorPreviewTimer = null;
-      void runEditorPreviewRender(content);
-    }, 150);
-  }
-
-  async function runEditorPreviewRender(content: string): Promise<void> {
-    const seq = ++editorPreviewSeq;
-    try {
-      const rendered = await invoke<RenderedDocument>("render_preview_markdown", {
-        content,
-      });
-      if (seq !== editorPreviewSeq || !editMode || !editorShowPreview) return;
-      editorPreviewDoc = rendered;
-      await tick();
-      if (seq !== editorPreviewSeq || !editorWrapperEl) return;
-      const container = editorWrapperEl.querySelector<HTMLElement>(
-        ".editor-preview-doc",
-      );
-      if (!container) return;
-      const isStale = () => seq !== editorPreviewSeq || !editMode;
-      const tasks: Promise<void>[] = [];
-      if (rendered.localImages.length > 0 && doc) {
-        tasks.push(hydratePreviewImages(container, rendered, doc, isStale));
-      }
-      if (rendered.hasCodeBlocks) {
-        tasks.push(
-          import("$lib/highlight")
-            .then(({ highlightCodeBlocks }) => {
-              if (!isStale()) highlightCodeBlocks(container);
-            })
-            .catch(() => {}),
-        );
-      }
-      await Promise.all(tasks);
-    } catch {
-      // Leave previous preview visible on transient errors.
-    }
-  }
-
-  async function hydratePreviewImages(
+  async function hydrateLocalImages(
     container: HTMLElement,
-    preview: RenderedDocument,
-    currentDoc: RenderedDocument,
+    fileId: number,
     isStale: () => boolean,
   ): Promise<void> {
-    const byRelPath = new Map(
-      currentDoc.localImages.map((img) => [img.relPath, img.id]),
-    );
-    const previewById = new Map(
-      preview.localImages.map((img) => [img.id, img.relPath]),
-    );
     const slots = container.querySelectorAll<HTMLElement>(
       "span.local-image-slot[data-local-image]",
     );
@@ -921,18 +1613,9 @@
       if (isStale()) return;
       const rawId = slot.dataset.localImage;
       if (!rawId) continue;
-      const previewImgId = Number.parseInt(rawId, 10);
-      if (!Number.isInteger(previewImgId) || previewImgId < 0) continue;
+      const imageId = Number.parseInt(rawId, 10);
+      if (!Number.isInteger(imageId) || imageId < 0) continue;
       const alt = slot.textContent ?? "";
-      const relPath = previewById.get(previewImgId);
-      const matchedId = relPath ? byRelPath.get(relPath) : undefined;
-      if (matchedId === undefined) {
-        slot.className = "local-image-missing";
-        slot.textContent = alt
-          ? `[save to preview local image: ${alt}]`
-          : "[save to preview local image]";
-        continue;
-      }
       if (totalDecodedBytes >= MAX_TOTAL_IMAGE_BYTES) {
         slot.className = "local-image-missing";
         slot.textContent = alt
@@ -942,8 +1625,8 @@
       }
       try {
         const dataUri = await invoke<string>("read_local_image", {
-          fileId: currentDoc.fileId,
-          imageId: matchedId,
+          fileId,
+          imageId,
         });
         if (isStale()) return;
         if (!SAFE_DATA_URI.test(dataUri)) continue;
@@ -965,86 +1648,206 @@
     }
   }
 
-  function handleEditorPreviewClick(event: MouseEvent): void {
-    const target = event.target as HTMLElement | null;
-    if (!target?.closest(".editor-preview-doc a")) return;
-    void handleDocumentClick(event);
+  // Diff & Comments per pane
+  async function handlePaneToggleDiff(paneId: string): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane) return;
+    let diff = pane.diff;
+    if (!diff && pane.indexedFileId !== null) {
+      diff = await invoke<DocumentDiff | null>("get_indexed_diff", {
+        fileId: pane.indexedFileId,
+      }).catch(() => null);
+      updatePane(paneId, { diff });
+    }
+    if (!diff || diff.hunkCount === 0) return;
+    updatePane(paneId, { showDiff: !pane.showDiff, activeHunk: 0 });
   }
 
-  async function handleEditorSave(
-    content: string,
-    expectedHash: string,
-  ): Promise<void> {
-    if (!editorSource || editorFileId === null || editorSaving) return;
-    const fileId = editorFileId;
-    const src = editorSource;
-    editorSaving = true;
-    editorSaveError = null;
-    editorNotice = null;
-    try {
-      const resp = await invoke<SaveFileResponse>("save_file", {
-        fileId,
-        content,
-        expectedHash,
-        lineEnding: src.lineEnding,
-        trailingNewline: src.trailingNewline,
-      });
-      if (editorFileId !== fileId) return;
-      if (resp.status === "conflict") {
-        editorConflict = {
-          diskHash: resp.diskHash,
-          diskContent: resp.diskContent,
+  function handlePaneJumpHunk(paneId: string, delta: 1 | -1): void {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane?.diff || pane.diff.hunkCount === 0) return;
+    const count = pane.diff.hunkCount;
+    const nextHunk = !pane.showDiff
+      ? delta === 1
+        ? 0
+        : count - 1
+      : (pane.activeHunk + delta + count) % count;
+    updatePane(paneId, { showDiff: true, activeHunk: nextHunk });
+  }
+
+  function handlePaneExpandDiffRun(paneId: string, runId: number): void {
+    updatePane(paneId, (prev) =>
+      prev.expandedDiffRuns.includes(runId)
+        ? prev
+        : { ...prev, expandedDiffRuns: [...prev.expandedDiffRuns, runId] },
+    );
+  }
+
+  function handlePaneDiffLineClick(
+    paneId: string,
+    idx: number,
+    event: MouseEvent,
+  ): void {
+    updatePane(paneId, (prev) => {
+      const cur = prev.selectedDiffRange;
+      if (event.shiftKey && cur !== null) {
+        return {
+          ...prev,
+          selectedDiffRange: {
+            startIdx: Math.min(cur.startIdx, idx),
+            endIdx: Math.max(cur.startIdx, idx),
+          },
         };
-        return;
       }
-      editorConflict = null;
-      editorSource = {
-        ...src,
-        content,
-        hash: resp.newHash,
-        byteLen: resp.byteLen,
-      };
-      editorDirty = false;
-      editorSavedSinceOpen = true;
-      if (!resp.backupStored) {
-        editorNotice =
-          "Saved without a backup copy because version history is off or unavailable.";
+      if (cur && cur.startIdx === idx && cur.endIdx === idx) {
+        return { ...prev, selectedDiffRange: null };
       }
-      if (doc && activeIndexedFileId === fileId) {
-        await reloadFile(doc.fileId, true);
-      }
-      await Promise.all([refreshLists(), refreshHistoryStatus()]);
-    } catch (err) {
-      editorSaveError = String(err);
-    } finally {
-      editorSaving = false;
-    }
+      return { ...prev, selectedDiffRange: { startIdx: idx, endIdx: idx } };
+    });
   }
 
-  async function handleEditorTakeTheirs(): Promise<void> {
-    if (editorFileId === null) return;
-    editorSaveError = null;
-    editorConflict = null;
-    editorNotice = null;
+  async function handlePaneMarkReviewed(paneId: string): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) return;
     try {
-      const src = await invoke<EditableSource>("get_file_source", {
-        fileId: editorFileId,
+      await invoke("mark_reviewed", { fileId: pane.indexedFileId });
+      updatePane(paneId, {
+        diff: null,
+        showDiff: false,
+        activeHunk: 0,
+        expandedDiffRuns: [],
       });
-      editorSource = src;
-      editorCurrentText = src.content;
-      editorDirty = false;
-      if (editorShowPreview) {
-        await runEditorPreviewRender(src.content);
-      }
+      await refreshLists();
     } catch (err) {
-      editorSaveError = String(err);
+      updatePane(paneId, { errorMsg: String(err) });
     }
   }
 
-  function handleEditorTogglePreview(): void {
-    editorShowPreview = !editorShowPreview;
-    if (editorShowPreview && editorSource) {
-      void runEditorPreviewRender(editorCurrentText || editorSource.content);
+  async function handlePaneSubmitComment(paneId: string): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null || !pane.commentDraft) return;
+    const body = pane.commentDraft.body.trim();
+    if (!body) return;
+    try {
+      await invoke("add_comment", {
+        fileId: pane.indexedFileId,
+        quote: pane.commentDraft.quote,
+        lineStart: pane.commentDraft.lineStart,
+        lineEnd: pane.commentDraft.lineEnd,
+        body,
+      });
+      const rows = await invoke<CommentRow[]>("list_comments", {
+        fileId: pane.indexedFileId,
+      });
+      updatePane(paneId, {
+        comments: rows,
+        commentDraft: null,
+        showComments: true,
+      });
+    } catch (err) {
+      updatePane(paneId, { errorMsg: String(err) });
+    }
+  }
+
+  async function handlePaneToggleCommentResolved(
+    paneId: string,
+    comment: CommentRow,
+  ): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) return;
+    const nextStatus = comment.status === "resolved" ? "open" : "resolved";
+    try {
+      await invoke("set_comment_status", {
+        commentId: comment.id,
+        status: nextStatus,
+      });
+      const rows = await invoke<CommentRow[]>("list_comments", {
+        fileId: pane.indexedFileId,
+      });
+      updatePane(paneId, { comments: rows });
+    } catch (err) {
+      updatePane(paneId, { errorMsg: String(err) });
+    }
+  }
+
+  async function handlePaneDeleteComment(
+    paneId: string,
+    commentId: number,
+  ): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) return;
+    try {
+      await invoke("delete_comment", { commentId });
+      const rows = await invoke<CommentRow[]>("list_comments", {
+        fileId: pane.indexedFileId,
+      });
+      updatePane(paneId, { comments: rows });
+    } catch (err) {
+      updatePane(paneId, { errorMsg: String(err) });
+    }
+  }
+
+  async function handlePaneCopyComments(paneId: string): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) return;
+    try {
+      await invoke("copy_comments_for_agent", { fileId: pane.indexedFileId });
+      copiedFeedback = true;
+      if (copiedTimer) clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => {
+        copiedFeedback = false;
+        copiedTimer = null;
+      }, 1500);
+    } catch (err) {
+      updatePane(paneId, { errorMsg: String(err) });
+    }
+  }
+
+  // History & Compare view
+  async function refreshHistoryStatus(): Promise<void> {
+    try {
+      historyStatus = await invoke<HistoryStatus>("get_history_status");
+    } catch {
+      // Keep prior status.
+    }
+  }
+
+  async function toggleHistoryEnabled(enabled: boolean): Promise<void> {
+    if (historyBusy) return;
+    historyBusy = true;
+    try {
+      historyStatus = await invoke<HistoryStatus>("set_history_enabled", {
+        enabled,
+      });
+      if (compareOpen && compareFileId !== null) {
+        await refreshCompareHistory(compareFileId, compareSelectedIds);
+      }
+    } catch (err) {
+      globalError = String(err);
+    } finally {
+      historyBusy = false;
+    }
+  }
+
+  async function openDeleteAllHistoryConfirm(): Promise<void> {
+    confirmDeleteAllHistory = true;
+    await tick();
+    deleteAllCancelBtnEl?.focus();
+  }
+
+  async function confirmAndDeleteAllHistory(): Promise<void> {
+    if (historyBusy) return;
+    historyBusy = true;
+    confirmDeleteAllHistory = false;
+    try {
+      historyStatus = await invoke<HistoryStatus>("delete_all_history");
+      if (compareOpen && compareFileId !== null) {
+        await refreshCompareHistory(compareFileId, []);
+      }
+    } catch (err) {
+      globalError = String(err);
+    } finally {
+      historyBusy = false;
     }
   }
 
@@ -1058,24 +1861,28 @@
     if (sorted.length >= 2) {
       return [sorted[sorted.length - 2].id, sorted[sorted.length - 1].id];
     }
-    if (sorted.length === 1) {
-      return [sorted[0].id];
-    }
+    if (sorted.length === 1) return [sorted[0].id];
     return [];
   }
 
-  async function openCompareView(targetFileId?: number): Promise<void> {
-    const fileId = targetFileId ?? activeIndexedFileId;
-    if (fileId === null) {
-      errorMsg =
+  async function openCompareViewForPane(paneId: string): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) {
+      globalError =
         "Version history is available for indexed project files. Add this folder first.";
       return;
     }
-    textPopoverOpen = false;
+    await openCompareView(pane.indexedFileId, pane.fileName);
+  }
+
+  async function openCompareView(
+    fileId: number,
+    fileName?: string,
+  ): Promise<void> {
     settingsOpen = false;
     paletteOpen = false;
     compareFileId = fileId;
-    compareFileName = doc?.fileName ?? activeFileMeta?.relPath ?? "document.md";
+    compareFileName = fileName ?? findFileRow(fileId)?.fileName ?? "document.md";
     compareBanner = null;
     compareRestoredSinceOpen = false;
     compareOpen = true;
@@ -1099,7 +1906,10 @@
         preferredIds !== undefined
           ? preferredIds.filter((id) => validIds.has(id))
           : defaultCompareSelection(hist);
-      if (preferredIds === undefined || (nextIds.length === 0 && preferredIds.length > 0)) {
+      if (
+        preferredIds === undefined ||
+        (nextIds.length === 0 && preferredIds.length > 0)
+      ) {
         nextIds = defaultCompareSelection(hist);
       }
       compareSelectedIds = nextIds;
@@ -1116,9 +1926,7 @@
       if (seq !== compareSeq || compareFileId !== fileId) return;
       comparePayload = payload;
     } catch (err) {
-      if (seq === compareSeq) {
-        compareBanner = String(err);
-      }
+      if (seq === compareSeq) compareBanner = String(err);
     } finally {
       if (seq === compareSeq) compareLoading = false;
     }
@@ -1155,7 +1963,11 @@
     versionId: number,
     nextOffset: number,
   ): Promise<void> {
-    if (compareFileId === null || !comparePayload || compareSelectedIds.length === 0) {
+    if (
+      compareFileId === null ||
+      !comparePayload ||
+      compareSelectedIds.length === 0
+    ) {
       return;
     }
     const fileId = compareFileId;
@@ -1224,11 +2036,13 @@
         refreshLists(),
         refreshHistoryStatus(),
       ]);
-      if (doc && activeIndexedFileId === fileId) {
-        await reloadFile(doc.fileId, true);
-      }
-      if (editMode && editorFileId === fileId && !editorDirty) {
-        await handleEditorTakeTheirs();
+      for (const p of panes) {
+        if (p.indexedFileId !== fileId) continue;
+        if (!p.editMode) {
+          await reloadPaneDocument(p.paneId, true);
+        } else if (!p.editorDirty) {
+          await handlePaneTakeTheirs(p.paneId);
+        }
       }
     } catch (err) {
       compareBanner = String(err);
@@ -1255,145 +2069,13 @@
     compareOpen = false;
     pendingRecreateRestore = null;
     compareBanner = null;
-    if (compareRestoredSinceOpen && !editMode && doc && doc.mode === "markdown") {
+    if (compareRestoredSinceOpen) {
       compareRestoredSinceOpen = false;
-      void rerenderForTheme();
+      docRenderKey += 1;
     }
   }
 
-  async function syncWindowAppearance(): Promise<void> {
-    try {
-      const caps = await invoke<AppearanceCapabilities>("set_window_appearance", {
-        translucent: surface === "translucent",
-        blurRadius: clampBlurRadius(blurRadius),
-      });
-      blurAvailable = caps.blurAvailable;
-      reduceTransparency = caps.reduceTransparency;
-      applyCornerRadius(caps.cornerRadius);
-    } catch {
-      // Keep CSS appearance responsive even outside native macOS runtime.
-    }
-  }
-
-  function setSurface(next: SurfaceMode): void {
-    surface = next;
-    saveUiPrefs();
-    void syncWindowAppearance();
-  }
-
-  function setTranslucentArea(next: TranslucentArea): void {
-    translucentArea = next;
-    saveUiPrefs();
-  }
-
-  function setBlurRadius(next: number): void {
-    blurRadius = clampBlurRadius(next);
-    saveUiPrefs();
-    void syncWindowAppearance();
-  }
-
-  function setBgOpacity(next: number): void {
-    bgOpacity = clampBgOpacity(next);
-    saveUiPrefs();
-  }
-
-  function resetAppearance(): void {
-    theme = "system";
-    surface = "solid";
-    translucentArea = "sidebars";
-    blurRadius = DEFAULT_BLUR_RADIUS;
-    bgOpacity = DEFAULT_BG_OPACITY;
-    saveUiPrefs();
-    void syncWindowAppearance();
-    if (doc?.hasMermaid) {
-      void rerenderForTheme();
-    }
-  }
-
-  function openGuide(): void {
-    textPopoverOpen = false;
-    paletteOpen = false;
-    settingsOpen = false;
-    guideOpen = true;
-  }
-
-  function closeGuide(): void {
-    guideOpen = false;
-    try {
-      localStorage.setItem(GUIDE_SEEN_KEY, "1");
-    } catch {
-      // Ignore storage quota errors.
-    }
-  }
-
-  async function runTryDemo(): Promise<void> {
-    if (demoBusy) return;
-    demoBusy = true;
-    errorMsg = null;
-    try {
-      const next = await invoke<DemoState>("try_demo");
-      demoState = next;
-      await refreshLists();
-      if (next.fileId !== null) {
-        await openIndexedFile(next.fileId, undefined, {
-          projectName: "sample-demo",
-          relPath: "plan.md",
-        }, next.edited);
-      }
-    } catch (err) {
-      errorMsg = String(err);
-    } finally {
-      demoBusy = false;
-    }
-  }
-
-  async function runRemoveDemo(): Promise<void> {
-    guardUnsavedChanges(() => {
-      void executeRemoveDemo();
-    });
-  }
-
-  async function executeRemoveDemo(): Promise<void> {
-    if (demoBusy) return;
-    demoBusy = true;
-    errorMsg = null;
-    try {
-      const oldPid = demoState.projectId;
-      const oldFid = demoState.fileId;
-      if (oldFid !== null && editMode && editorFileId === oldFid) {
-        closeEditorNow();
-      }
-      await invoke("remove_demo");
-      demoState = { exists: false, edited: false, projectId: null, fileId: null };
-      if (oldPid !== null && viewMode === oldPid) {
-        viewMode = "inbox";
-        projectFiles = [];
-      }
-      if (oldFid !== null && activeIndexedFileId === oldFid) {
-        activeIndexedFileId = null;
-        activeFileMeta = null;
-        activeDiff = null;
-        showDiff = false;
-        doc = null;
-      }
-      await refreshLists();
-    } catch (err) {
-      errorMsg = String(err);
-    } finally {
-      demoBusy = false;
-    }
-  }
-
-  function setDocFont(next: DocFont): void {
-    docFont = next;
-    saveUiPrefs();
-  }
-
-  function setLineWidth(next: LineWidth): void {
-    lineWidth = next;
-    saveUiPrefs();
-  }
-
+  // Folders / Lists / Guide / Demo
   function scheduleRefreshLists(): void {
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
@@ -1435,13 +2117,15 @@
         selectedIndex = Math.max(0, visibleFiles.length - 1);
       }
     } catch (err) {
-      if (seq === listSeq) errorMsg = String(err);
+      if (seq === listSeq) globalError = String(err);
     }
   }
 
   async function switchView(next: ViewMode): Promise<void> {
     viewMode = next;
     selectedIndex = 0;
+    selectedFileIds = [];
+    selectionAnchorIndex = null;
     const seq = ++listSeq;
     try {
       if (next === "all") {
@@ -1454,29 +2138,27 @@
         if (seq === listSeq) projectFiles = nextProj;
       }
     } catch (err) {
-      if (seq === listSeq) errorMsg = String(err);
+      if (seq === listSeq) globalError = String(err);
     }
   }
 
   async function addFolder(): Promise<void> {
-    errorMsg = null;
+    globalError = null;
     try {
       const added = await invoke<ProjectSummary | null>("add_project_folder");
-      if (added) {
-        await refreshLists();
-      }
+      if (added) await refreshLists();
     } catch (err) {
-      errorMsg = String(err);
+      globalError = String(err);
     }
   }
 
   async function addClaudePlans(): Promise<void> {
-    errorMsg = null;
+    globalError = null;
     try {
       await invoke<ProjectSummary>("add_claude_plans_folder");
       await refreshLists();
     } catch (err) {
-      errorMsg = String(err);
+      globalError = String(err);
     }
   }
 
@@ -1488,7 +2170,7 @@
       });
       await refreshLists();
     } catch (err) {
-      errorMsg = String(err);
+      globalError = String(err);
     }
   }
 
@@ -1501,7 +2183,7 @@
       }
       await refreshLists();
     } catch (err) {
-      errorMsg = String(err);
+      globalError = String(err);
     }
   }
 
@@ -1512,791 +2194,161 @@
       });
       await refreshLists();
     } catch (err) {
-      errorMsg = String(err);
+      globalError = String(err);
     }
   }
 
-  async function markCurrentReviewed(): Promise<void> {
-    const targetId = activeIndexedFileId;
-    if (targetId === null) return;
-    errorMsg = null;
+  async function markFileReadState(
+    fileIds: number[],
+    read: boolean,
+  ): Promise<void> {
     try {
-      await invoke("mark_reviewed", { fileId: targetId });
-      activeDiff = null;
-      showDiff = false;
-      activeHunk = 0;
-      expandedDiffRuns = [];
+      await Promise.all(
+        fileIds.map((fileId) =>
+          invoke(read ? "mark_read" : "mark_unread", { fileId }),
+        ),
+      );
       await refreshLists();
     } catch (err) {
-      errorMsg = String(err);
+      globalError = String(err);
     }
   }
 
-  async function markCurrentUnread(): Promise<void> {
-    const targetId =
-      activeIndexedFileId ?? visibleFiles[selectedIndex]?.id ?? null;
-    if (targetId === null) return;
+  async function openExternalForPane(paneId: string): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane) return;
     try {
-      await invoke("mark_unread", { fileId: targetId });
-      await refreshLists();
-    } catch (err) {
-      errorMsg = String(err);
-    }
-  }
-
-  async function openInEditor(): Promise<void> {
-    errorMsg = null;
-    try {
-      const fallbackIndexed =
-        activeIndexedFileId === null && doc === null
-          ? (visibleFiles[selectedIndex]?.id ?? null)
-          : activeIndexedFileId;
       await invoke("open_in_editor", {
-        indexedFileId: fallbackIndexed,
-        sessionFileId: fallbackIndexed === null && doc ? doc.fileId : null,
+        indexedFileId: pane.indexedFileId,
+        sessionFileId: pane.indexedFileId === null ? pane.sessionFileId : null,
       });
     } catch (err) {
-      errorMsg = String(err);
+      updatePane(paneId, { errorMsg: String(err) });
     }
   }
 
-  async function applyDocument(
-    next: RenderedDocument,
-    preserveScroll: boolean,
+  async function revealInFinder(
+    opts: { fileId?: number; projectId?: number },
   ): Promise<void> {
-    const scroller = readerPaneEl;
-    const savedScroll = preserveScroll && scroller ? scroller.scrollTop : 0;
-
-    doc = next;
-    showFullPlainText = false;
-    errorMsg = null;
-    fileMissing = false;
-    linkError = null;
-    pendingUrl = null;
-    pendingUrlHost = null;
-    pendingUrlHasUserinfo = false;
-    docRenderKey += 1;
-    const token = ++renderToken;
-
-    await tick();
-    if (token !== renderToken || next.mode !== "markdown" || !docArticleEl) {
-      if (preserveScroll) restoreScroll(savedScroll);
-      return;
-    }
-
-    const container = docArticleEl;
-    const isStale = () => token !== renderToken;
-    const tasks: Promise<void>[] = [];
-
-    if (next.localImages.length > 0) {
-      tasks.push(hydrateLocalImages(container, next.fileId, isStale));
-    }
-
-    if (next.hasCodeBlocks) {
-      tasks.push(
-        import("$lib/highlight")
-          .then(({ highlightCodeBlocks }) => {
-            if (!isStale()) highlightCodeBlocks(container);
-          })
-          .catch(() => {
-            // Keep plain monospace code readable.
-          }),
-      );
-    }
-
-    if (next.hasMermaid) {
-      tasks.push(
-        import("$lib/mermaid")
-          .then(({ renderMermaidBlocks }) =>
-            !isStale()
-              ? renderMermaidBlocks(container, isStale, theme)
-              : undefined,
-          )
-          .catch(() => {
-            // Keep escaped diagram source readable.
-          }),
-      );
-    }
-
-    if (preserveScroll) {
-      restoreScroll(savedScroll);
-      await Promise.all(tasks);
-      if (!isStale()) restoreScroll(savedScroll);
-    } else if (scroller) {
-      scroller.scrollTop = 0;
-    }
-  }
-
-  function restoreScroll(targetY: number): void {
-    const scroller = readerPaneEl;
-    if (!scroller) return;
-    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    scroller.scrollTop = Math.min(targetY, maxScroll);
-  }
-
-  async function hydrateLocalImages(
-    container: HTMLElement,
-    fileId: number,
-    isStale: () => boolean,
-  ): Promise<void> {
-    const slots = container.querySelectorAll<HTMLElement>(
-      "span.local-image-slot[data-local-image]",
-    );
-    let totalDecodedBytes = 0;
-    for (const slot of slots) {
-      if (isStale()) return;
-      const rawId = slot.dataset.localImage;
-      if (!rawId) continue;
-      const imageId = Number.parseInt(rawId, 10);
-      if (!Number.isInteger(imageId) || imageId < 0) continue;
-
-      const alt = slot.textContent ?? "";
-      if (totalDecodedBytes >= MAX_TOTAL_IMAGE_BYTES) {
-        slot.className = "local-image-missing";
-        slot.textContent = alt
-          ? `[image skipped (document limit): ${alt}]`
-          : "[image skipped (document limit)]";
-        continue;
-      }
-      try {
-        const dataUri = await invoke<string>("read_local_image", {
-          fileId,
-          imageId,
-        });
-        if (isStale()) return;
-        if (!SAFE_DATA_URI.test(dataUri)) {
-          throw new Error("Blocked unexpected image data.");
-        }
-        const approxBytes = Math.floor((dataUri.length * 3) / 4);
-        totalDecodedBytes += approxBytes;
-        if (totalDecodedBytes > MAX_TOTAL_IMAGE_BYTES) {
-          slot.className = "local-image-missing";
-          slot.textContent = alt
-            ? `[image skipped (document limit): ${alt}]`
-            : "[image skipped (document limit)]";
-          continue;
-        }
-
-        const img = document.createElement("img");
-        img.className = "doc-image";
-        img.src = dataUri;
-        img.alt = alt;
-        img.loading = "lazy";
-        slot.replaceWith(img);
-      } catch {
-        if (isStale()) return;
-        slot.className = "local-image-missing";
-        slot.textContent = alt
-          ? `[image unavailable: ${alt}]`
-          : "[image unavailable]";
-      }
-    }
-  }
-
-  async function toggleDiffView(): Promise<void> {
-    if (!activeDiff && activeIndexedFileId !== null) {
-      const seq = ++diffSeq;
-      const targetId = activeIndexedFileId;
-      try {
-        const fetched = await invoke<DocumentDiff | null>("get_indexed_diff", {
-          fileId: targetId,
-        });
-        if (seq !== diffSeq || activeIndexedFileId !== targetId) return;
-        activeDiff = fetched;
-      } catch (err) {
-        if (seq === diffSeq) errorMsg = String(err);
-        return;
-      }
-    }
-    if (!activeDiff || activeDiff.hunkCount === 0) return;
-    showDiff = !showDiff;
-    if (showDiff) {
-      activeHunk = 0;
-      await scrollToHunk(0);
-    }
-  }
-
-  async function jumpHunk(delta: 1 | -1): Promise<void> {
-    if (!activeDiff || activeDiff.hunkCount === 0) return;
-    if (!showDiff) {
-      showDiff = true;
-      activeHunk = delta === 1 ? 0 : activeDiff.hunkCount - 1;
-    } else {
-      activeHunk =
-        (activeHunk + delta + activeDiff.hunkCount) % activeDiff.hunkCount;
-    }
-    await scrollToHunk(activeHunk);
-  }
-
-  async function scrollToHunk(hunkIndex: number): Promise<void> {
-    await tick();
-    const target = readerPaneEl?.querySelector<HTMLElement>(
-      `[data-hunk-start="${hunkIndex}"]`,
-    );
-    target?.scrollIntoView({ block: "center" });
-  }
-
-  function isFirstRowOfSplitHunk(rows: SplitDiffRow[], idx: number): boolean {
-    const hunk = rows[idx]?.hunkIndex;
-    if (hunk === null) return false;
-    return idx === 0 || rows[idx - 1]?.hunkIndex !== hunk;
-  }
-
-  function isFirstLineOfHunk(diff: DocumentDiff, idx: number): boolean {
-    const hunk = diff.lines[idx]?.hunkIndex;
-    if (hunk === null) return false;
-    return idx === 0 || diff.lines[idx - 1]?.hunkIndex !== hunk;
-  }
-
-  async function loadComments(fileId: number | null): Promise<void> {
-    const seq = ++commentsSeq;
-    if (fileId === null) {
-      comments = [];
-      commentDraft = null;
-      selectedDiffRange = null;
-      return;
-    }
     try {
-      const rows = await invoke<CommentRow[]>("list_comments", { fileId });
-      if (seq === commentsSeq && activeIndexedFileId === fileId) {
-        comments = rows;
-      }
-    } catch {
-      if (seq === commentsSeq && activeIndexedFileId === fileId) {
-        comments = [];
-      }
-    }
-  }
-
-  function handleDiffLineClick(idx: number, event: MouseEvent): void {
-    if (event.shiftKey && selectedDiffRange !== null) {
-      selectedDiffRange = {
-        startIdx: Math.min(selectedDiffRange.startIdx, idx),
-        endIdx: Math.max(selectedDiffRange.startIdx, idx),
-      };
-    } else if (
-      selectedDiffRange &&
-      selectedDiffRange.startIdx === idx &&
-      selectedDiffRange.endIdx === idx
-    ) {
-      selectedDiffRange = null;
-    } else {
-      selectedDiffRange = { startIdx: idx, endIdx: idx };
-    }
-  }
-
-  function openCommentComposer(): void {
-    if (activeIndexedFileId === null) {
-      errorMsg = "Comments are saved for indexed project files. Add this folder first.";
-      return;
-    }
-
-    const selection = window.getSelection()?.toString().trim() ?? "";
-    let quote = selection;
-    let lineStart: number | null = null;
-    let lineEnd: number | null = null;
-
-    if (!quote && showDiff && activeDiff && selectedDiffRange) {
-      const slice = activeDiff.lines.slice(
-        selectedDiffRange.startIdx,
-        selectedDiffRange.endIdx + 1,
-      );
-      quote = slice.map((l) => l.text).join("\n").trim();
-      const nums = slice
-        .map((l) => (l.kind === "delete" ? l.oldLine : l.newLine))
-        .filter((n): n is number => n !== null);
-      if (nums.length > 0) {
-        lineStart = Math.min(...nums);
-        lineEnd = Math.max(...nums);
-      }
-    }
-
-    if (!quote && showDiff && activeDiff) {
-      const hunkLines = activeDiff.lines.filter((l) => l.hunkIndex === activeHunk);
-      if (hunkLines.length > 0) {
-        quote = hunkLines.map((l) => l.text).join("\n").trim();
-        const nums = hunkLines
-          .map((l) => (l.kind === "delete" ? l.oldLine : l.newLine))
-          .filter((n): n is number => n !== null);
-        if (nums.length > 0) {
-          lineStart = Math.min(...nums);
-          lineEnd = Math.max(...nums);
-        }
-      }
-    }
-
-    if (!quote) {
-      errorMsg = "Select lines or text first, then press c to comment.";
-      return;
-    }
-
-    errorMsg = null;
-    showComments = true;
-    commentDraft = { quote, lineStart, lineEnd, body: "" };
-    void tick().then(() => {
-      commentsSectionEl?.scrollIntoView({ block: "nearest" });
-      commentTextareaEl?.focus();
-    });
-  }
-
-  async function submitComment(): Promise<void> {
-    if (!commentDraft || activeIndexedFileId === null) return;
-    if (!commentDraft.body.trim()) return;
-    errorMsg = null;
-    try {
-      await invoke<CommentRow>("add_comment", {
-        fileId: activeIndexedFileId,
-        quote: commentDraft.quote,
-        heading: null,
-        lineStart: commentDraft.lineStart,
-        lineEnd: commentDraft.lineEnd,
-        body: commentDraft.body,
-      });
-      commentDraft = null;
-      selectedDiffRange = null;
-      await loadComments(activeIndexedFileId);
+      await invoke("reveal_in_finder", opts);
     } catch (err) {
-      errorMsg = String(err);
+      globalError = String(err);
     }
   }
 
-  async function toggleCommentResolved(comment: CommentRow): Promise<void> {
-    const next = comment.status === "resolved" ? "open" : "resolved";
+  async function copyFilePath(fileId: number): Promise<void> {
     try {
-      await invoke("set_comment_status", { commentId: comment.id, status: next });
-      await loadComments(activeIndexedFileId);
+      await invoke("copy_path", { fileId });
     } catch (err) {
-      errorMsg = String(err);
+      globalError = String(err);
     }
   }
 
-  async function removeComment(commentId: number): Promise<void> {
-    try {
-      await invoke("delete_comment", { commentId });
-      await loadComments(activeIndexedFileId);
-    } catch (err) {
-      errorMsg = String(err);
-    }
-  }
-
-  async function copyCommentsForAgent(): Promise<void> {
-    if (activeIndexedFileId === null) return;
-    errorMsg = null;
-    try {
-      await invoke<CopiedFeedback>("copy_comments_for_agent", {
-        fileId: activeIndexedFileId,
-      });
-      copiedFeedback = true;
-      if (copiedTimer) clearTimeout(copiedTimer);
-      copiedTimer = setTimeout(() => {
-        copiedTimer = null;
-        copiedFeedback = false;
-      }, 1800);
-    } catch (err) {
-      errorMsg = String(err);
-    }
-  }
-
-  function formatCommentLocation(comment: CommentRow): string {
-    const lines =
-      comment.lineStart !== null && comment.lineEnd !== null
-        ? comment.lineStart === comment.lineEnd
-          ? `Line ${comment.lineStart}`
-          : `Lines ${comment.lineStart}-${comment.lineEnd}`
-        : comment.lineStart !== null
-          ? `Line ${comment.lineStart}`
-          : "Selection";
-    return comment.heading ? `${lines} · ${comment.heading}` : lines;
-  }
-
-  type PaletteItem =
-    | { kind: "file"; id: string; hit: SearchHit }
-    | { kind: "action"; id: string; label: string; hint: string; run: () => void };
-
-  let paletteActions = $derived.by(() => {
-    const base: Array<{
-      id: string;
-      label: string;
-      hint: string;
-      run: () => void;
-    }> = [
-      { id: "act-inbox", label: "Go to Inbox", hint: "", run: () => void switchView("inbox") },
-      { id: "act-all", label: "Go to All files", hint: "", run: () => void switchView("all") },
-      { id: "act-add", label: "Add a folder", hint: "", run: () => void addFolder() },
-      {
-        id: "act-mark-all-read",
-        label: "Mark all read",
-        hint: "",
-        run: () => void markAllRead(),
-      },
-      { id: "act-open", label: "Open file…", hint: "⌘O", run: () => void openFile() },
-      {
-        id: "act-sidebar",
-        label: sidebarOpen ? "Hide sidebar" : "Show sidebar",
-        hint: "⌘\\",
-        run: () => {
-          sidebarOpen = !sidebarOpen;
-        },
-      },
-      {
-        id: "act-settings",
-        label: "Open Settings",
-        hint: "⌘,",
-        run: () => {
-          settingsOpen = true;
-        },
-      },
-    ];
-    if (activeIndexedFileId !== null) {
-      base.unshift(
-        {
-          id: "act-history",
-          label: "Version history",
-          hint: "",
-          run: () => void openCompareView(),
-        },
-        {
-          id: "act-edit-source",
-          label: editMode ? "Close source editor" : "Edit source",
-          hint: "⌘E",
-          run: () => void toggleEditMode(),
-        },
-      );
-    }
-    if (activeDiff && activeDiff.hunkCount > 0) {
-      base.unshift({
-        id: "act-diff",
-        label: showDiff ? "Switch to rendered view" : "Show changes diff",
-        hint: "d",
-        run: () => void toggleDiffView(),
-      });
-    }
-    if (openCommentCount > 0 && activeIndexedFileId !== null) {
-      base.unshift({
-        id: "act-copy",
-        label: `Copy comments for agent (${openCommentCount})`,
-        hint: "",
-        run: () => void copyCommentsForAgent(),
-      });
-    }
-    const q = paletteQuery.trim().toLowerCase();
-    return q ? base.filter((a) => a.label.toLowerCase().includes(q)) : base;
-  });
-
-  let paletteItems = $derived<PaletteItem[]>([
-    ...paletteHits.map((hit) => ({
-      kind: "file" as const,
-      id: `file-${hit.fileId}`,
-      hit,
-    })),
-    ...paletteActions.map((a) => ({ kind: "action" as const, ...a })),
-  ]);
-
-  function openPalette(): void {
-    textPopoverOpen = false;
-    settingsOpen = false;
-    paletteOpen = true;
-    paletteQuery = "";
-    paletteIndex = 0;
-    void runPaletteSearch("");
-    void tick().then(() => paletteInputEl?.focus());
-  }
-
-  function closePalette(): void {
+  function openGuide(): void {
     paletteOpen = false;
-    if (paletteTimer) {
-      clearTimeout(paletteTimer);
-      paletteTimer = null;
-    }
+    settingsOpen = false;
+    guideOpen = true;
   }
 
-  function schedulePaletteSearch(nextQuery: string): void {
-    paletteQuery = nextQuery;
-    paletteIndex = 0;
-    if (paletteTimer) clearTimeout(paletteTimer);
-    paletteTimer = setTimeout(() => {
-      void runPaletteSearch(nextQuery);
-    }, 100);
-  }
-
-  async function runPaletteSearch(q: string): Promise<void> {
-    const seq = ++paletteSeq;
+  function closeGuide(): void {
+    guideOpen = false;
     try {
-      const hits = await invoke<SearchHit[]>("search_files", { query: q });
-      if (seq === paletteSeq) {
-        paletteHits = hits;
-        paletteIndex = 0;
-      }
+      localStorage.setItem(GUIDE_SEEN_KEY, "1");
     } catch {
-      if (seq === paletteSeq) paletteHits = [];
+      // Ignore storage errors.
     }
   }
 
-  function executePaletteItem(item: PaletteItem): void {
-    closePalette();
-    if (item.kind === "action") {
-      item.run();
-    } else {
-      void openIndexedFile(item.hit.fileId, undefined, {
-        projectName: item.hit.projectName,
-        relPath: item.hit.relPath,
-      });
-    }
+  function openSettingsModal(): void {
+    paletteOpen = false;
+    settingsOpen = true;
+    confirmDeleteAllHistory = false;
+    void refreshHistoryStatus();
   }
 
-  function handlePaletteKeydown(event: KeyboardEvent): void {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closePalette();
-      return;
-    }
-    if (
-      event.key === "ArrowDown" ||
-      (event.ctrlKey && event.key.toLowerCase() === "j")
-    ) {
-      event.preventDefault();
-      if (paletteItems.length > 0) {
-        paletteIndex = (paletteIndex + 1) % paletteItems.length;
-      }
-      return;
-    }
-    if (
-      event.key === "ArrowUp" ||
-      (event.ctrlKey && event.key.toLowerCase() === "k")
-    ) {
-      event.preventDefault();
-      if (paletteItems.length > 0) {
-        paletteIndex =
-          (paletteIndex - 1 + paletteItems.length) % paletteItems.length;
-      }
-      return;
-    }
-    if (event.key === "Enter") {
-      const item = paletteItems[paletteIndex];
-      if (item) {
-        event.preventDefault();
-        executePaletteItem(item);
-      }
-    }
-  }
-
-  function runFind(backwards: boolean): void {
-    const q = findQuery.trim();
-    if (!q) return;
-    // Standard browser text-find in WebView (does not mutate sanitized HTML).
-    const win = window as unknown as {
-      find?: (
-        str: string,
-        caseSensitive?: boolean,
-        backwards?: boolean,
-        wrapAround?: boolean,
-      ) => boolean;
-    };
-    win.find?.(q, false, backwards, true);
-  }
-
-  async function openIndexedFile(
-    fileId: number,
-    index?: number,
-    fallbackMeta?: { projectName: string; relPath: string },
-    forceDiff = false,
-  ): Promise<void> {
-    if (editMode && editorDirty && fileId !== editorFileId) {
-      guardUnsavedChanges(() => {
-        closeEditorNow();
-        void executeOpenIndexedFile(fileId, index, fallbackMeta, forceDiff);
-      });
-      return;
-    }
-    if (editMode && fileId !== editorFileId) {
-      closeEditorNow();
-    }
-    await executeOpenIndexedFile(fileId, index, fallbackMeta, forceDiff);
-  }
-
-  async function executeOpenIndexedFile(
-    fileId: number,
-    index?: number,
-    fallbackMeta?: { projectName: string; relPath: string },
-    forceDiff = false,
-  ): Promise<void> {
-    if (typeof index === "number") selectedIndex = index;
-    const row = visibleFiles.find((f) => f.id === fileId) ?? null;
-    const seq = ++openSeq;
-    loading = true;
-    errorMsg = null;
+  async function runTryDemo(): Promise<void> {
+    if (demoBusy) return;
+    demoBusy = true;
+    globalError = null;
     try {
-      const result = await invoke<IndexedOpenResult>("open_indexed_file", {
-        fileId,
-      });
-      if (seq !== openSeq) return;
-      activeIndexedFileId = result.indexedFileId;
-      activeFileMeta = row
-        ? { projectName: row.projectName, relPath: row.relPath }
-        : (fallbackMeta ?? null);
-      activeDiff = result.diff;
-      expandedDiffRuns = [];
-      showDiff = forceDiff
-        ? !!(result.diff && result.diff.hunkCount > 0)
-        : !!(result.diff && result.diff.hunkCount > 0);
-      activeHunk = 0;
-      commentDraft = null;
-      selectedDiffRange = null;
-      await applyDocument(result.document, false);
-      if (seq !== openSeq) return;
-      await loadComments(result.indexedFileId);
-      if (seq !== openSeq) return;
-      if (comments.some((c) => c.status !== "resolved")) {
-        showComments = true;
-      }
-      if (showDiff) {
-        await scrollToHunk(0);
-      }
+      const next = await invoke<DemoState>("try_demo");
+      demoState = next;
       await refreshLists();
-    } catch (err) {
-      if (seq === openSeq) errorMsg = String(err);
-    } finally {
-      if (seq === openSeq) loading = false;
-    }
-  }
-
-  async function openBySessionFileId(fileId: number): Promise<void> {
-    if (editMode && editorDirty) {
-      guardUnsavedChanges(() => {
-        closeEditorNow();
-        void executeOpenBySessionFileId(fileId);
-      });
-      return;
-    }
-    if (editMode) closeEditorNow();
-    await executeOpenBySessionFileId(fileId);
-  }
-
-  async function executeOpenBySessionFileId(fileId: number): Promise<void> {
-    const seq = ++openSeq;
-    loading = true;
-    errorMsg = null;
-    try {
-      const next = await invoke<RenderedDocument>("get_document", { fileId });
-      if (seq !== openSeq) return;
-      activeIndexedFileId = null;
-      activeFileMeta = null;
-      activeDiff = null;
-      expandedDiffRuns = [];
-      showDiff = false;
-      activeHunk = 0;
-      showComments = false;
-      await loadComments(null);
-      await applyDocument(next, false);
-    } catch (err) {
-      if (seq === openSeq) errorMsg = String(err);
-    } finally {
-      if (seq === openSeq) loading = false;
-    }
-  }
-
-  async function reloadFile(
-    fileId: number,
-    preserveScroll: boolean,
-  ): Promise<void> {
-    const seq = ++openSeq;
-    const expectedIndexed = activeIndexedFileId;
-    try {
-      if (expectedIndexed !== null) {
-        const result = await invoke<IndexedReloadResult>(
-          "reload_indexed_document",
+      if (next.fileId !== null) {
+        await openFileInPane(
+          next.fileId,
+          "replace",
           {
-            fileId,
-            indexedFileId: expectedIndexed,
+            projectName: "sample-demo",
+            relPath: "plan.md",
+            fileName: "plan.md",
           },
+          next.edited,
         );
-        if (seq !== openSeq || activeIndexedFileId !== expectedIndexed) return;
-        if (result.status === "missing") {
-          fileMissing = true;
-        } else if (result.status === "updated" && result.document) {
-          activeDiff = result.diff;
-          expandedDiffRuns = [];
-          if (result.diff && result.diff.hunkCount > 0 && !showDiff) {
-            showDiff = true;
-            activeHunk = 0;
-          } else if (!result.diff || result.diff.hunkCount === 0) {
-            showDiff = false;
-          }
-          await applyDocument(result.document, preserveScroll);
-          await loadComments(expectedIndexed);
-        } else if (result.status === "unchanged" && fileMissing) {
-          fileMissing = false;
-        }
-        return;
-      }
-
-      const result = await invoke<ReloadResult>("reload_document", { fileId });
-      if (seq !== openSeq) return;
-      if (result.status === "missing") {
-        fileMissing = true;
-      } else if (result.status === "updated") {
-        await applyDocument(result.document, preserveScroll);
-      } else if (result.status === "unchanged" && fileMissing) {
-        fileMissing = false;
       }
     } catch (err) {
-      if (seq === openSeq) errorMsg = String(err);
+      globalError = String(err);
+    } finally {
+      demoBusy = false;
     }
   }
 
-  async function openFile(): Promise<void> {
-    if (editMode && editorDirty) {
-      guardUnsavedChanges(() => {
-        closeEditorNow();
-        void executeOpenFile();
-      });
+  async function runRemoveDemo(): Promise<void> {
+    if (demoBusy) return;
+    const oldFid = demoState.fileId;
+    const dirtyPane = oldFid !== null
+      ? panes.find((p) => p.indexedFileId === oldFid && p.editorDirty)
+      : undefined;
+    const execute = async () => {
+      demoBusy = true;
+      globalError = null;
+      try {
+        const oldPid = demoState.projectId;
+        if (oldFid !== null) {
+          for (const p of panes.filter((x) => x.indexedFileId === oldFid)) {
+            closePaneNow(p.paneId);
+          }
+        }
+        await invoke("remove_demo");
+        demoState = { exists: false, edited: false, projectId: null, fileId: null };
+        if (oldPid !== null && viewMode === oldPid) {
+          viewMode = "inbox";
+          projectFiles = [];
+        }
+        await refreshLists();
+      } catch (err) {
+        globalError = String(err);
+      } finally {
+        demoBusy = false;
+      }
+    };
+    if (dirtyPane) {
+      promptDiscard(
+        "Unsaved changes",
+        "Your edits to the demo file have not been saved yet.",
+        "Discard and remove demo",
+        () => {
+          void execute();
+        },
+      );
       return;
     }
-    await executeOpenFile();
+    await execute();
   }
 
-  async function executeOpenFile(): Promise<void> {
-    if (loading) return;
-    if (editMode) closeEditorNow();
-    const seq = ++openSeq;
-    loading = true;
-    errorMsg = null;
-    try {
-      const picked = await invoke<RenderedDocument | null>(
-        "pick_and_open_markdown",
-      );
-      if (seq !== openSeq) return;
-      if (picked) {
-        activeIndexedFileId = null;
-        activeFileMeta = null;
-        activeDiff = null;
-        expandedDiffRuns = [];
-        showDiff = false;
-        activeHunk = 0;
-        showComments = false;
-        await loadComments(null);
-        await applyDocument(picked, false);
-      }
-    } catch (err) {
-      if (seq === openSeq) errorMsg = String(err);
-    } finally {
-      if (seq === openSeq) loading = false;
-    }
-  }
-
+  // External links
   async function handleDocumentClick(event: MouseEvent): Promise<void> {
     const target = event.target as HTMLElement | null;
     const anchor = target?.closest("a");
     if (!anchor) return;
-
     event.preventDefault();
     const href = anchor.getAttribute("href")?.trim() ?? "";
     if (!href || !ALLOWED_LINK_SCHEME.test(href)) {
-      errorMsg =
+      globalError =
         "Link blocked. Only http, https, and mailto links can open outside the app.";
       return;
     }
-
     try {
       const info = await invoke<ExternalUrlInfo>("prepare_external_link", {
         url: href,
@@ -2309,7 +2361,7 @@
       await tick();
       cancelBtnEl?.focus();
     } catch (err) {
-      errorMsg = String(err);
+      globalError = String(err);
     }
   }
 
@@ -2324,15 +2376,115 @@
 
   async function confirmOpenLink(): Promise<void> {
     if (!pendingUrl) return;
-    const url = pendingUrl;
     try {
-      await invoke("open_external_url", { url });
+      await invoke("open_external_url", { url: pendingUrl });
       closeLinkModal();
     } catch (err) {
       linkError = String(err);
     }
   }
 
+  // Native Tauri right-click context menus
+  function handleSidebarContextMenu(event: MouseEvent): void {
+    if ((event.target as HTMLElement | null)?.closest(".project-row-wrap")) {
+      return;
+    }
+    void showSidebarMenu(event, {
+      autoHideSidebar,
+      onToggleAutoHide: (next) => setAutoHideSidebar(next),
+      onAddFolder: () => void addFolder(),
+      onMarkAllRead: () => void markAllRead(),
+    });
+  }
+
+  function handleProjectContextMenu(
+    project: ProjectSummary,
+    event: MouseEvent,
+  ): void {
+    event.preventDefault();
+    event.stopPropagation();
+    void showProjectMenu(event, {
+      muted: project.muted,
+      onRevealInFinder: () => void revealInFinder({ projectId: project.id }),
+      onToggleMute: () => void toggleMute(project),
+      onRemoveFromApp: () => void removeProject(project),
+    });
+  }
+
+  function handleFileListContextMenu(
+    item: FileRow,
+    _index: number,
+    event: MouseEvent,
+  ): void {
+    const ids =
+      selectedFileIds.length > 0 && selectedFileIds.includes(item.id)
+        ? [...selectedFileIds]
+        : [item.id];
+    const rows = ids
+      .map((id) => findFileRow(id))
+      .filter((r): r is FileRow => r !== null);
+    const allRead = rows.length > 0 && rows.every((r) => r.status === "read");
+    const isAlreadyOpen = panes.some((p) => p.indexedFileId === item.id);
+
+    void showFileListMenu(event, {
+      selectedCount: ids.length,
+      hasOpenPane: panes.length > 0,
+      isAlreadyOpen,
+      allRead,
+      sortBy,
+      onOpen: () => void openFileInPane(item.id, "replace"),
+      onOpenBeside: () => void openFileInPane(item.id, "beside"),
+      onOpenInSplit: () => void openMultipleInSplit(ids),
+      onMarkRead: () => void markFileReadState(ids, true),
+      onMarkUnread: () => void markFileReadState(ids, false),
+      onOpenInEditor: () => {
+        void invoke("open_in_editor", {
+          indexedFileId: item.id,
+          sessionFileId: null,
+        }).catch((err) => {
+          globalError = String(err);
+        });
+      },
+      onRevealInFinder: () => void revealInFinder({ fileId: item.id }),
+      onCopyPath: () => void copyFilePath(item.id),
+      onSortBy: (mode) => void setSortBy(mode),
+    });
+  }
+
+  function handleReaderContextMenu(paneId: string, event: MouseEvent): void {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane) return;
+    void showReaderMenu(event, {
+      hasIndexedFile: pane.indexedFileId !== null,
+      editMode: pane.editMode,
+      docFont,
+      lineWidth,
+      onToggleEditMode: () => void togglePaneEdit(paneId),
+      onOpenVersionHistory: () => void openCompareViewForPane(paneId),
+      onToggleSerifFont: (serif) => setDocFont(serif ? "serif" : "sans"),
+      onTextSizeLarger: () => setFontSize(fontSize + 1),
+      onTextSizeSmaller: () => setFontSize(fontSize - 1),
+      onTextSizeReset: () => setFontSize(DEFAULT_FONT_SIZE),
+      onSelectLineWidth: (w) => setLineWidth(w),
+    });
+  }
+
+  function handlePaneToolbarContextMenu(
+    paneId: string,
+    event: MouseEvent,
+  ): void {
+    void showPaneToolbarMenu(event, {
+      sameWidth: panesSameWidth,
+      paneCount: panes.length,
+      onToggleSameWidth: (next) => {
+        panesSameWidth = next;
+      },
+      onClosePane: () => requestClosePane(paneId),
+      onCloseOthers: () => requestCloseOtherPanes(paneId),
+    });
+  }
+
+  // Column splitters
   function startResize(
     which: "sidebar" | "list",
     event: PointerEvent,
@@ -2341,7 +2493,6 @@
     const startX = event.clientX;
     const startWidth = which === "sidebar" ? sidebarWidth : listWidth;
     resizingCol = which;
-
     const onMove = (moveEvent: PointerEvent) => {
       const next = startWidth + (moveEvent.clientX - startX);
       if (which === "sidebar") {
@@ -2374,8 +2525,180 @@
       void persistCoreSettings();
     } else {
       listWidth = clampListWidth(listWidth + delta);
+      saveUiPrefs();
     }
-    saveUiPrefs();
+  }
+
+  // Command palette
+  type PaletteItem =
+    | { kind: "file"; id: string; hit: SearchHit }
+    | { kind: "action"; id: string; label: string; hint: string; run: () => void };
+
+  let paletteActions = $derived.by(() => {
+    const base: Array<{
+      id: string;
+      label: string;
+      hint: string;
+      run: () => void;
+    }> = [
+      { id: "act-inbox", label: "Go to Inbox", hint: "", run: () => void switchView("inbox") },
+      { id: "act-all", label: "Go to All files", hint: "", run: () => void switchView("all") },
+      { id: "act-add", label: "Add a folder", hint: "", run: () => void addFolder() },
+      { id: "act-mark-all", label: "Mark all read", hint: "", run: () => void markAllRead() },
+      { id: "act-open", label: "Open file…", hint: "⌘O", run: () => void openFile() },
+      {
+        id: "act-auto-hide",
+        label: autoHideSidebar ? "Disable auto-hide sidebar" : "Enable auto-hide sidebar",
+        hint: "",
+        run: () => setAutoHideSidebar(!autoHideSidebar),
+      },
+      {
+        id: "act-sort-date",
+        label: "Sort files by date",
+        hint: sortBy === "date" ? "Active" : "",
+        run: () => void setSortBy("date"),
+      },
+      {
+        id: "act-sort-name",
+        label: "Sort files by name",
+        hint: sortBy === "name" ? "Active" : "",
+        run: () => void setSortBy("name"),
+      },
+      {
+        id: "act-sidebar",
+        label: sidebarOpen ? "Hide sidebar" : "Show sidebar",
+        hint: "⌘\\",
+        run: () => {
+          if (autoHideSidebar) setAutoHideSidebar(false);
+          else sidebarOpen = !sidebarOpen;
+        },
+      },
+      { id: "act-settings", label: "Open Settings", hint: "⌘,", run: openSettingsModal },
+    ];
+    if (selectedFileIds.length >= 2) {
+      base.unshift({
+        id: "act-open-split",
+        label: `Open ${selectedFileIds.length} selected in split`,
+        hint: "⌘↩",
+        run: () => void openMultipleInSplit(selectedFileIds),
+      });
+    }
+    if (focusedPane && focusedPane.indexedFileId !== null) {
+      base.unshift(
+        {
+          id: "act-history",
+          label: "Version history",
+          hint: "",
+          run: () => void openCompareViewForPane(focusedPane.paneId),
+        },
+        {
+          id: "act-edit",
+          label: focusedPane.editMode ? "Close source editor" : "Edit source",
+          hint: "⌘E",
+          run: () => void togglePaneEdit(focusedPane.paneId),
+        },
+        {
+          id: "act-close-pane",
+          label: "Close focused pane",
+          hint: "⌘W",
+          run: requestCloseFocusedPane,
+        },
+      );
+    }
+    const q = paletteQuery.trim().toLowerCase();
+    return q ? base.filter((a) => a.label.toLowerCase().includes(q)) : base;
+  });
+
+  let paletteItems = $derived<PaletteItem[]>([
+    ...paletteHits.map((hit) => ({
+      kind: "file" as const,
+      id: `file-${hit.fileId}`,
+      hit,
+    })),
+    ...paletteActions.map((a) => ({ kind: "action" as const, ...a })),
+  ]);
+
+  function openPalette(): void {
+    settingsOpen = false;
+    paletteOpen = true;
+    paletteQuery = "";
+    paletteIndex = 0;
+    void runPaletteSearch("");
+    void tick().then(() => paletteInputEl?.focus());
+  }
+
+  function closePalette(): void {
+    paletteOpen = false;
+    paletteQuery = "";
+    paletteHits = [];
+    if (paletteTimer) {
+      clearTimeout(paletteTimer);
+      paletteTimer = null;
+    }
+  }
+
+  function schedulePaletteSearch(nextQuery: string): void {
+    paletteQuery = nextQuery;
+    paletteIndex = 0;
+    if (paletteTimer) clearTimeout(paletteTimer);
+    paletteTimer = setTimeout(() => {
+      paletteTimer = null;
+      void runPaletteSearch(nextQuery);
+    }, 100);
+  }
+
+  async function runPaletteSearch(q: string): Promise<void> {
+    const seq = ++paletteSeq;
+    const trimmed = q.trim();
+    if (!trimmed) {
+      paletteHits = [];
+      return;
+    }
+    try {
+      const hits = await invoke<SearchHit[]>("search_files", {
+        query: trimmed,
+      });
+      if (seq === paletteSeq) {
+        paletteHits = hits;
+        paletteIndex = 0;
+      }
+    } catch {
+      if (seq === paletteSeq) paletteHits = [];
+    }
+  }
+
+  function executePaletteItem(item: PaletteItem): void {
+    closePalette();
+    if (item.kind === "file") {
+      void openFileInPane(item.hit.fileId, "replace", {
+        projectName: item.hit.projectName,
+        relPath: item.hit.relPath,
+        fileName: item.hit.fileName,
+      });
+    } else {
+      item.run();
+    }
+  }
+
+  function handlePaletteKeydown(event: KeyboardEvent): void {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (paletteItems.length > 0) {
+        paletteIndex = (paletteIndex + 1) % paletteItems.length;
+      }
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (paletteItems.length > 0) {
+        paletteIndex = (paletteIndex - 1 + paletteItems.length) % paletteItems.length;
+      }
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const item = paletteItems[paletteIndex];
+      if (item) executePaletteItem(item);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closePalette();
+    }
   }
 
   function isEditableTarget(target: EventTarget | null): boolean {
@@ -2397,10 +2720,10 @@
       }
       return;
     }
-    if (pendingDiscardAction !== null) {
+    if (pendingDiscard !== null) {
       if (event.key === "Escape") {
         event.preventDefault();
-        pendingDiscardAction = null;
+        pendingDiscard = null;
       }
       return;
     }
@@ -2421,19 +2744,9 @@
         closeLinkModal();
         return;
       }
-      if (textPopoverOpen) {
-        event.preventDefault();
-        textPopoverOpen = false;
-        return;
-      }
       if (paletteOpen) {
         event.preventDefault();
         closePalette();
-        return;
-      }
-      if (findOpen) {
-        event.preventDefault();
-        findOpen = false;
         return;
       }
       if (settingsOpen) {
@@ -2441,19 +2754,14 @@
         settingsOpen = false;
         return;
       }
-      if (editMode) {
+      if (focusedPane?.editMode) {
         event.preventDefault();
-        requestCloseEditor();
+        void togglePaneEdit(focusedPane.paneId);
         return;
       }
-      if (commentDraft !== null) {
+      if (focusedPane?.showDiff) {
         event.preventDefault();
-        commentDraft = null;
-        return;
-      }
-      if (showDiff) {
-        event.preventDefault();
-        showDiff = false;
+        updatePane(focusedPane.paneId, { showDiff: false });
         return;
       }
     }
@@ -2462,36 +2770,36 @@
       const key = event.key;
       if (key === ",") {
         event.preventDefault();
-        if (settingsOpen) {
-          settingsOpen = false;
-        } else {
-          openSettingsModal();
+        if (settingsOpen) settingsOpen = false;
+        else openSettingsModal();
+        return;
+      }
+      if (key.toLowerCase() === "w" && !event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        requestCloseFocusedPane();
+        return;
+      }
+      if (key === "Enter" && !event.shiftKey && !event.altKey) {
+        if (selectedFileIds.length >= 2) {
+          event.preventDefault();
+          void openMultipleInSplit(selectedFileIds);
+        } else if (visibleFiles[selectedIndex]) {
+          event.preventDefault();
+          void openFileInPane(visibleFiles[selectedIndex].id, "beside");
         }
         return;
       }
       if (key.toLowerCase() === "e" && !event.shiftKey && !event.altKey) {
-        if (activeIndexedFileId !== null) {
+        if (focusedPane && focusedPane.indexedFileId !== null) {
           event.preventDefault();
-          void toggleEditMode();
+          void togglePaneEdit(focusedPane.paneId);
         }
         return;
       }
       if (key.toLowerCase() === "k" && !event.shiftKey) {
         event.preventDefault();
-        if (paletteOpen) {
-          closePalette();
-        } else {
-          openPalette();
-        }
-        return;
-      }
-      if (key.toLowerCase() === "f" && !event.shiftKey && doc && !editMode) {
-        event.preventDefault();
-        findOpen = true;
-        void tick().then(() => {
-          findInputEl?.focus();
-          findInputEl?.select();
-        });
+        if (paletteOpen) closePalette();
+        else openPalette();
         return;
       }
       if (key === "=" || key === "+") {
@@ -2511,7 +2819,11 @@
       }
       if (key === "\\") {
         event.preventDefault();
-        sidebarOpen = !sidebarOpen;
+        if (autoHideSidebar) {
+          autoHideVisible = !autoHideVisible;
+        } else {
+          sidebarOpen = !sidebarOpen;
+        }
         return;
       }
       if (key.toLowerCase() === "o" && !event.shiftKey) {
@@ -2519,16 +2831,21 @@
         void openFile();
         return;
       }
-      if (key.toLowerCase() === "r" && !event.shiftKey && doc && !editMode) {
+      if (
+        key.toLowerCase() === "r" &&
+        !event.shiftKey &&
+        focusedPane &&
+        !focusedPane.editMode
+      ) {
         event.preventDefault();
-        void reloadFile(doc.fileId, true);
+        void reloadPaneDocument(focusedPane.paneId, true);
         return;
       }
       return;
     }
 
     if (
-      editMode ||
+      focusedPane?.editMode ||
       guideOpen ||
       paletteOpen ||
       settingsOpen ||
@@ -2549,173 +2866,283 @@
         selectedIndex = Math.max(0, selectedIndex - 1);
       }
     } else if (event.key === "Enter" && visibleFiles.length > 0) {
-      const focused = document.activeElement;
-      if (focused && (focused.tagName === "BUTTON" || focused.tagName === "A")) {
+      const focusedEl = document.activeElement;
+      if (
+        focusedEl &&
+        (focusedEl.tagName === "BUTTON" || focusedEl.tagName === "A")
+      ) {
         return;
       }
       const item = visibleFiles[selectedIndex];
       if (item) {
         event.preventDefault();
-        void openIndexedFile(item.id, selectedIndex);
+        void openFileInPane(item.id, "replace");
       }
     } else if (event.key === "u") {
-      if (activeIndexedFileId !== null || visibleFiles[selectedIndex]) {
+      const targetId =
+        focusedPane?.indexedFileId ?? visibleFiles[selectedIndex]?.id ?? null;
+      if (targetId !== null) {
         event.preventDefault();
-        void markCurrentUnread();
+        void markFileReadState([targetId], false);
       }
     } else if (event.key === "e") {
-      if (doc || visibleFiles[selectedIndex]) {
+      if (focusedPane) {
         event.preventDefault();
-        void openInEditor();
+        void openExternalForPane(focusedPane.paneId);
       }
-    } else if (event.key === "d") {
-      if (activeDiff && activeDiff.hunkCount > 0) {
-        event.preventDefault();
-        void toggleDiffView();
-      }
-    } else if (event.key === "r" && !event.shiftKey) {
-      if (activeIndexedFileId !== null && (activeDiff?.hunkCount ?? 0) > 0) {
-        event.preventDefault();
-        void markCurrentReviewed();
-      }
-    } else if (event.key === "n") {
-      if (activeDiff && activeDiff.hunkCount > 0) {
-        event.preventDefault();
-        void jumpHunk(1);
-      }
-    } else if (event.key === "p") {
-      if (activeDiff && activeDiff.hunkCount > 0) {
-        event.preventDefault();
-        void jumpHunk(-1);
-      }
-    } else if (event.key === "c" && !event.shiftKey) {
-      if (doc && activeIndexedFileId !== null) {
-        event.preventDefault();
-        openCommentComposer();
-      }
-    } else if (event.key === "C" && event.shiftKey) {
-      if (doc && activeIndexedFileId !== null) {
-        event.preventDefault();
-        showComments = !showComments;
-      }
+    } else if (event.key === "d" && focusedPane?.diff?.hunkCount) {
+      event.preventDefault();
+      void handlePaneToggleDiff(focusedPane.paneId);
+    } else if (event.key === "n" && focusedPane?.diff?.hunkCount) {
+      event.preventDefault();
+      handlePaneJumpHunk(focusedPane.paneId, 1);
+    } else if (event.key === "p" && focusedPane?.diff?.hunkCount) {
+      event.preventDefault();
+      handlePaneJumpHunk(focusedPane.paneId, -1);
+    } else if (
+      event.key === "r" &&
+      !event.shiftKey &&
+      focusedPane &&
+      focusedPane.indexedFileId !== null &&
+      (focusedPane.diff?.hunkCount ?? 0) > 0
+    ) {
+      event.preventDefault();
+      void handlePaneMarkReviewed(focusedPane.paneId);
     }
   }
 </script>
 
-<svelte:window
-  onkeydown={handleKeydown}
-  onclick={(e) => {
-    if (
-      textPopoverOpen &&
-      !(e.target as HTMLElement | null)?.closest(".text-menu-wrap")
-    ) {
-      textPopoverOpen = false;
-    }
-  }}
-/>
+<svelte:window onkeydown={handleKeydown} />
+
+{#snippet sidebarContent()}
+  <div class="top-row sidebar-top" data-tauri-drag-region>
+    <button
+      type="button"
+      class="icon-btn"
+      onclick={() => {
+        if (autoHideSidebar) setAutoHideSidebar(false);
+        else sidebarOpen = false;
+      }}
+      aria-label={autoHideSidebar ? "Pin sidebar" : "Toggle sidebar"}
+      data-tooltip
+    >
+      <PanelLeft size={16} strokeWidth={1.75} />
+    </button>
+  </div>
+
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <nav
+    class="sidebar-nav"
+    aria-label="Views"
+    oncontextmenu={handleSidebarContextMenu}
+  >
+    <button
+      type="button"
+      class={["sidebar-row", { selected: viewMode === "inbox" }]}
+      onclick={() => void switchView("inbox")}
+    >
+      <span class="sidebar-row-label">
+        <Inbox size={16} strokeWidth={1.75} />
+        <span>Inbox</span>
+      </span>
+      {#if totalInboxCount > 0}
+        <span class="row-count">{totalInboxCount}</span>
+      {/if}
+    </button>
+
+    <button
+      type="button"
+      class={["sidebar-row", { selected: viewMode === "all" }]}
+      onclick={() => void switchView("all")}
+    >
+      <span class="sidebar-row-label">
+        <Files size={16} strokeWidth={1.75} />
+        <span>All files</span>
+      </span>
+    </button>
+
+    {#if projects.length > 0}
+      <div class="section-label">Projects</div>
+      <div class="projects-group">
+        {#each projects as project (project.id)}
+          <div class="project-row-wrap">
+            <button
+              type="button"
+              class={[
+                "sidebar-row",
+                { selected: viewMode === project.id, muted: project.muted },
+              ]}
+              onclick={() => void switchView(project.id)}
+              oncontextmenu={(e) => handleProjectContextMenu(project, e)}
+              title={project.name}
+            >
+              <span class="sidebar-row-label">
+                <Folder size={16} strokeWidth={1.75} />
+                <span class="truncate">{project.name}</span>
+              </span>
+              {#if !project.muted && project.unreadCount + project.changedCount > 0}
+                <span class="row-count">
+                  {project.unreadCount + project.changedCount}
+                </span>
+              {/if}
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </nav>
+
+  <div class="sidebar-footer" role="presentation" oncontextmenu={handleSidebarContextMenu}>
+    <button
+      type="button"
+      class="sidebar-row footer-add"
+      onclick={() => void addFolder()}
+      aria-label="Add folder"
+      data-tooltip
+    >
+      <span class="sidebar-row-label">
+        <FolderPlus size={16} strokeWidth={1.75} />
+        <span>Add folder</span>
+      </span>
+    </button>
+    <button
+      type="button"
+      class="icon-btn"
+      onclick={openSettingsModal}
+      aria-label="Settings"
+      data-tooltip
+    >
+      <Settings size={16} strokeWidth={1.75} />
+    </button>
+  </div>
+{/snippet}
+
+{#snippet paneCardHeader(ctx: TiledHeaderContext<DocumentPaneState, string>)}
+  <DocumentPane
+    pane={ctx.item}
+    isFocused={ctx.isActive}
+    isMinimized={false}
+    isMaximized={ctx.isMaximized}
+    isHiddenByMax={maximizedPaneId !== null && !ctx.isMaximized}
+    {stripRootEl}
+    {fontSize}
+    {docFontStack}
+    {lineWidth}
+    historyBackupAvailable={historyStatus.enabled && historyStatus.healthy}
+    {docRenderKey}
+    {copiedFeedback}
+    onDragPointerDown={ctx.startDragReorder}
+    onDragPointerMove={ctx.moveDragReorder}
+    onDragPointerUp={ctx.endDragReorder}
+    onDragPointerCancel={ctx.endDragReorder}
+    onDragKeyDown={ctx.handleGripKeydown}
+    onFocus={(id) => {
+      focusedPaneId = id;
+    }}
+    onBack={handlePaneBack}
+    onForward={handlePaneForward}
+    onToggleDiff={(id) => void handlePaneToggleDiff(id)}
+    onToggleEdit={(id) => void togglePaneEdit(id)}
+    onOpenHistory={(id) => void openCompareViewForPane(id)}
+    onOpenExternal={(id) => void openExternalForPane(id)}
+    onToggleMaximize={togglePaneMaximize}
+    onMinimize={togglePaneMinimize}
+    onClose={requestClosePane}
+    onToolbarContextMenu={handlePaneToolbarContextMenu}
+    onBodyContextMenu={handleReaderContextMenu}
+    onScrollTopChange={(id, top) => updatePane(id, { scrollTop: top })}
+    onBecameVisible={(fid) => void handlePaneBecameVisible(fid)}
+    onDismissError={(id) => updatePane(id, { errorMsg: null })}
+    onOpenFile={() => void openFile()}
+    onJumpHunk={handlePaneJumpHunk}
+    onExpandDiffRun={handlePaneExpandDiffRun}
+    onDiffLineClick={handlePaneDiffLineClick}
+    onMarkReviewed={(id) => void handlePaneMarkReviewed(id)}
+    onDocumentClick={handleDocumentClick}
+    onEnhanceRendered={(el, p) => void enhanceRenderedArticle(el, p)}
+    onEditorDirtyChange={(id, dirty) => updatePane(id, { editorDirty: dirty })}
+    onEditorContentChange={(id, text) => {
+      updatePane(id, { editorCurrentText: text });
+      schedulePanePreview(id, text);
+    }}
+    onEditorSave={(id, content, expectedHash) =>
+      void handlePaneSave(id, content, expectedHash)}
+    onEditorTakeTheirs={(id) => void handlePaneTakeTheirs(id)}
+    onEditorCompareConflict={(id) => void openCompareViewForPane(id)}
+    onEditorTogglePreview={handlePaneTogglePreview}
+    onEditorClose={(id) => void togglePaneEdit(id)}
+    onEditorPreviewClick={(e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".editor-preview-doc a")) {
+        void handleDocumentClick(e);
+      }
+    }}
+    onDismissEditorNotice={(id) => updatePane(id, { editorNotice: null })}
+    onCloseComments={(id) => updatePane(id, { showComments: false, commentDraft: null })}
+    onCopyComments={(id) => void handlePaneCopyComments(id)}
+    onCommentDraftChange={(id, body) =>
+      updatePane(id, (p) =>
+        p.commentDraft ? { ...p, commentDraft: { ...p.commentDraft, body } } : p,
+      )}
+    onCancelCommentDraft={(id) => updatePane(id, { commentDraft: null })}
+    onSubmitComment={(id) => void handlePaneSubmitComment(id)}
+    onToggleCommentResolved={(id, c) =>
+      void handlePaneToggleCommentResolved(id, c)}
+    onDeleteComment={(id, cid) => void handlePaneDeleteComment(id, cid)}
+  />
+{/snippet}
+
+{#snippet paneCardBody()}{/snippet}
+
+{#snippet paneMinimizedContent(ctx: { item: DocumentPaneState })}
+  <span class="minimized-label">{ctx.item.fileName}</span>
+{/snippet}
 
 <div
   class={["workspace", { resizing: resizingCol !== null, hidden: compareOpen }]}
   style={`--bg-alpha: ${bgOpacity}%;`}
 >
-  {#if sidebarOpen}
+  {#if autoHideSidebar}
+    <!-- Invisible left-edge hover trigger for auto-hide sidebar -->
+    <div
+      class="sidebar-edge-trigger"
+      role="presentation"
+      onpointerenter={() => autoHideCtrl?.enterEdge()}
+      onpointerleave={() => autoHideCtrl?.leaveEdge()}
+    ></div>
+
+    <aside
+      class={[
+        "col-sidebar",
+        "sidebar-overlay",
+        { shown: sidebarOverlayShown, translucent: sidebarTranslucent },
+      ]}
+      style:width={`${sidebarWidth}px`}
+      aria-label="Sidebar"
+      aria-hidden={!sidebarOverlayShown}
+      bind:this={sidebarEl}
+      onpointerenter={() => autoHideCtrl?.enterSidebar()}
+      onpointerleave={() => autoHideCtrl?.leaveSidebar()}
+      onfocusin={() => autoHideCtrl?.setFocusInside(true)}
+      onfocusout={(e) => {
+        const next = e.relatedTarget as Node | null;
+        if (!next || !sidebarEl?.contains(next)) {
+          autoHideCtrl?.setFocusInside(false);
+        }
+      }}
+      oncontextmenu={handleSidebarContextMenu}
+    >
+      {@render sidebarContent()}
+    </aside>
+  {:else if sidebarDockedVisible}
     <aside
       class={["col-sidebar", { translucent: sidebarTranslucent }]}
       style:width={`${sidebarWidth}px`}
       aria-label="Sidebar"
+      bind:this={sidebarEl}
+      oncontextmenu={handleSidebarContextMenu}
     >
-      <div class="top-row sidebar-top" data-tauri-drag-region>
-        <button
-          type="button"
-          class="icon-btn"
-          onclick={() => (sidebarOpen = false)}
-          aria-label="Toggle sidebar"
-          data-tooltip
-        >
-          <PanelLeft size={16} strokeWidth={1.75} />
-        </button>
-      </div>
-
-      <nav class="sidebar-nav" aria-label="Views">
-        <button
-          type="button"
-          class={["sidebar-row", { selected: viewMode === "inbox" }]}
-          onclick={() => switchView("inbox")}
-        >
-          <span class="sidebar-row-label">
-            <Inbox size={16} strokeWidth={1.75} />
-            <span>Inbox</span>
-          </span>
-          {#if totalInboxCount > 0}
-            <span class="row-count">{totalInboxCount}</span>
-          {/if}
-        </button>
-
-        <button
-          type="button"
-          class={["sidebar-row", { selected: viewMode === "all" }]}
-          onclick={() => switchView("all")}
-        >
-          <span class="sidebar-row-label">
-            <Files size={16} strokeWidth={1.75} />
-            <span>All files</span>
-          </span>
-        </button>
-
-        {#if projects.length > 0}
-          <div class="section-label">Projects</div>
-          <div class="projects-group">
-            {#each projects as project (project.id)}
-              <button
-                type="button"
-                class={[
-                  "sidebar-row",
-                  { selected: viewMode === project.id, muted: project.muted },
-                ]}
-                onclick={() => switchView(project.id)}
-                title={project.name}
-              >
-                <span class="sidebar-row-label">
-                  <Folder size={16} strokeWidth={1.75} />
-                  <span class="truncate">{project.name}</span>
-                </span>
-                {#if !project.muted && project.unreadCount + project.changedCount > 0}
-                  <span class="row-count">
-                    {project.unreadCount + project.changedCount}
-                  </span>
-                {/if}
-              </button>
-            {/each}
-          </div>
-        {/if}
-      </nav>
-
-      <div class="sidebar-footer">
-        <button
-          type="button"
-          class="sidebar-row footer-add"
-          onclick={addFolder}
-          aria-label="Add folder"
-          data-tooltip
-        >
-          <span class="sidebar-row-label">
-            <FolderPlus size={16} strokeWidth={1.75} />
-            <span>Add folder</span>
-          </span>
-        </button>
-        <button
-          type="button"
-          class="icon-btn"
-          onclick={() => {
-            textPopoverOpen = false;
-            settingsOpen = true;
-          }}
-          aria-label="Settings"
-          data-tooltip
-        >
-          <Settings size={16} strokeWidth={1.75} />
-        </button>
-      </div>
+      {@render sidebarContent()}
     </aside>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -2740,10 +3167,14 @@
     aria-label="File list"
   >
     <div
-      class={["top-row", "list-top", { "traffic-inset": !sidebarOpen }]}
+      class={[
+        "top-row",
+        "list-top",
+        { "traffic-inset": !sidebarDockedVisible },
+      ]}
       data-tauri-drag-region
     >
-      {#if !sidebarOpen}
+      {#if !sidebarDockedVisible && !autoHideSidebar}
         <button
           type="button"
           class="icon-btn"
@@ -2787,10 +3218,18 @@
       <VirtualList
         items={visibleFiles}
         {selectedIndex}
-        activeFileId={activeIndexedFileId}
+        activeFileId={focusedPane?.indexedFileId ?? null}
+        selectedIds={selectedFileIds}
+        {selectionAnchorIndex}
         onSelect={(idx) => (selectedIndex = idx)}
-        onOpen={(fid, idx) => void openIndexedFile(fid, idx)}
-        onOpenDiff={(fid, idx) => void openIndexedFile(fid, idx, undefined, true)}
+        onSelectionChange={(ids, anchor) => {
+          selectedFileIds = ids;
+          selectionAnchorIndex = anchor;
+        }}
+        onOpen={(fileId) => void openFileInPane(fileId, "replace")}
+        onOpenDiff={(fileId) =>
+          void openFileInPane(fileId, "replace", undefined, true)}
+        onRowContextMenu={handleFileListContextMenu}
       />
     {/if}
   </section>
@@ -2816,13 +3255,27 @@
   >
     <header class="top-row reader-top" data-tauri-drag-region>
       <div class="reader-title-group" data-tauri-drag-region>
-        {#if doc}
-          <span class="reader-filename" data-tauri-drag-region>
-            {doc.fileName}
+        {#if panes.length >= 2}
+          <label class="same-width-toggle">
+            <input
+              type="checkbox"
+              checked={panesSameWidth}
+              onchange={(e) => {
+                panesSameWidth = (e.currentTarget as HTMLInputElement).checked;
+              }}
+            />
+            <span>Same width</span>
+          </label>
+          <span class="pane-count-label" data-tauri-drag-region>
+            {panes.length} open
           </span>
-          {#if readerPathText}
+        {:else if focusedPane}
+          <span class="reader-filename" data-tauri-drag-region>
+            {focusedPane.fileName}
+          </span>
+          {#if focusedPane.projectName && focusedPane.relPath}
             <span class="reader-path" data-tauri-drag-region>
-              {readerPathText}
+              {focusedPane.projectName} / {focusedPane.relPath}
             </span>
           {/if}
         {/if}
@@ -2852,151 +3305,7 @@
           <Search size={16} strokeWidth={1.75} />
         </button>
 
-        {#if doc}
-          {#if activeDiff && activeDiff.hunkCount > 0}
-            <button
-              type="button"
-              class={["icon-btn", { "icon-btn-active": showDiff }]}
-              onclick={() => void toggleDiffView()}
-              aria-label="Show changes"
-              aria-pressed={showDiff}
-              data-tooltip
-            >
-              <FileDiff size={16} strokeWidth={1.75} />
-            </button>
-          {/if}
-
-          {#if activeIndexedFileId !== null}
-            <button
-              type="button"
-              class={["icon-btn", { "icon-btn-active": editMode }]}
-              onclick={() => void toggleEditMode()}
-              aria-label="Edit (Cmd+E)"
-              aria-pressed={editMode}
-              data-tooltip
-            >
-              <Pencil size={16} strokeWidth={1.75} />
-            </button>
-
-            <button
-              type="button"
-              class={["icon-btn", { "icon-btn-active": compareOpen }]}
-              onclick={() => void openCompareView()}
-              aria-label="History"
-              data-tooltip
-            >
-              <History size={16} strokeWidth={1.75} />
-            </button>
-
-            <button
-              type="button"
-              class="icon-btn"
-              onclick={openCommentComposer}
-              aria-label="Add comment"
-              data-tooltip
-            >
-              <MessageSquarePlus size={16} strokeWidth={1.75} />
-            </button>
-
-            <button
-              type="button"
-              class={["icon-btn", { "icon-btn-active": showComments }]}
-              onclick={() => (showComments = !showComments)}
-              aria-label="Comments"
-              aria-expanded={showComments}
-              data-tooltip
-            >
-              <MessageSquare size={16} strokeWidth={1.75} />
-            </button>
-          {/if}
-
-          <button
-            type="button"
-            class="icon-btn"
-            onclick={markCurrentUnread}
-            disabled={activeIndexedFileId === null}
-            aria-label="Mark unread"
-            data-tooltip
-          >
-            <Mail size={16} strokeWidth={1.75} />
-          </button>
-
-          <button
-            type="button"
-            class="icon-btn"
-            onclick={openInEditor}
-            aria-label="Open in editor"
-            data-tooltip
-          >
-            <SquarePen size={16} strokeWidth={1.75} />
-          </button>
-
-          <div class="text-menu-wrap">
-            <button
-              type="button"
-              class="icon-btn"
-              onclick={() => (textPopoverOpen = !textPopoverOpen)}
-              aria-label="Text size"
-              aria-expanded={textPopoverOpen}
-              data-tooltip
-            >
-              <ALargeSmall size={16} strokeWidth={1.75} />
-            </button>
-
-            {#if textPopoverOpen}
-              <div class="text-popover" role="menu" aria-label="Reading text">
-                <div class="popover-row">
-                  <span class="popover-label">Size</span>
-                  <div class="stepper">
-                    <button
-                      type="button"
-                      class="icon-btn"
-                      onclick={() => setFontSize(fontSize - 1)}
-                      disabled={fontSize <= MIN_FONT_SIZE}
-                      aria-label="Decrease text size"
-                      data-tooltip
-                    >
-                      <Minus size={16} strokeWidth={1.75} />
-                    </button>
-                    <span class="stepper-value">{fontSize}px</span>
-                    <button
-                      type="button"
-                      class="icon-btn"
-                      onclick={() => setFontSize(fontSize + 1)}
-                      disabled={fontSize >= MAX_FONT_SIZE}
-                      aria-label="Increase text size"
-                      data-tooltip
-                    >
-                      <Plus size={16} strokeWidth={1.75} />
-                    </button>
-                  </div>
-                </div>
-
-                <div class="popover-row">
-                  <span class="popover-label">Font</span>
-                  <div class="segmented" role="group" aria-label="Font">
-                    <button
-                      type="button"
-                      class={["seg-opt", { active: docFont === "serif" }]}
-                      onclick={() => setDocFont("serif")}
-                    >
-                      Serif
-                    </button>
-                    <button
-                      type="button"
-                      class={["seg-opt", { active: docFont === "sans" }]}
-                      onclick={() => setDocFont("sans")}
-                    >
-                      Sans
-                    </button>
-                  </div>
-                </div>
-              </div>
-            {/if}
-          </div>
-        {/if}
-
-        {#if !sidebarOpen}
+        {#if !sidebarDockedVisible}
           <button
             type="button"
             class="icon-btn"
@@ -3010,139 +3319,33 @@
       </div>
     </header>
 
-    {#if editMode && editorSource && editorFileId !== null}
-      <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div
-        class="editor-host-wrap"
-        style={`--doc-font-size: ${fontSize}px; --doc-font-family: ${docFontStack}; --doc-max-width: ${lineWidth}ch;`}
-        bind:this={editorWrapperEl}
-        onclick={handleEditorPreviewClick}
-      >
-        {#if editorNotice}
-          <div class="editor-notice-strip" role="status">
-            <span>{editorNotice}</span>
-            <button
-              type="button"
-              class="btn"
-              onclick={() => (editorNotice = null)}
-            >
-              Dismiss
-            </button>
-          </div>
-        {/if}
-        {#key editorFileId}
-          <EditorPane
-            fileName={editorFileName}
-            source={editorSource}
-            saving={editorSaving}
-            historyBackupAvailable={historyStatus.enabled && historyStatus.healthy}
-            conflict={editorConflict}
-            saveError={editorSaveError}
-            previewDoc={editorPreviewDoc}
-            showPreview={editorShowPreview}
-            onDirtyChange={(d) => {
-              editorDirty = d;
-            }}
-            onContentChange={(text) => {
-              editorCurrentText = text;
-              scheduleEditorPreview(text);
-            }}
-            onSave={(content, expectedHash) => {
-              void handleEditorSave(content, expectedHash);
-            }}
-            onTakeTheirs={() => {
-              void handleEditorTakeTheirs();
-            }}
-            onCompareConflict={() => {
-              void openCompareView(editorFileId ?? undefined);
-            }}
-            onTogglePreview={handleEditorTogglePreview}
-            onClose={requestCloseEditor}
-          />
-        {/key}
+    {#if globalError}
+      <div class="notice-strip" role="alert">
+        <span>{globalError}</span>
+        <button type="button" class="btn" onclick={() => (globalError = null)}>
+          Dismiss
+        </button>
       </div>
-    {:else}
-    <div class="reader-scroll" bind:this={readerPaneEl}>
-      {#if findOpen && doc}
-        <div class="find-bar" role="search" aria-label="Find in document">
-          <Search size={16} strokeWidth={1.75} />
-          <input
-            type="text"
-            class="find-input"
-            placeholder="Find in document…"
-            bind:this={findInputEl}
-            bind:value={findQuery}
-            onkeydown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                runFind(e.shiftKey);
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                findOpen = false;
-              }
-            }}
-          />
-          <button
-            type="button"
-            class="icon-btn"
-            onclick={() => runFind(true)}
-            aria-label="Previous match"
-            data-tooltip
-          >
-            <ChevronUp size={16} strokeWidth={1.75} />
-          </button>
-          <button
-            type="button"
-            class="icon-btn"
-            onclick={() => runFind(false)}
-            aria-label="Next match"
-            data-tooltip
-          >
-            <ChevronDown size={16} strokeWidth={1.75} />
-          </button>
-          <button
-            type="button"
-            class="icon-btn"
-            onclick={() => (findOpen = false)}
-            aria-label="Close find"
-            data-tooltip
-          >
-            <X size={16} strokeWidth={1.75} />
-          </button>
-        </div>
-      {/if}
+    {/if}
 
-      {#if errorMsg}
-        <div class="banner" role="alert">
-          <span>{errorMsg}</span>
-          <button
-            type="button"
-            class="btn"
-            onclick={() => (errorMsg = null)}
-          >
-            Dismiss
-          </button>
-        </div>
-      {/if}
+    {#if paneNotice}
+      <div class="notice-strip" role="status">
+        <span>{paneNotice}</span>
+        <button type="button" class="btn" onclick={() => (paneNotice = null)}>
+          Dismiss
+        </button>
+      </div>
+    {/if}
 
-      {#if fileMissing && doc}
-        <div class="banner" role="status">
-          <span>File moved or deleted. Open it again to continue reading.</span>
-          <button type="button" class="btn" onclick={openFile}>
-            Open file
-          </button>
-        </div>
-      {/if}
-
-      {#if !doc}
+    <div class="reader-strip-wrap" bind:this={stripHostEl}>
+      {#if panes.length === 0}
         {#if projects.length === 0}
           <section class="empty-state" aria-label="Welcome">
             <h1 class="empty-title">See what your agents wrote</h1>
             <p class="empty-copy">
               Add a project folder. New and changed Markdown lands in your Inbox.
             </p>
-            <button type="button" class="btn" onclick={addFolder}>
+            <button type="button" class="btn" onclick={() => void addFolder()}>
               Add a folder
             </button>
           </section>
@@ -3155,387 +3358,35 @@
             </p>
           </section>
         {/if}
-      {:else if showDiff && activeDiff}
-        <section
-          class="diff-view"
-          aria-label="Changes since last reviewed"
-        >
-          <div class="diff-bar">
-            <span class="diff-stats">
-              <span class="diff-stat-add">+{activeDiff.addedLines}</span>
-              <span class="diff-stat-del">-{activeDiff.removedLines}</span>
-            </span>
-
-            <div class="diff-nav">
-              <span class="diff-hunk-label">
-                {activeHunk + 1} / {activeDiff.hunkCount}
-              </span>
-              <button
-                type="button"
-                class="icon-btn"
-                onclick={() => void jumpHunk(-1)}
-                aria-label="Previous change"
-                data-tooltip
-              >
-                <ChevronUp size={16} strokeWidth={1.75} />
-              </button>
-              <button
-                type="button"
-                class="icon-btn"
-                onclick={() => void jumpHunk(1)}
-                aria-label="Next change"
-                data-tooltip
-              >
-                <ChevronDown size={16} strokeWidth={1.75} />
-              </button>
-              {#if activeIndexedFileId !== null}
-                <button
-                  type="button"
-                  class="btn"
-                  onclick={() => void markCurrentReviewed()}
-                >
-                  Mark reviewed
-                </button>
-              {/if}
-              <button
-                type="button"
-                class="btn"
-                onclick={() => {
-                  showDiff = false;
-                }}
-              >
-                Read view
-              </button>
-            </div>
-          </div>
-
-          {#if readerSplitMode && activeDiff.splitRows && activeDiff.splitRows.length > 0}
-            <div class="diff-split" role="region" aria-label="Side-by-side changes">
-              <div class="diff-split-head">
-                <div class="diff-split-col-label">Last reviewed</div>
-                <div class="diff-split-col-label">Current</div>
-              </div>
-
-              {#each displayedSplitItems as item (item.kind === "collapsed" ? `c-${item.runId}` : `r-${item.idx}`)}
-                {#if item.kind === "collapsed"}
-                  <button
-                    type="button"
-                    class="diff-collapse-row"
-                    onclick={() => expandDiffRun(item.runId)}
-                  >
-                    {item.count} unchanged lines
-                  </button>
-                {:else}
-                  <div
-                    class={[
-                      "diff-split-row",
-                      {
-                        "hunk-active":
-                          item.row.hunkIndex !== null &&
-                          item.row.hunkIndex === activeHunk,
-                      },
-                    ]}
-                    data-hunk-start={isFirstRowOfSplitHunk(
-                      activeDiff.splitRows,
-                      item.idx,
-                    )
-                      ? item.row.hunkIndex
-                      : undefined}
-                  >
-                    <div
-                      class={[
-                        "diff-split-cell",
-                        "diff-split-left",
-                        {
-                          "diff-del": item.row.left?.kind === "delete",
-                          "diff-empty": !item.row.left,
-                        },
-                      ]}
-                    >
-                      {#if item.row.left}
-                        <span class="diff-lineno">{item.row.left.lineNo ?? ""}</span>
-                        <span class="diff-sign" aria-hidden="true">
-                          {item.row.left.kind === "delete" ? "-" : " "}
-                        </span>
-                        <span class="diff-text">
-                          {#if item.row.left.spans.length > 0}
-                            {#each item.row.left.spans as span, si (si)}
-                              {#if span.changed}<span class="diff-word-del">{span.text}</span>{:else}{span.text}{/if}
-                            {/each}
-                          {:else}
-                            {item.row.left.text}
-                          {/if}
-                        </span>
-                      {/if}
-                    </div>
-
-                    <div
-                      class={[
-                        "diff-split-cell",
-                        {
-                          "diff-add": item.row.right?.kind === "insert",
-                          "diff-empty": !item.row.right,
-                        },
-                      ]}
-                    >
-                      {#if item.row.right}
-                        <span class="diff-lineno">{item.row.right.lineNo ?? ""}</span>
-                        <span class="diff-sign" aria-hidden="true">
-                          {item.row.right.kind === "insert" ? "+" : " "}
-                        </span>
-                        <span class="diff-text">
-                          {#if item.row.right.spans.length > 0}
-                            {#each item.row.right.spans as span, si (si)}
-                              {#if span.changed}<span class="diff-word-add">{span.text}</span>{:else}{span.text}{/if}
-                            {/each}
-                          {:else}
-                            {item.row.right.text}
-                          {/if}
-                        </span>
-                      {/if}
-                    </div>
-                  </div>
-                {/if}
-              {/each}
-            </div>
-          {:else}
-            <div class="diff-lines" role="region" aria-label="Diff lines">
-              {#each displayedUnifiedItems as item (item.kind === "collapsed" ? `uc-${item.runId}` : `ul-${item.idx}`)}
-                {#if item.kind === "collapsed"}
-                  <button
-                    type="button"
-                    class="diff-collapse-row"
-                    onclick={() => expandDiffRun(item.runId)}
-                  >
-                    {item.count} unchanged lines
-                  </button>
-                {:else}
-                  <!-- svelte-ignore a11y_click_events_have_key_events -->
-                  <!-- svelte-ignore a11y_no_static_element_interactions -->
-                  <div
-                    class={[
-                      "diff-line",
-                      {
-                        "diff-add": item.row.kind === "insert",
-                        "diff-del": item.row.kind === "delete",
-                        "hunk-active":
-                          item.row.hunkIndex !== null &&
-                          item.row.hunkIndex === activeHunk,
-                        "diff-selected":
-                          selectedDiffRange !== null &&
-                          item.idx >= selectedDiffRange.startIdx &&
-                          item.idx <= selectedDiffRange.endIdx,
-                      },
-                    ]}
-                    data-hunk-start={isFirstLineOfHunk(activeDiff, item.idx)
-                      ? item.row.hunkIndex
-                      : undefined}
-                    onclick={(e) => handleDiffLineClick(item.idx, e)}
-                  >
-                    <span class="diff-lineno">
-                      {item.row.kind === "delete"
-                        ? (item.row.oldLine ?? "")
-                        : (item.row.newLine ?? "")}
-                    </span>
-                    <span class="diff-sign" aria-hidden="true">
-                      {item.row.kind === "insert"
-                        ? "+"
-                        : item.row.kind === "delete"
-                          ? "-"
-                          : " "}
-                    </span>
-                    <span class="diff-text">
-                      {#if item.row.spans && item.row.spans.length > 0}
-                        {#each item.row.spans as span, si (si)}
-                          {#if span.changed}<span class={item.row.kind === "delete" ? "diff-word-del" : "diff-word-add"}>{span.text}</span>{:else}{span.text}{/if}
-                        {/each}
-                      {:else}
-                        {item.row.text}
-                      {/if}
-                    </span>
-                  </div>
-                {/if}
-              {/each}
-            </div>
-          {/if}
-        </section>
-      {:else if doc.mode === "plainText"}
-        <section
-          class="doc-wrap"
-          style={`--doc-font-size: ${fontSize}px; --doc-font-family: ${docFontStack}; --doc-max-width: ${lineWidth}ch;`}
-          aria-label="Plain text document"
-        >
-          {#if plainTextTruncated}
-            <div class="banner" role="status">
-              <span>
-                Showing first 256 KB of {(doc.byteLen / (1024 * 1024)).toFixed(1)} MB plain-text file.
-              </span>
-              <button
-                type="button"
-                class="btn"
-                onclick={() => {
-                  showFullPlainText = true;
-                }}
-              >
-                Show full file
-              </button>
-            </div>
-          {/if}
-          <pre class="plain-text">{displayedPlainText}</pre>
-        </section>
       {:else}
-        <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <article
-          class="doc-body"
-          style={`--doc-font-size: ${fontSize}px; --doc-font-family: ${docFontStack}; --doc-max-width: ${lineWidth}ch;`}
-          bind:this={docArticleEl}
-          onclick={handleDocumentClick}
-        >
-          {#key docRenderKey}
-            <!-- Sanitized in Rust via comrak (unsafe = false) + ammonia strict allowlist -->
-            {@html doc.html}
-          {/key}
-        </article>
-      {/if}
-
-      {#if doc && activeIndexedFileId !== null && (showComments || commentDraft !== null)}
-        <section
-          class="comments-panel"
-          style={`--doc-max-width: ${lineWidth}ch;`}
-          aria-label="Review comments"
-          bind:this={commentsSectionEl}
-        >
-          <div class="comments-header">
-            <span class="comments-title">
-              Comments{#if openCommentCount > 0} ({openCommentCount}){/if}
-            </span>
-            <div class="comments-header-actions">
-              {#if openCommentCount > 0}
-                <button
-                  type="button"
-                  class="btn btn-inline"
-                  onclick={() => void copyCommentsForAgent()}
-                >
-                  {#if copiedFeedback}
-                    <Check size={16} strokeWidth={1.75} />
-                    <span>Copied</span>
-                  {:else}
-                    <Copy size={16} strokeWidth={1.75} />
-                    <span>Copy for agent</span>
-                  {/if}
-                </button>
-              {/if}
-              <button
-                type="button"
-                class="icon-btn"
-                onclick={() => {
-                  showComments = false;
-                  commentDraft = null;
-                }}
-                aria-label="Close comments"
-                data-tooltip
-              >
-                <X size={16} strokeWidth={1.75} />
-              </button>
-            </div>
-          </div>
-
-          {#if commentDraft}
-            <div class="comment-composer">
-              <blockquote class="comment-quote">{commentDraft.quote}</blockquote>
-              <textarea
-                class="comment-input"
-                rows="3"
-                placeholder="Write feedback for the agent (⌘Enter to save)…"
-                bind:this={commentTextareaEl}
-                bind:value={commentDraft.body}
-                onkeydown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                    e.preventDefault();
-                    void submitComment();
-                  }
-                }}
-              ></textarea>
-              <div class="composer-actions">
-                <button
-                  type="button"
-                  class="btn"
-                  onclick={() => (commentDraft = null)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  class="btn"
-                  disabled={!commentDraft.body.trim()}
-                  onclick={() => void submitComment()}
-                >
-                  Save comment
-                </button>
-              </div>
-            </div>
-          {/if}
-
-          {#if comments.length === 0 && !commentDraft}
-            <p class="muted-text">
-              Select text or diff lines and press c to add a comment.
-            </p>
-          {:else}
-            <div class="comments-list">
-              {#each comments as comment (comment.id)}
-                <div
-                  class={[
-                    "comment-card",
-                    { resolved: comment.status === "resolved" },
-                  ]}
-                >
-                  <div class="comment-card-top">
-                    <span class="comment-meta">
-                      {formatCommentLocation(comment)}
-                      {#if comment.status === "outdated"}
-                        <span class="comment-tag">Outdated</span>
-                      {:else if comment.status === "resolved"}
-                        <span class="comment-tag">Resolved</span>
-                      {/if}
-                    </span>
-                    <div class="comment-card-actions">
-                      <button
-                        type="button"
-                        class="icon-btn"
-                        onclick={() => void toggleCommentResolved(comment)}
-                        aria-label={comment.status === "resolved"
-                          ? "Reopen comment"
-                          : "Resolve comment"}
-                        data-tooltip
-                      >
-                        {#if comment.status === "resolved"}
-                          <RotateCcw size={16} strokeWidth={1.75} />
-                        {:else}
-                          <Check size={16} strokeWidth={1.75} />
-                        {/if}
-                      </button>
-                      <button
-                        type="button"
-                        class="icon-btn"
-                        onclick={() => void removeComment(comment.id)}
-                        aria-label="Delete comment"
-                        data-tooltip
-                      >
-                        <Trash2 size={16} strokeWidth={1.75} />
-                      </button>
-                    </div>
-                  </div>
-                  <blockquote class="comment-quote">{comment.quote}</blockquote>
-                  <p class="comment-body">{comment.body}</p>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        </section>
+        <TiledStrip
+          items={panes}
+          getId={(p) => p.paneId}
+          storageKey="document-pane-widths-v1"
+          sameWidth={panesSameWidth}
+          onSameWidthChange={(next) => {
+            panesSameWidth = next;
+          }}
+          singleFill={true}
+          minWidth={320}
+          defaultWidth={440}
+          activeId={focusedPaneId}
+          onFocusItem={(id) => {
+            focusedPaneId = id;
+            schedulePersistOpenPanes();
+          }}
+          minimizedIds={minimizedPaneIds}
+          onToggleMinimize={togglePaneMinimize}
+          maximizedId={maximizedPaneId}
+          onReorder={handleReorderPanes}
+          getMinimizedLabel={(p) => p.fileName}
+          ariaLabel="Open documents"
+          header={paneCardHeader}
+          body={paneCardBody}
+          minimizedContent={paneMinimizedContent}
+        />
       {/if}
     </div>
-    {/if}
   </main>
 </div>
 
@@ -3573,12 +3424,12 @@
   </div>
 {/if}
 
-{#if pendingDiscardAction !== null}
+{#if pendingDiscard !== null}
   <div
     class="modal-backdrop"
     role="presentation"
     onclick={(e) => {
-      if (e.target === e.currentTarget) pendingDiscardAction = null;
+      if (e.target === e.currentTarget) pendingDiscard = null;
     }}
   >
     <div
@@ -3587,16 +3438,16 @@
       aria-modal="true"
       aria-labelledby="unsaved-dialog-title"
     >
-      <h2 id="unsaved-dialog-title" class="sheet-title">Unsaved changes</h2>
-      <p class="dialog-copy">
-        Your edits to {editorFileName} have not been saved yet.
-      </p>
+      <h2 id="unsaved-dialog-title" class="sheet-title">
+        {pendingDiscard.title}
+      </h2>
+      <p class="dialog-copy">{pendingDiscard.message}</p>
       <div class="dialog-actions">
         <button
           type="button"
           class="btn"
           bind:this={discardCancelBtnEl}
-          onclick={() => (pendingDiscardAction = null)}
+          onclick={() => (pendingDiscard = null)}
         >
           Cancel
         </button>
@@ -3604,12 +3455,12 @@
           type="button"
           class="btn btn-danger"
           onclick={() => {
-            const action = pendingDiscardAction;
-            pendingDiscardAction = null;
+            const action = pendingDiscard?.onConfirm;
+            pendingDiscard = null;
             action?.();
           }}
         >
-          Discard
+          {pendingDiscard.confirmLabel}
         </button>
       </div>
     </div>
@@ -3630,7 +3481,9 @@
       aria-modal="true"
       aria-labelledby="recreate-dialog-title"
     >
-      <h2 id="recreate-dialog-title" class="sheet-title">Recreate deleted file?</h2>
+      <h2 id="recreate-dialog-title" class="sheet-title">
+        Recreate deleted file?
+      </h2>
       <p class="dialog-copy">
         {compareFileName} no longer exists on disk. Restoring will recreate it from this version.
       </p>
@@ -3650,7 +3503,11 @@
             const target = pendingRecreateRestore;
             pendingRecreateRestore = null;
             if (target) {
-              void handleCompareRestore(target.versionId, target.expectedHash, true);
+              void handleCompareRestore(
+                target.versionId,
+                target.expectedHash,
+                true,
+              );
             }
           }}
         >
@@ -3805,6 +3662,26 @@
           </div>
 
           <div class="settings-row">
+            <span>Auto-hide sidebar</span>
+            <div class="segmented" role="group" aria-label="Auto-hide sidebar">
+              <button
+                type="button"
+                class={["seg-opt", { active: !autoHideSidebar }]}
+                onclick={() => setAutoHideSidebar(false)}
+              >
+                Off
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: autoHideSidebar }]}
+                onclick={() => setAutoHideSidebar(true)}
+              >
+                On
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-row">
             <span>Surface</span>
             <div class="segmented" role="group" aria-label="Surface">
               <button
@@ -3912,6 +3789,26 @@
           <h3 class="settings-heading">Reading</h3>
 
           <div class="settings-row">
+            <span>Sort files by</span>
+            <div class="segmented" role="group" aria-label="Sort files by">
+              <button
+                type="button"
+                class={["seg-opt", { active: sortBy === "date" }]}
+                onclick={() => void setSortBy("date")}
+              >
+                Date
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: sortBy === "name" }]}
+                onclick={() => void setSortBy("name")}
+              >
+                Name
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-row">
             <span>Font</span>
             <div class="segmented" role="group" aria-label="Document font">
               <button
@@ -3991,11 +3888,19 @@
             <h3 class="settings-heading">Folders</h3>
             <div class="folder-add-actions">
               {#if hasClaudePlans && !claudePlansAdded}
-                <button type="button" class="btn" onclick={addClaudePlans}>
+                <button
+                  type="button"
+                  class="btn"
+                  onclick={() => void addClaudePlans()}
+                >
                   Watch ~/.claude/plans
                 </button>
               {/if}
-              <button type="button" class="btn" onclick={addFolder}>
+              <button
+                type="button"
+                class="btn"
+                onclick={() => void addFolder()}
+              >
                 Add folder
               </button>
             </div>
@@ -4018,10 +3923,8 @@
                     <button
                       type="button"
                       class="icon-btn"
-                      onclick={() => toggleMute(project)}
-                      aria-label={project.muted
-                        ? "Unmute folder"
-                        : "Mute folder"}
+                      onclick={() => void toggleMute(project)}
+                      aria-label={project.muted ? "Unmute folder" : "Mute folder"}
                       data-tooltip
                     >
                       {#if project.muted}
@@ -4033,7 +3936,7 @@
                     <button
                       type="button"
                       class="icon-btn"
-                      onclick={() => removeProject(project)}
+                      onclick={() => void removeProject(project)}
                       aria-label="Remove folder"
                       data-tooltip
                     >
@@ -4088,7 +3991,9 @@
             <button
               type="button"
               class="btn btn-danger"
-              disabled={historyBusy || !historyStatus.healthy || historyStatus.totalVersions === 0}
+              disabled={historyBusy ||
+                !historyStatus.healthy ||
+                historyStatus.totalVersions === 0}
               onclick={() => void openDeleteAllHistoryConfirm()}
             >
               Delete all history
@@ -4205,7 +4110,7 @@
         >
           Cancel
         </button>
-        <button type="button" class="btn" onclick={confirmOpenLink}>
+        <button type="button" class="btn" onclick={() => void confirmOpenLink()}>
           Open link
         </button>
       </div>
@@ -4328,6 +4233,11 @@
     display: none;
   }
 
+  .workspace.resizing {
+    cursor: col-resize;
+    user-select: none;
+  }
+
   .workspace::after,
   .compare-shell::after {
     content: "";
@@ -4339,28 +4249,6 @@
     box-shadow: inset 0 0 0 0.5px var(--window-hairline);
   }
 
-  .editor-host-wrap {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-
-  .editor-notice-strip {
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 8px 16px;
-    background: var(--list);
-    border-bottom: 1px solid var(--line);
-    color: var(--text);
-    font-size: 13px;
-  }
-
   .compare-shell {
     height: 100vh;
     width: 100vw;
@@ -4370,29 +4258,16 @@
     background: var(--reader);
   }
 
-  .history-alert {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 8px 12px;
-    background: var(--diff-del);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    font-size: 12px;
-    color: var(--text);
+  /* Auto-hide sidebar hover trigger & overlay */
+  .sidebar-edge-trigger {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 12px;
+    z-index: 44;
   }
 
-  .btn-danger:not(:disabled) {
-    background: var(--diff-del);
-    color: var(--text);
-  }
-
-  .workspace.resizing {
-    cursor: col-resize;
-    user-select: none;
-  }
-
-  /* Column 1: Sidebar */
   .col-sidebar {
     flex-shrink: 0;
     display: flex;
@@ -4405,7 +4280,22 @@
     background: color-mix(in srgb, var(--sidebar) var(--bg-alpha, 80%), transparent);
   }
 
-  /* Column 2: File list */
+  .col-sidebar.sidebar-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 45;
+    border-right: 1px solid var(--line);
+    transform: translateX(-100%);
+    transition: transform 160ms ease;
+    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.14);
+  }
+
+  .col-sidebar.sidebar-overlay.shown {
+    transform: translateX(0);
+  }
+
   .col-list {
     flex-shrink: 0;
     display: flex;
@@ -4418,7 +4308,6 @@
     background: color-mix(in srgb, var(--list) var(--bg-alpha, 80%), transparent);
   }
 
-  /* Column 3: Reader */
   .col-reader {
     flex: 1;
     min-width: 0;
@@ -4432,7 +4321,6 @@
     background: color-mix(in srgb, var(--reader) var(--bg-alpha, 80%), transparent);
   }
 
-  /* Single 1px column divider with comfortable drag hit zone */
   .divider {
     width: 1px;
     flex-shrink: 0;
@@ -4451,7 +4339,6 @@
     right: -4px;
   }
 
-  /* Shared 52px top row across all three columns */
   .top-row {
     height: 52px;
     flex-shrink: 0;
@@ -4494,7 +4381,7 @@
 
   .reader-title-group {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 8px;
     min-width: 0;
     flex: 1;
@@ -4513,6 +4400,35 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .same-width-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+  }
+
+  .same-width-toggle:hover {
+    background: var(--selected);
+  }
+
+  .same-width-toggle input[type="checkbox"] {
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .pane-count-label {
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
   }
 
   .reader-actions {
@@ -4556,7 +4472,6 @@
     flex-shrink: 0;
   }
 
-  /* Sidebar content */
   .sidebar-nav {
     flex: 1;
     min-height: 0;
@@ -4579,27 +4494,30 @@
   .projects-group {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
+  }
+
+  .project-row-wrap {
+    display: flex;
   }
 
   .sidebar-row {
     appearance: none;
-    height: 28px;
     width: 100%;
+    height: 28px;
     border: 0;
-    border-radius: 6px;
     background: transparent;
     color: var(--text);
     font-family: var(--ui-font);
     font-size: 13px;
     padding: 0 8px;
+    border-radius: 6px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    text-align: left;
     cursor: pointer;
-    flex-shrink: 0;
+    text-align: left;
   }
 
   .sidebar-row:hover {
@@ -4616,7 +4534,7 @@
   }
 
   .sidebar-row-label {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 8px;
     min-width: 0;
@@ -4636,20 +4554,18 @@
   }
 
   .sidebar-footer {
-    border-top: 1px solid var(--line);
-    padding: 8px;
     display: flex;
     align-items: center;
     gap: 4px;
+    padding: 8px;
+    border-top: 1px solid var(--line);
     flex-shrink: 0;
   }
 
   .footer-add {
     flex: 1;
-    width: auto;
   }
 
-  /* Buttons and controls */
   .icon-btn {
     appearance: none;
     width: 28px;
@@ -4658,7 +4574,7 @@
     border: 0;
     border-radius: 6px;
     background: transparent;
-    color: var(--muted);
+    color: var(--text);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -4668,489 +4584,11 @@
 
   .icon-btn:hover:not(:disabled) {
     background: var(--selected);
-    color: var(--text);
   }
 
   .icon-btn:disabled {
     opacity: 0.4;
     cursor: default;
-  }
-
-  .icon-btn-active {
-    background: var(--selected);
-    color: var(--text);
-  }
-
-  /* Diff view (always opaque) */
-  .diff-view {
-    width: 100%;
-    margin: 0 auto;
-    padding: 12px;
-    border-radius: 6px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    background: var(--reader);
-  }
-
-  .diff-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 8px 12px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: var(--list);
-  }
-
-  .diff-stats {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-family: var(--mono-font);
-    font-size: 12px;
-  }
-
-  .diff-stat-add,
-  .diff-stat-del {
-    padding: 2px 8px;
-    border-radius: 4px;
-    color: var(--text);
-  }
-
-  .diff-stat-add {
-    background: var(--diff-add);
-  }
-
-  .diff-stat-del {
-    background: var(--diff-del);
-  }
-
-  .diff-nav {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .diff-hunk-label {
-    font-size: 12px;
-    color: var(--muted);
-    padding: 0 8px;
-    font-family: var(--mono-font);
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  .diff-split,
-  .diff-lines {
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    overflow: hidden;
-    font-family: var(--mono-font);
-    font-size: 12.5px;
-    line-height: 1.55;
-    background: var(--reader);
-  }
-
-  .diff-split-head {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    background: var(--list);
-    border-bottom: 1px solid var(--line);
-    font-family: var(--ui-font);
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--muted);
-  }
-
-  .diff-split-col-label {
-    padding: 6px 12px;
-  }
-
-  .diff-split-col-label:first-child {
-    border-right: 1px solid var(--line);
-  }
-
-  .diff-split-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    border-left: 2px solid transparent;
-  }
-
-  .diff-split-row.hunk-active {
-    border-left-color: var(--accent);
-  }
-
-  .diff-split-cell {
-    display: flex;
-    align-items: stretch;
-    padding: 0 10px 0 6px;
-    gap: 6px;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    min-width: 0;
-  }
-
-  .diff-split-left {
-    border-right: 1px solid var(--line);
-  }
-
-  .diff-empty {
-    background: var(--list);
-  }
-
-  .diff-collapse-row {
-    appearance: none;
-    width: 100%;
-    border: 0;
-    border-top: 1px solid var(--line);
-    border-bottom: 1px solid var(--line);
-    background: var(--list);
-    color: var(--muted);
-    font-family: var(--ui-font);
-    font-size: 12px;
-    padding: 6px 12px;
-    text-align: center;
-    cursor: pointer;
-  }
-
-  .diff-collapse-row:hover {
-    background: var(--selected);
-    color: var(--text);
-  }
-
-  .diff-word-add {
-    background: var(--diff-add-word);
-    border-radius: 2px;
-  }
-
-  .diff-word-del {
-    background: var(--diff-del-word);
-    border-radius: 2px;
-  }
-
-  .diff-line {
-    display: flex;
-    align-items: stretch;
-    padding: 0 12px 0 8px;
-    gap: 8px;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    border-left: 2px solid transparent;
-  }
-
-  .diff-add {
-    background: var(--diff-add);
-  }
-
-  .diff-del {
-    background: var(--diff-del);
-  }
-
-  .diff-line.hunk-active {
-    border-left-color: var(--accent);
-  }
-
-  .diff-line.diff-selected {
-    background: var(--selected);
-  }
-
-  /* Review comments panel (Phase 7) */
-  .comments-panel {
-    max-width: var(--doc-max-width, 72ch);
-    margin: 32px auto 0;
-    padding-top: 16px;
-    border-top: 1px solid var(--line);
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .comments-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-  }
-
-  .comments-title {
-    font-size: 13px;
-    font-weight: 600;
-  }
-
-  .comments-header-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .btn-inline {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .comment-composer,
-  .comment-card {
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: var(--list);
-    padding: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .comment-card.resolved {
-    opacity: 0.6;
-  }
-
-  .comment-card-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .comment-meta {
-    font-size: 12px;
-    color: var(--muted);
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .comment-tag {
-    font-size: 11px;
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    padding: 0 4px;
-    color: var(--muted);
-  }
-
-  .comment-card-actions,
-  .composer-actions {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
-  }
-
-  .comment-quote {
-    margin: 0;
-    padding: 4px 12px;
-    border-left: 2px solid var(--line);
-    font-family: var(--mono-font);
-    font-size: 12px;
-    line-height: 1.5;
-    color: var(--muted);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-
-  .comment-body {
-    margin: 0;
-    font-size: 13px;
-    line-height: 1.5;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-
-  .comment-input {
-    width: 100%;
-    resize: vertical;
-    font-family: var(--ui-font);
-    font-size: 13px;
-    line-height: 1.5;
-    color: var(--text);
-    background: var(--reader);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 8px 12px;
-  }
-
-  .comments-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  /* Find bar and Cmd+K palette (Phase 8) */
-  .find-bar {
-    max-width: var(--doc-max-width, 72ch);
-    margin: 0 auto 16px;
-    padding: 4px 8px 4px 12px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: var(--list);
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    color: var(--muted);
-  }
-
-  .find-input {
-    flex: 1;
-    min-width: 0;
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    font-family: var(--ui-font);
-    font-size: 13px;
-    padding: 4px 0;
-    outline: none;
-  }
-
-  .palette-backdrop {
-    align-items: flex-start;
-    padding-top: 12vh;
-  }
-
-  .palette-sheet {
-    width: 100%;
-    max-width: 560px;
-    background: var(--reader);
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    overflow: hidden;
-    display: flex;
-    flex-direction: column;
-    max-height: 64vh;
-  }
-
-  .palette-input-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 12px 16px;
-    border-bottom: 1px solid var(--line);
-    color: var(--muted);
-  }
-
-  .palette-input {
-    flex: 1;
-    min-width: 0;
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    font-family: var(--ui-font);
-    font-size: 14px;
-    outline: none;
-  }
-
-  .palette-results {
-    padding: 8px;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .palette-empty {
-    margin: 0;
-    padding: 16px;
-    text-align: center;
-    color: var(--muted);
-    font-size: 13px;
-  }
-
-  .palette-item {
-    appearance: none;
-    width: 100%;
-    border: 0;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--text);
-    font-family: var(--ui-font);
-    font-size: 13px;
-    padding: 8px 12px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .palette-item.selected {
-    background: var(--selected);
-  }
-
-  .palette-item-main {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 0;
-    flex: 1;
-  }
-
-  .palette-item-title {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-    font-weight: 500;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .palette-item-path {
-    font-size: 12px;
-    font-weight: 400;
-    color: var(--muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .palette-item-snippet {
-    font-size: 12px;
-    color: var(--muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .palette-item-hint {
-    font-size: 11px;
-    color: var(--muted);
-    flex-shrink: 0;
-  }
-
-  .palette-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--accent);
-    flex-shrink: 0;
-  }
-
-  .palette-dot.changed {
-    background: transparent;
-    border: 1.5px solid var(--accent);
-  }
-
-  .diff-lineno {
-    width: 36px;
-    flex-shrink: 0;
-    text-align: right;
-    color: var(--muted);
-    user-select: none;
-    font-size: 12px;
-  }
-
-  .diff-sign {
-    width: 12px;
-    flex-shrink: 0;
-    text-align: center;
-    user-select: none;
-    color: var(--text);
-    font-weight: 600;
-  }
-
-  .diff-text {
-    flex: 1;
-    min-width: 0;
   }
 
   .btn {
@@ -5176,52 +4614,73 @@
     cursor: default;
   }
 
-  /* Text size popover (8px radius menu) */
-  .text-menu-wrap {
-    position: relative;
+  .btn-danger:not(:disabled) {
+    background: var(--diff-del);
+    color: var(--text);
   }
 
-  .text-popover {
-    position: absolute;
-    top: 32px;
-    right: 0;
-    z-index: 30;
-    width: 240px;
-    padding: 12px;
-    background: var(--reader);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .popover-row {
+  .notice-strip {
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 12px;
+    padding: 8px 16px;
+    background: var(--list);
+    border-bottom: 1px solid var(--line);
+    font-size: 13px;
   }
 
-  .popover-label {
-    font-size: 12px;
-    color: var(--muted);
-  }
-
-  .stepper {
-    display: inline-flex;
+  .list-empty {
+    flex: 1;
+    display: flex;
     align-items: center;
-    gap: 4px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 0 4px;
+    justify-content: center;
+    padding: 24px;
   }
 
-  .stepper-value {
-    min-width: 36px;
-    text-align: center;
+  .muted-text {
+    color: var(--muted);
     font-size: 12px;
-    color: var(--text);
+    margin: 0;
+  }
+
+  .reader-strip-wrap {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .minimized-label {
+    writing-mode: vertical-rl;
+    transform: rotate(180deg);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .empty-state {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 32px;
+    text-align: center;
+  }
+
+  .empty-title {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+  }
+
+  .empty-copy {
+    margin: 0;
+    color: var(--muted);
+    max-width: 38ch;
   }
 
   .segmented {
@@ -5251,278 +4710,22 @@
     font-weight: 500;
   }
 
-  /* Empty / list states */
-  .list-empty {
-    flex: 1;
-    display: flex;
+  .stepper {
+    display: inline-flex;
     align-items: center;
-    justify-content: center;
-    padding: 24px;
-  }
-
-  .muted-text {
-    color: var(--muted);
-    font-size: 12px;
-    margin: 0;
-  }
-
-  /* Reader scrolling area */
-  .reader-scroll {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding: 32px 24px;
-  }
-
-  .banner {
-    max-width: 72ch;
-    margin: 0 auto 16px;
-    padding: 8px 12px;
+    gap: 4px;
     border: 1px solid var(--line);
     border-radius: 6px;
-    background: var(--list);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    font-size: 13px;
-  }
-
-  .empty-state {
-    max-width: 400px;
-    margin: 32px auto;
-    padding: 32px 16px;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 12px;
-  }
-
-  .empty-title {
-    margin: 0;
-    font-size: 20px;
-    font-weight: 600;
-    line-height: 1.3;
-    color: var(--text);
-  }
-
-  .empty-copy {
-    margin: 0;
-    font-size: 14px;
-    line-height: 1.5;
-    color: var(--muted);
-  }
-
-  .doc-wrap,
-  .doc-body {
-    max-width: var(--doc-max-width, 72ch);
-    margin: 0 auto;
-  }
-
-  .plain-text {
-    margin: 0;
-    padding: 16px;
-    background: var(--list);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    font-family: var(--mono-font);
-    font-size: 13px;
-    line-height: 1.5;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-
-  .doc-body {
-    font-family: var(--doc-font-family, Charter, ui-serif, Georgia, serif);
-    font-size: var(--doc-font-size, 17px);
-    line-height: 1.6;
-    color: var(--text);
-    overflow-wrap: break-word;
-  }
-
-  .doc-body :global(h1),
-  .doc-body :global(h2),
-  .doc-body :global(h3),
-  .doc-body :global(h4),
-  .doc-body :global(h5),
-  .doc-body :global(h6) {
-    font-family: var(--ui-font);
-    font-weight: 600;
-    line-height: 1.3;
-    margin: 24px 0 12px;
-  }
-
-  .doc-body :global(h1) {
-    font-size: 1.7em;
-    margin-top: 0;
-    padding-bottom: 8px;
-    border-bottom: 1px solid var(--line);
-  }
-
-  .doc-body :global(h2) {
-    font-size: 1.35em;
-  }
-
-  .doc-body :global(h3) {
-    font-size: 1.15em;
-  }
-
-  .doc-body :global(p),
-  .doc-body :global(ul),
-  .doc-body :global(ol),
-  .doc-body :global(blockquote),
-  .doc-body :global(pre),
-  .doc-body :global(table) {
-    margin: 0 0 16px;
-  }
-
-  .doc-body :global(ul:has(> li > input[type="checkbox"])) {
-    list-style: none;
-    padding-left: 0;
-  }
-
-  .doc-body :global(li:has(> input[type="checkbox"])) {
-    position: relative;
-    padding-left: 24px;
-    margin-bottom: 4px;
-  }
-
-  .doc-body :global(input[type="checkbox"]) {
-    position: absolute;
-    left: 0;
-    top: 4px;
-    margin: 0;
-  }
-
-  .doc-body :global(a) {
-    color: var(--accent);
-    text-decoration: underline;
-    text-underline-offset: 2px;
-  }
-
-  .doc-body :global(blockquote) {
-    margin-left: 0;
-    padding: 4px 0 4px 16px;
-    border-left: 2px solid var(--line);
-    color: var(--muted);
-  }
-
-  .doc-body :global(code) {
-    font-family: var(--mono-font);
-    font-size: 0.85em;
-    background: var(--list);
-    border: 1px solid var(--line);
     padding: 0 4px;
-    border-radius: 4px;
   }
 
-  .doc-body :global(pre) {
-    background: var(--list);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 12px 16px;
-    overflow-x: auto;
-    line-height: 1.5;
-  }
-
-  .doc-body :global(pre code) {
-    background: transparent;
-    border: 0;
-    padding: 0;
-    font-size: 0.85em;
-  }
-
-  .doc-body :global(table) {
-    width: 100%;
-    border-collapse: collapse;
-    font-family: var(--ui-font);
-    font-size: 13px;
-  }
-
-  .doc-body :global(th),
-  .doc-body :global(td) {
-    text-align: left;
-    padding: 8px 12px;
-    border: 1px solid var(--line);
-  }
-
-  .doc-body :global(th) {
-    background: var(--list);
-    font-weight: 600;
-  }
-
-  .doc-body :global(hr) {
-    border: 0;
-    border-top: 1px solid var(--line);
-    margin: 24px 0;
-  }
-
-  .doc-body :global(.doc-image) {
-    display: block;
-    max-width: 100%;
-    height: auto;
-    margin: 16px 0;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-  }
-
-  .doc-body :global(.local-image-slot),
-  .doc-body :global(.local-image-missing) {
-    color: var(--muted);
-    font-family: var(--mono-font);
+  .stepper-value {
+    min-width: 36px;
+    text-align: center;
     font-size: 12px;
   }
 
-  .doc-body :global(.diagram-block) {
-    margin: 16px 0;
-    padding: 16px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: var(--list);
-    overflow-x: auto;
-  }
-
-  .doc-body :global(.diagram-error) {
-    margin: 16px 0;
-    padding: 12px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: var(--list);
-  }
-
-  .doc-body :global(.diagram-error-note) {
-    font-family: var(--ui-font);
-    font-size: 12px;
-    color: var(--muted);
-    margin: 0 0 8px;
-  }
-
-  .doc-body :global(.diagram-error pre) {
-    margin: 0;
-  }
-
-  /* Quiet highlight.js palette */
-  .doc-body :global(.hljs-keyword),
-  .doc-body :global(.hljs-selector-tag),
-  .doc-body :global(.hljs-literal) {
-    font-weight: 600;
-  }
-
-  .doc-body :global(.hljs-comment),
-  .doc-body :global(.hljs-quote) {
-    color: var(--muted);
-    font-style: italic;
-  }
-
-  .doc-body :global(.hljs-string),
-  .doc-body :global(.hljs-attr),
-  .doc-body :global(.hljs-number),
-  .doc-body :global(.hljs-title),
-  .doc-body :global(.hljs-type) {
-    color: var(--text);
-  }
-
-  /* Drag-and-drop overlay */
+  /* Drag overlay */
   .drop-overlay {
     position: fixed;
     inset: 0;
@@ -5547,7 +4750,7 @@
     font-weight: 500;
   }
 
-  /* Settings sheet (10px radius) and link confirmation dialog */
+  /* Modals */
   .modal-backdrop {
     position: fixed;
     inset: 0;
@@ -5557,6 +4760,112 @@
     justify-content: center;
     padding: 24px;
     background: rgba(0, 0, 0, 0.28);
+  }
+
+  .palette-backdrop {
+    align-items: flex-start;
+    padding-top: 96px;
+  }
+
+  .palette-sheet {
+    width: 100%;
+    max-width: 540px;
+    background: var(--reader);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .palette-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .palette-input {
+    flex: 1;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 14px;
+  }
+
+  .palette-results {
+    max-height: 360px;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .palette-empty {
+    margin: 12px 8px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .palette-item {
+    appearance: none;
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    padding: 8px 12px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    text-align: left;
+    cursor: pointer;
+    font-family: var(--ui-font);
+    font-size: 13px;
+  }
+
+  .palette-item.selected {
+    background: var(--selected);
+  }
+
+  .palette-item-main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .palette-item-title {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    font-weight: 500;
+  }
+
+  .palette-item-path,
+  .palette-item-snippet,
+  .palette-item-hint {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .palette-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .palette-dot.changed {
+    background: transparent;
+    border: 1.5px solid var(--accent);
   }
 
   .settings-sheet {
@@ -5639,17 +4948,12 @@
     cursor: pointer;
   }
 
-  .slider-control input[type="range"]:disabled {
-    cursor: not-allowed;
-  }
-
   .slider-value {
     width: 36px;
     text-align: right;
     font-family: var(--mono-font);
     font-size: 12px;
     color: var(--muted);
-    flex-shrink: 0;
   }
 
   .folder-add-actions {
@@ -5694,6 +4998,18 @@
     flex-shrink: 0;
   }
 
+  .history-alert {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--diff-del);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--text);
+  }
+
   .editor-select {
     font-family: var(--ui-font);
     font-size: 13px;
@@ -5717,12 +5033,7 @@
     gap: 12px;
   }
 
-  .dialog-copy {
-    margin: 0;
-    font-size: 13px;
-    color: var(--muted);
-  }
-
+  .dialog-copy,
   .dialog-host-line {
     margin: 0;
     font-size: 13px;
@@ -5751,7 +5062,6 @@
   .dialog-error {
     margin: 0;
     font-size: 12px;
-    color: var(--text);
     padding: 8px 12px;
     background: var(--list);
     border: 1px solid var(--line);
