@@ -27,6 +27,7 @@
   import SquarePen from "@lucide/svelte/icons/square-pen";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import X from "@lucide/svelte/icons/x";
+  import Tooltip from "$lib/Tooltip.svelte";
   import VirtualList from "$lib/VirtualList.svelte";
   import type {
     AppearanceCapabilities,
@@ -1810,8 +1811,8 @@
           type="button"
           class="icon-btn"
           onclick={() => (sidebarOpen = false)}
-          aria-label="Hide sidebar"
-          title="Hide sidebar (⌘\)"
+          aria-label="Toggle sidebar"
+          data-tooltip
         >
           <PanelLeft size={16} strokeWidth={1.75} />
         </button>
@@ -1876,7 +1877,8 @@
           type="button"
           class="sidebar-row footer-add"
           onclick={addFolder}
-          title="Add a project folder"
+          aria-label="Add folder"
+          data-tooltip
         >
           <span class="sidebar-row-label">
             <FolderPlus size={16} strokeWidth={1.75} />
@@ -1891,7 +1893,7 @@
             settingsOpen = true;
           }}
           aria-label="Settings"
-          title="Settings (⌘,)"
+          data-tooltip
         >
           <Settings size={16} strokeWidth={1.75} />
         </button>
@@ -1928,8 +1930,8 @@
           type="button"
           class="icon-btn"
           onclick={() => (sidebarOpen = true)}
-          aria-label="Show sidebar"
-          title="Show sidebar (⌘\)"
+          aria-label="Toggle sidebar"
+          data-tooltip
         >
           <PanelLeft size={16} strokeWidth={1.75} />
         </button>
@@ -1946,7 +1948,7 @@
           class="icon-btn"
           onclick={() => void markAllRead()}
           aria-label="Mark all read"
-          title="Mark all read"
+          data-tooltip
         >
           <CheckCheck size={16} strokeWidth={1.75} />
         </button>
@@ -2013,8 +2015,8 @@
           type="button"
           class="icon-btn"
           onclick={openPalette}
-          aria-label="Search and commands"
-          title="Command palette (⌘K)"
+          aria-label="Search"
+          data-tooltip
         >
           <Search size={16} strokeWidth={1.75} />
         </button>
@@ -2025,9 +2027,9 @@
               type="button"
               class={["icon-btn", { "icon-btn-active": showDiff }]}
               onclick={() => void toggleDiffView()}
-              aria-label="Toggle changes"
+              aria-label="Show changes"
               aria-pressed={showDiff}
-              title="Toggle changes (d)"
+              data-tooltip
             >
               <FileDiff size={16} strokeWidth={1.75} />
             </button>
@@ -2039,7 +2041,7 @@
               class="icon-btn"
               onclick={openCommentComposer}
               aria-label="Add comment"
-              title="Comment on selection (c)"
+              data-tooltip
             >
               <MessageSquarePlus size={16} strokeWidth={1.75} />
             </button>
@@ -2048,11 +2050,9 @@
               type="button"
               class={["icon-btn", { "icon-btn-active": showComments }]}
               onclick={() => (showComments = !showComments)}
-              aria-label="Toggle comments"
+              aria-label="Comments"
               aria-expanded={showComments}
-              title={openCommentCount > 0
-                ? `${openCommentCount} comments (Shift+C)`
-                : "Comments (Shift+C)"}
+              data-tooltip
             >
               <MessageSquare size={16} strokeWidth={1.75} />
             </button>
@@ -2064,7 +2064,7 @@
             onclick={markCurrentUnread}
             disabled={activeIndexedFileId === null}
             aria-label="Mark unread"
-            title="Mark unread (u)"
+            data-tooltip
           >
             <Mail size={16} strokeWidth={1.75} />
           </button>
@@ -2074,7 +2074,7 @@
             class="icon-btn"
             onclick={openInEditor}
             aria-label="Open in editor"
-            title="Open in editor (e)"
+            data-tooltip
           >
             <SquarePen size={16} strokeWidth={1.75} />
           </button>
@@ -2086,7 +2086,7 @@
               onclick={() => (textPopoverOpen = !textPopoverOpen)}
               aria-label="Text size"
               aria-expanded={textPopoverOpen}
-              title="Text size (⌘+ / ⌘−)"
+              data-tooltip
             >
               <ALargeSmall size={16} strokeWidth={1.75} />
             </button>
@@ -2102,7 +2102,7 @@
                       onclick={() => setFontSize(fontSize - 1)}
                       disabled={fontSize <= MIN_FONT_SIZE}
                       aria-label="Decrease text size"
-                      title="Decrease text size (⌘−)"
+                      data-tooltip
                     >
                       <Minus size={16} strokeWidth={1.75} />
                     </button>
@@ -2113,7 +2113,7 @@
                       onclick={() => setFontSize(fontSize + 1)}
                       disabled={fontSize >= MAX_FONT_SIZE}
                       aria-label="Increase text size"
-                      title="Increase text size (⌘+)"
+                      data-tooltip
                     >
                       <Plus size={16} strokeWidth={1.75} />
                     </button>
@@ -2153,7 +2153,7 @@
               settingsOpen = true;
             }}
             aria-label="Settings"
-            title="Settings (⌘,)"
+            data-tooltip
           >
             <Settings size={16} strokeWidth={1.75} />
           </button>
@@ -2186,7 +2186,7 @@
             class="icon-btn"
             onclick={() => runFind(true)}
             aria-label="Previous match"
-            title="Previous match (Shift+Enter)"
+            data-tooltip
           >
             <ChevronUp size={16} strokeWidth={1.75} />
           </button>
@@ -2195,7 +2195,7 @@
             class="icon-btn"
             onclick={() => runFind(false)}
             aria-label="Next match"
-            title="Next match (Enter)"
+            data-tooltip
           >
             <ChevronDown size={16} strokeWidth={1.75} />
           </button>
@@ -2204,7 +2204,7 @@
             class="icon-btn"
             onclick={() => (findOpen = false)}
             aria-label="Close find"
-            title="Close (Esc)"
+            data-tooltip
           >
             <X size={16} strokeWidth={1.75} />
           </button>
@@ -2273,7 +2273,7 @@
                 class="icon-btn"
                 onclick={() => void jumpHunk(-1)}
                 aria-label="Previous change"
-                title="Previous change"
+                data-tooltip
               >
                 <ChevronUp size={16} strokeWidth={1.75} />
               </button>
@@ -2282,7 +2282,7 @@
                 class="icon-btn"
                 onclick={() => void jumpHunk(1)}
                 aria-label="Next change"
-                title="Next change"
+                data-tooltip
               >
                 <ChevronDown size={16} strokeWidth={1.75} />
               </button>
@@ -2532,7 +2532,7 @@
                   commentDraft = null;
                 }}
                 aria-label="Close comments"
-                title="Close comments (Shift+C)"
+                data-tooltip
               >
                 <X size={16} strokeWidth={1.75} />
               </button>
@@ -2605,9 +2605,7 @@
                         aria-label={comment.status === "resolved"
                           ? "Reopen comment"
                           : "Resolve comment"}
-                        title={comment.status === "resolved"
-                          ? "Reopen comment"
-                          : "Resolve comment"}
+                        data-tooltip
                       >
                         {#if comment.status === "resolved"}
                           <RotateCcw size={16} strokeWidth={1.75} />
@@ -2620,7 +2618,7 @@
                         class="icon-btn"
                         onclick={() => void removeComment(comment.id)}
                         aria-label="Delete comment"
-                        title="Delete comment"
+                        data-tooltip
                       >
                         <Trash2 size={16} strokeWidth={1.75} />
                       </button>
@@ -2739,7 +2737,7 @@
           class="icon-btn"
           onclick={() => (settingsOpen = false)}
           aria-label="Close settings"
-          title="Close (Esc)"
+          data-tooltip
         >
           <X size={16} strokeWidth={1.75} />
         </button>
@@ -2917,7 +2915,7 @@
                 onclick={() => setFontSize(fontSize - 1)}
                 disabled={fontSize <= MIN_FONT_SIZE}
                 aria-label="Decrease text size"
-                title="Decrease text size"
+                data-tooltip
               >
                 <Minus size={16} strokeWidth={1.75} />
               </button>
@@ -2928,7 +2926,7 @@
                 onclick={() => setFontSize(fontSize + 1)}
                 disabled={fontSize >= MAX_FONT_SIZE}
                 aria-label="Increase text size"
-                title="Increase text size"
+                data-tooltip
               >
                 <Plus size={16} strokeWidth={1.75} />
               </button>
@@ -2997,9 +2995,9 @@
                       class="icon-btn"
                       onclick={() => toggleMute(project)}
                       aria-label={project.muted
-                        ? `Unmute ${project.name}`
-                        : `Mute ${project.name}`}
-                      title={project.muted ? "Unmute folder" : "Mute folder"}
+                        ? "Unmute folder"
+                        : "Mute folder"}
+                      data-tooltip
                     >
                       {#if project.muted}
                         <BellOff size={16} strokeWidth={1.75} />
@@ -3011,8 +3009,8 @@
                       type="button"
                       class="icon-btn"
                       onclick={() => removeProject(project)}
-                      aria-label={`Remove ${project.name}`}
-                      title="Remove from inbox (keeps files on disk)"
+                      aria-label="Remove folder"
+                      data-tooltip
                     >
                       <X size={16} strokeWidth={1.75} />
                     </button>
@@ -3093,6 +3091,8 @@
     </div>
   </div>
 {/if}
+
+<Tooltip />
 
 <style>
   :root,

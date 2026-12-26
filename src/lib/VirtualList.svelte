@@ -186,7 +186,7 @@
               type="button"
               class="diff-chip-btn"
               aria-label="Show changes"
-              title="Show changes"
+              data-tooltip
               onclick={(e) => {
                 e.stopPropagation();
                 const idx = startIndex + offset;
