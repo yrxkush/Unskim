@@ -1,0 +1,1859 @@
+<script lang="ts">
+  import { tick, untrack } from "svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import Copy from "@lucide/svelte/icons/copy";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import GripVertical from "@lucide/svelte/icons/grip-vertical";
+  import History from "@lucide/svelte/icons/history";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
+  import Minimize2 from "@lucide/svelte/icons/minimize-2";
+  import Minus from "@lucide/svelte/icons/minus";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import SquarePen from "@lucide/svelte/icons/square-pen";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import X from "@lucide/svelte/icons/x";
+  import EditorPane from "$lib/EditorPane.svelte";
+  import type {
+    CommentRow,
+    DocumentDiff,
+    DocumentPaneState,
+    LineWidth,
+    SplitDiffRow,
+  } from "$lib/types";
+
+  const DIFF_CONTEXT_LINES = 2;
+  const DIFF_COLLAPSE_MIN_RUN = 6;
+  const SPLIT_DIFF_BREAKPOINT = 720;
+  const MAX_PLAIN_TEXT_PREVIEW = 262_144;
+
+  export interface Props {
+    pane: DocumentPaneState;
+    isFocused?: boolean;
+    isMinimized?: boolean;
+    isMaximized?: boolean;
+    isHiddenByMax?: boolean;
+    stripRootEl?: HTMLElement | null;
+    fontSize?: number;
+    docFontStack?: string;
+    lineWidth?: LineWidth;
+    historyBackupAvailable?: boolean;
+    docRenderKey?: number;
+    copiedFeedback?: boolean;
+    onDragPointerDown?: (event: PointerEvent) => void;
+    onDragPointerMove?: (event: PointerEvent) => void;
+    onDragPointerUp?: (event: PointerEvent) => void;
+    onDragPointerCancel?: (event: PointerEvent) => void;
+    onDragKeyDown?: (event: KeyboardEvent) => void;
+    onFocus?: (paneId: string) => void;
+    onBack?: (paneId: string) => void;
+    onForward?: (paneId: string) => void;
+    onToggleDiff?: (paneId: string) => void;
+    onToggleEdit?: (paneId: string) => void;
+    onOpenHistory?: (paneId: string) => void;
+    onOpenExternal?: (paneId: string) => void;
+    onToggleMaximize?: (paneId: string) => void;
+    onMinimize?: (paneId: string) => void;
+    onClose?: (paneId: string) => void;
+    onToolbarContextMenu?: (paneId: string, event: MouseEvent) => void;
+    onBodyContextMenu?: (paneId: string, event: MouseEvent) => void;
+    onScrollTopChange?: (paneId: string, scrollTop: number) => void;
+    onBecameVisible?: (indexedFileId: number) => void;
+    onDismissError?: (paneId: string) => void;
+    onOpenFile?: (paneId: string) => void;
+    onJumpHunk?: (paneId: string, delta: 1 | -1) => void;
+    onExpandDiffRun?: (paneId: string, runId: number) => void;
+    onDiffLineClick?: (paneId: string, idx: number, event: MouseEvent) => void;
+    onMarkReviewed?: (paneId: string) => void;
+    onDocumentClick?: (event: MouseEvent) => void;
+    onEnhanceRendered?: (articleEl: HTMLElement, pane: DocumentPaneState) => void;
+    onEditorDirtyChange?: (paneId: string, dirty: boolean) => void;
+    onEditorContentChange?: (paneId: string, content: string) => void;
+    onEditorSave?: (paneId: string, content: string, expectedHash: string) => void;
+    onEditorTakeTheirs?: (paneId: string) => void;
+    onEditorCompareConflict?: (paneId: string) => void;
+    onEditorTogglePreview?: (paneId: string) => void;
+    onEditorClose?: (paneId: string) => void;
+    onEditorPreviewClick?: (event: MouseEvent) => void;
+    onDismissEditorNotice?: (paneId: string) => void;
+    onCloseComments?: (paneId: string) => void;
+    onCopyComments?: (paneId: string) => void;
+    onCommentDraftChange?: (paneId: string, body: string) => void;
+    onCancelCommentDraft?: (paneId: string) => void;
+    onSubmitComment?: (paneId: string) => void;
+    onToggleCommentResolved?: (paneId: string, comment: CommentRow) => void;
+    onDeleteComment?: (paneId: string, commentId: number) => void;
+  }
+
+  let {
+    pane,
+    isFocused = false,
+    isMinimized = false,
+    isMaximized = false,
+    isHiddenByMax = false,
+    stripRootEl = null,
+    fontSize = 17,
+    docFontStack = "Charter, ui-serif, Georgia, serif",
+    lineWidth = 72,
+    historyBackupAvailable = true,
+    docRenderKey = 0,
+    copiedFeedback = false,
+    onDragPointerDown,
+    onDragPointerMove,
+    onDragPointerUp,
+    onDragPointerCancel,
+    onDragKeyDown,
+    onFocus,
+    onBack,
+    onForward,
+    onToggleDiff,
+    onToggleEdit,
+    onOpenHistory,
+    onOpenExternal,
+    onToggleMaximize,
+    onMinimize,
+    onClose,
+    onToolbarContextMenu,
+    onBodyContextMenu,
+    onScrollTopChange,
+    onBecameVisible,
+    onDismissError,
+    onOpenFile,
+    onJumpHunk,
+    onExpandDiffRun,
+    onDiffLineClick,
+    onMarkReviewed,
+    onDocumentClick,
+    onEnhanceRendered,
+    onEditorDirtyChange,
+    onEditorContentChange,
+    onEditorSave,
+    onEditorTakeTheirs,
+    onEditorCompareConflict,
+    onEditorTogglePreview,
+    onEditorClose,
+    onEditorPreviewClick,
+    onDismissEditorNotice,
+    onCloseComments,
+    onCopyComments,
+    onCommentDraftChange,
+    onCancelCommentDraft,
+    onSubmitComment,
+    onToggleCommentResolved,
+    onDeleteComment,
+  }: Props = $props();
+
+  let paneEl = $state<HTMLElement | null>(null);
+  let bodyEl = $state<HTMLDivElement | null>(null);
+  let articleEl = $state<HTMLElement | null>(null);
+  let paneWidth = $state(0);
+  let isIntersecting = $state(false);
+  let showFullPlainText = $state(false);
+
+  let lastPlainDocKey = "";
+  let lastRestoredIdentity = "";
+  let restoringScroll = false;
+  let lastNotifiedVisibleKey = "";
+
+  let isEditing = $derived(
+    pane.editMode && pane.editorSource !== null && pane.indexedFileId !== null,
+  );
+  let displayName = $derived(
+    pane.fileName || pane.document?.fileName || pane.relPath || "Untitled",
+  );
+  let pathTooltip = $derived(
+    pane.relPath
+      ? pane.projectName
+        ? `${pane.projectName} / ${pane.relPath}`
+        : pane.relPath
+      : displayName,
+  );
+  let hasDiff = $derived(pane.diff !== null && pane.diff.hunkCount > 0);
+  let canGoBack = $derived(pane.navIndex > 0);
+  let canGoForward = $derived(pane.navIndex < pane.navHistory.length - 1);
+  let docCssVars = $derived(
+    `--doc-font-size: ${fontSize}px; --doc-font-family: ${docFontStack}; --doc-max-width: ${lineWidth}ch;`,
+  );
+  let diffChipCount = $derived.by(() => {
+    if (!pane.diff) return "";
+    if (pane.diff.addedLines > 0 && pane.diff.removedLines > 0) {
+      return `+${pane.diff.addedLines} -${pane.diff.removedLines}`;
+    }
+    if (pane.diff.addedLines > 0) return `+${pane.diff.addedLines}`;
+    if (pane.diff.removedLines > 0) return `-${pane.diff.removedLines}`;
+    return "";
+  });
+  let openCommentCount = $derived(
+    pane.comments.filter((c) => c.status !== "resolved").length,
+  );
+  let useSplitDiff = $derived(
+    paneWidth >= SPLIT_DIFF_BREAKPOINT &&
+      (pane.diff?.splitRows?.length ?? 0) > 0,
+  );
+  let plainTextTruncated = $derived(
+    pane.document !== null &&
+      pane.document.mode === "plainText" &&
+      pane.document.plainText.length > MAX_PLAIN_TEXT_PREVIEW &&
+      !showFullPlainText,
+  );
+  let displayedPlainText = $derived(
+    pane.document && pane.document.mode === "plainText"
+      ? plainTextTruncated
+        ? pane.document.plainText.slice(0, MAX_PLAIN_TEXT_PREVIEW)
+        : pane.document.plainText
+      : "",
+  );
+  let docIdentity = $derived(
+    `${pane.paneId}\0${pane.indexedFileId ?? ""}\0${pane.sessionFileId ?? ""}\0${pane.document?.fileId ?? ""}\0${pane.showDiff ? "diff" : "read"}`,
+  );
+
+  type DisplayDiffItem<T> =
+    | { kind: "row"; row: T; idx: number }
+    | { kind: "collapsed"; runId: number; count: number };
+
+  function buildCollapsibleItems<T extends { hunkIndex: number | null }>(
+    rows: T[],
+    expandedRuns: number[],
+  ): DisplayDiffItem<T>[] {
+    const out: DisplayDiffItem<T>[] = [];
+    const expanded = new Set(expandedRuns);
+    let i = 0;
+    while (i < rows.length) {
+      if (rows[i].hunkIndex !== null) {
+        out.push({ kind: "row", row: rows[i], idx: i });
+        i++;
+        continue;
+      }
+      const start = i;
+      while (i < rows.length && rows[i].hunkIndex === null) i++;
+      const end = i;
+      const runLen = end - start;
+      const keepLeading = start === 0 ? 0 : DIFF_CONTEXT_LINES;
+      const keepTrailing = end === rows.length ? 0 : DIFF_CONTEXT_LINES;
+      const collapsibleCount = runLen - keepLeading - keepTrailing;
+
+      if (collapsibleCount < DIFF_COLLAPSE_MIN_RUN || expanded.has(start)) {
+        for (let k = start; k < end; k++) {
+          out.push({ kind: "row", row: rows[k], idx: k });
+        }
+      } else {
+        for (let k = start; k < start + keepLeading; k++) {
+          out.push({ kind: "row", row: rows[k], idx: k });
+        }
+        out.push({ kind: "collapsed", runId: start, count: collapsibleCount });
+        for (let k = end - keepTrailing; k < end; k++) {
+          out.push({ kind: "row", row: rows[k], idx: k });
+        }
+      }
+    }
+    return out;
+  }
+
+  let displayedSplitItems = $derived(
+    pane.diff
+      ? buildCollapsibleItems<SplitDiffRow>(
+          pane.diff.splitRows ?? [],
+          pane.expandedDiffRuns,
+        )
+      : [],
+  );
+  let displayedUnifiedItems = $derived(
+    pane.diff
+      ? buildCollapsibleItems(pane.diff.lines, pane.expandedDiffRuns)
+      : [],
+  );
+
+  function isFirstRowOfSplitHunk(rows: SplitDiffRow[], idx: number): boolean {
+    const hunk = rows[idx]?.hunkIndex;
+    if (hunk === null) return false;
+    return idx === 0 || rows[idx - 1]?.hunkIndex !== hunk;
+  }
+
+  function isFirstLineOfHunk(diff: DocumentDiff, idx: number): boolean {
+    const hunk = diff.lines[idx]?.hunkIndex;
+    if (hunk === null) return false;
+    return idx === 0 || diff.lines[idx - 1]?.hunkIndex !== hunk;
+  }
+
+  function formatCommentLocation(comment: CommentRow): string {
+    const lines =
+      comment.lineStart !== null && comment.lineEnd !== null
+        ? comment.lineStart === comment.lineEnd
+          ? `Line ${comment.lineStart}`
+          : `Lines ${comment.lineStart}-${comment.lineEnd}`
+        : comment.lineStart !== null
+          ? `Line ${comment.lineStart}`
+          : "Selection";
+    return comment.heading ? `${lines} · ${comment.heading}` : lines;
+  }
+
+  // Track pane width so diff switches between split (>= 720px) and unified (< 720px).
+  $effect(() => {
+    const el = bodyEl ?? paneEl;
+    if (!el) return;
+    paneWidth = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      paneWidth = el.clientWidth;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  // Reset plain-text expansion when switching documents.
+  $effect(() => {
+    const key = `${pane.paneId}\0${pane.indexedFileId ?? ""}\0${pane.sessionFileId ?? ""}\0${pane.document?.fileId ?? ""}`;
+    if (key !== lastPlainDocKey) {
+      lastPlainDocKey = key;
+      showFullPlainText = false;
+    }
+  });
+
+  // Restore scrollTop independently on mount, document/view switch, or exit from edit mode.
+  $effect(() => {
+    const el = bodyEl;
+    const id = docIdentity;
+    if (!el || isEditing) {
+      lastRestoredIdentity = "";
+      return;
+    }
+    if (id === lastRestoredIdentity) return;
+    lastRestoredIdentity = id;
+    const targetScroll = untrack(() => pane.scrollTop);
+    restoringScroll = true;
+    void tick().then(() => {
+      if (bodyEl === el && docIdentity === id) {
+        el.scrollTop = Math.max(0, targetScroll);
+      }
+      restoringScroll = false;
+    });
+  });
+
+  // Observe pane visibility inside the outer strip (or viewport when omitted).
+  $effect(() => {
+    const el = paneEl;
+    if (!el) return;
+    if (typeof IntersectionObserver === "undefined") {
+      isIntersecting = true;
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        isIntersecting = Boolean(entry?.isIntersecting);
+      },
+      {
+        root: stripRootEl ?? null,
+        threshold: 0.25,
+      },
+    );
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      isIntersecting = false;
+    };
+  });
+
+  // Mark indexed file read when genuinely visible and not yet marked.
+  $effect(() => {
+    const fileId = pane.indexedFileId;
+    const visibleNow =
+      isIntersecting &&
+      !isMinimized &&
+      !isHiddenByMax &&
+      fileId !== null &&
+      !pane.visibleMarkedRead;
+
+    if (!visibleNow) {
+      if (!isIntersecting || isMinimized || isHiddenByMax || fileId === null) {
+        lastNotifiedVisibleKey = "";
+      }
+      return;
+    }
+
+    const notifyKey = `${pane.paneId}\0${fileId}`;
+    if (notifyKey === lastNotifiedVisibleKey) return;
+    lastNotifiedVisibleKey = notifyKey;
+    untrack(() => {
+      onBecameVisible?.(fileId);
+    });
+  });
+
+  // Hydrate local images, syntax highlight, and Mermaid after mount / docRenderKey change.
+  $effect(() => {
+    const el = articleEl;
+    const doc = pane.document;
+    const _key = docRenderKey;
+    const _editing = isEditing;
+    const _showDiff = pane.showDiff;
+    if (!el || !doc || doc.mode !== "markdown" || _editing || _showDiff) return;
+    void doc.html;
+    untrack(() => {
+      onEnhanceRendered?.(el, pane);
+    });
+  });
+
+  function handleBodyScroll(event: Event): void {
+    if (isEditing || restoringScroll) return;
+    const el = event.currentTarget as HTMLDivElement;
+    onScrollTopChange?.(pane.paneId, el.scrollTop);
+  }
+
+  function handleToolbarContextMenu(event: MouseEvent): void {
+    if (!onToolbarContextMenu) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onToolbarContextMenu(pane.paneId, event);
+  }
+
+  function handleBodyContextMenu(event: MouseEvent): void {
+    onBodyContextMenu?.(pane.paneId, event);
+  }
+</script>
+
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<section
+  class={["document-pane", { focused: isFocused }]}
+  aria-label={displayName}
+  data-pane-id={pane.paneId}
+  bind:this={paneEl}
+  onpointerdown={() => onFocus?.(pane.paneId)}
+>
+  <header
+    class={["pane-toolbar", { focused: isFocused }]}
+    oncontextmenu={handleToolbarContextMenu}
+  >
+    <div class="pane-toolbar-left">
+      <button
+        type="button"
+        class="icon-btn drag-grip"
+        aria-label="Reorder pane"
+        data-tooltip
+        onpointerdown={onDragPointerDown}
+        onpointermove={onDragPointerMove}
+        onpointerup={onDragPointerUp}
+        onpointercancel={onDragPointerCancel}
+        onkeydown={onDragKeyDown}
+      >
+        <GripVertical size={16} strokeWidth={1.75} />
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        disabled={!canGoBack}
+        aria-label="Back"
+        data-tooltip
+        onclick={() => onBack?.(pane.paneId)}
+      >
+        <ChevronLeft size={16} strokeWidth={1.75} />
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        disabled={!canGoForward}
+        aria-label="Forward"
+        data-tooltip
+        onclick={() => onForward?.(pane.paneId)}
+      >
+        <ChevronRight size={16} strokeWidth={1.75} />
+      </button>
+
+      <div class="pane-title-group" title={pathTooltip}>
+        <span class="pane-filename">{displayName}</span>
+        {#if pane.editorDirty}
+          <span
+            class="dirty-dot"
+            role="status"
+            aria-label="Unsaved changes"
+          ></span>
+        {/if}
+        {#if pane.fileMissing}
+          <span class="missing-tag">missing</span>
+        {/if}
+      </div>
+    </div>
+
+    <div class="pane-toolbar-right">
+      {#if hasDiff}
+        <button
+          type="button"
+          class={["diff-chip-btn", { active: pane.showDiff }]}
+          aria-label="Show changes"
+          aria-pressed={pane.showDiff}
+          data-tooltip
+          onclick={() => onToggleDiff?.(pane.paneId)}
+        >
+          <FileDiff size={14} strokeWidth={1.75} />
+          {#if diffChipCount}
+            <span class="diff-chip-count">{diffChipCount}</span>
+          {/if}
+        </button>
+      {/if}
+
+      <button
+        type="button"
+        class={["icon-btn", { active: pane.editMode }]}
+        disabled={pane.indexedFileId === null}
+        aria-label="Edit"
+        aria-pressed={pane.editMode}
+        data-tooltip
+        onclick={() => onToggleEdit?.(pane.paneId)}
+      >
+        <Pencil size={16} strokeWidth={1.75} />
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        disabled={pane.indexedFileId === null}
+        aria-label="History"
+        data-tooltip
+        onclick={() => onOpenHistory?.(pane.paneId)}
+      >
+        <History size={16} strokeWidth={1.75} />
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label="Open in editor"
+        data-tooltip
+        onclick={() => onOpenExternal?.(pane.paneId)}
+      >
+        <SquarePen size={16} strokeWidth={1.75} />
+      </button>
+
+      <button
+        type="button"
+        class={["icon-btn", { active: isMaximized }]}
+        aria-label={isMaximized ? "Restore pane" : "Maximize pane"}
+        aria-pressed={isMaximized}
+        data-tooltip
+        onclick={() => onToggleMaximize?.(pane.paneId)}
+      >
+        {#if isMaximized}
+          <Minimize2 size={16} strokeWidth={1.75} />
+        {:else}
+          <Maximize2 size={16} strokeWidth={1.75} />
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label="Minimize pane"
+        data-tooltip
+        onclick={() => onMinimize?.(pane.paneId)}
+      >
+        <Minus size={16} strokeWidth={1.75} />
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label="Close pane"
+        data-tooltip
+        onclick={() => onClose?.(pane.paneId)}
+      >
+        <X size={16} strokeWidth={1.75} />
+      </button>
+    </div>
+  </header>
+
+  <div
+    class={["pane-body", { "is-editing": isEditing }]}
+    bind:this={bodyEl}
+    onscroll={handleBodyScroll}
+    oncontextmenu={handleBodyContextMenu}
+  >
+    {#if pane.errorMsg}
+      <div class={["banner", { "editing-banner": isEditing }]} role="alert">
+        <span>{pane.errorMsg}</span>
+        {#if onDismissError}
+          <button
+            type="button"
+            class="btn"
+            onclick={() => onDismissError(pane.paneId)}
+          >
+            Dismiss
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    {#if pane.fileMissing}
+      <div class={["banner", { "editing-banner": isEditing }]} role="status">
+        <span>File moved or deleted. Open it again or close this pane.</span>
+        <div class="banner-actions">
+          {#if onOpenFile}
+            <button
+              type="button"
+              class="btn"
+              onclick={() => onOpenFile(pane.paneId)}
+            >
+              Open file
+            </button>
+          {/if}
+          {#if onClose}
+            <button
+              type="button"
+              class="btn"
+              onclick={() => onClose(pane.paneId)}
+            >
+              Close pane
+            </button>
+          {/if}
+        </div>
+      </div>
+    {/if}
+
+    {#if isEditing && pane.editorSource !== null && pane.indexedFileId !== null}
+      {#if pane.editorNotice}
+        <div class="banner editing-banner" role="status">
+          <span>{pane.editorNotice}</span>
+          {#if onDismissEditorNotice}
+            <button
+              type="button"
+              class="btn"
+              onclick={() => onDismissEditorNotice(pane.paneId)}
+            >
+              Dismiss
+            </button>
+          {/if}
+        </div>
+      {/if}
+
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="editor-host-wrap"
+        style={docCssVars}
+        onclick={onEditorPreviewClick}
+      >
+        {#key pane.indexedFileId}
+          <EditorPane
+            fileName={displayName}
+            source={pane.editorSource}
+            saving={pane.editorSaving}
+            {historyBackupAvailable}
+            conflict={pane.editorConflict}
+            saveError={pane.editorSaveError}
+            previewDoc={pane.editorPreviewDoc}
+            showPreview={pane.editorShowPreview}
+            onDirtyChange={(dirty) => onEditorDirtyChange?.(pane.paneId, dirty)}
+            onContentChange={(content) =>
+              onEditorContentChange?.(pane.paneId, content)}
+            onSave={(content, expectedHash) =>
+              onEditorSave?.(pane.paneId, content, expectedHash)}
+            onTakeTheirs={() => onEditorTakeTheirs?.(pane.paneId)}
+            onCompareConflict={() => onEditorCompareConflict?.(pane.paneId)}
+            onTogglePreview={() => onEditorTogglePreview?.(pane.paneId)}
+            onClose={() => onEditorClose?.(pane.paneId)}
+          />
+        {/key}
+      </div>
+    {:else if !pane.document}
+      <div class="pane-empty">
+        <p class="muted-text">
+          {#if pane.loading}
+            Loading…
+          {:else if pane.errorMsg}
+            Could not open this document.
+          {:else}
+            Select a file to read.
+          {/if}
+        </p>
+      </div>
+    {:else if pane.showDiff && pane.diff}
+      <section class="diff-view" aria-label="Changes since last reviewed">
+        <div class="diff-bar">
+          <span class="diff-stats">
+            <span class="diff-stat-add">+{pane.diff.addedLines}</span>
+            <span class="diff-stat-del">-{pane.diff.removedLines}</span>
+          </span>
+
+          <div class="diff-nav">
+            <span class="diff-hunk-label">
+              {pane.activeHunk + 1} / {pane.diff.hunkCount}
+            </span>
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label="Previous change"
+              data-tooltip
+              onclick={() => onJumpHunk?.(pane.paneId, -1)}
+            >
+              <ChevronUp size={16} strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label="Next change"
+              data-tooltip
+              onclick={() => onJumpHunk?.(pane.paneId, 1)}
+            >
+              <ChevronDown size={16} strokeWidth={1.75} />
+            </button>
+            {#if pane.indexedFileId !== null}
+              <button
+                type="button"
+                class="btn"
+                onclick={() => onMarkReviewed?.(pane.paneId)}
+              >
+                Mark reviewed
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="btn"
+              onclick={() => onToggleDiff?.(pane.paneId)}
+            >
+              Read view
+            </button>
+          </div>
+        </div>
+
+        {#if useSplitDiff}
+          <div class="diff-split" role="region" aria-label="Side-by-side changes">
+            <div class="diff-split-head">
+              <div class="diff-split-col-label">Last reviewed</div>
+              <div class="diff-split-col-label">Current</div>
+            </div>
+
+            {#each displayedSplitItems as item (item.kind === "collapsed" ? `c-${item.runId}` : `r-${item.idx}`)}
+              {#if item.kind === "collapsed"}
+                <button
+                  type="button"
+                  class="diff-collapse-row"
+                  onclick={() => onExpandDiffRun?.(pane.paneId, item.runId)}
+                >
+                  {item.count} unchanged lines
+                </button>
+              {:else}
+                <div
+                  class={[
+                    "diff-split-row",
+                    {
+                      "hunk-active":
+                        item.row.hunkIndex !== null &&
+                        item.row.hunkIndex === pane.activeHunk,
+                    },
+                  ]}
+                  data-hunk-start={isFirstRowOfSplitHunk(
+                    pane.diff.splitRows,
+                    item.idx,
+                  )
+                    ? item.row.hunkIndex
+                    : undefined}
+                >
+                  <div
+                    class={[
+                      "diff-split-cell",
+                      "diff-split-left",
+                      {
+                        "diff-del": item.row.left?.kind === "delete",
+                        "diff-empty": !item.row.left,
+                      },
+                    ]}
+                  >
+                    {#if item.row.left}
+                      <span class="diff-lineno">
+                        {item.row.left.lineNo ?? ""}
+                      </span>
+                      <span class="diff-sign" aria-hidden="true">
+                        {item.row.left.kind === "delete" ? "-" : " "}
+                      </span>
+                      <span class="diff-text">
+                        {#if item.row.left.spans.length > 0}
+                          {#each item.row.left.spans as span, si (si)}
+                            {#if span.changed}<span class="diff-word-del">{span.text}</span>{:else}{span.text}{/if}
+                          {/each}
+                        {:else}
+                          {item.row.left.text}
+                        {/if}
+                      </span>
+                    {/if}
+                  </div>
+
+                  <div
+                    class={[
+                      "diff-split-cell",
+                      {
+                        "diff-add": item.row.right?.kind === "insert",
+                        "diff-empty": !item.row.right,
+                      },
+                    ]}
+                  >
+                    {#if item.row.right}
+                      <span class="diff-lineno">
+                        {item.row.right.lineNo ?? ""}
+                      </span>
+                      <span class="diff-sign" aria-hidden="true">
+                        {item.row.right.kind === "insert" ? "+" : " "}
+                      </span>
+                      <span class="diff-text">
+                        {#if item.row.right.spans.length > 0}
+                          {#each item.row.right.spans as span, si (si)}
+                            {#if span.changed}<span class="diff-word-add">{span.text}</span>{:else}{span.text}{/if}
+                          {/each}
+                        {:else}
+                          {item.row.right.text}
+                        {/if}
+                      </span>
+                    {/if}
+                  </div>
+                </div>
+              {/if}
+            {/each}
+          </div>
+        {:else}
+          <div class="diff-lines" role="region" aria-label="Diff lines">
+            {#each displayedUnifiedItems as item (item.kind === "collapsed" ? `uc-${item.runId}` : `ul-${item.idx}`)}
+              {#if item.kind === "collapsed"}
+                <button
+                  type="button"
+                  class="diff-collapse-row"
+                  onclick={() => onExpandDiffRun?.(pane.paneId, item.runId)}
+                >
+                  {item.count} unchanged lines
+                </button>
+              {:else}
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <div
+                  class={[
+                    "diff-line",
+                    {
+                      "diff-add": item.row.kind === "insert",
+                      "diff-del": item.row.kind === "delete",
+                      "hunk-active":
+                        item.row.hunkIndex !== null &&
+                        item.row.hunkIndex === pane.activeHunk,
+                      "diff-selected":
+                        pane.selectedDiffRange !== null &&
+                        item.idx >= pane.selectedDiffRange.startIdx &&
+                        item.idx <= pane.selectedDiffRange.endIdx,
+                    },
+                  ]}
+                  data-hunk-start={isFirstLineOfHunk(pane.diff, item.idx)
+                    ? item.row.hunkIndex
+                    : undefined}
+                  onclick={(e) => onDiffLineClick?.(pane.paneId, item.idx, e)}
+                >
+                  <span class="diff-lineno">
+                    {item.row.kind === "delete"
+                      ? (item.row.oldLine ?? "")
+                      : (item.row.newLine ?? "")}
+                  </span>
+                  <span class="diff-sign" aria-hidden="true">
+                    {item.row.kind === "insert"
+                      ? "+"
+                      : item.row.kind === "delete"
+                        ? "-"
+                        : " "}
+                  </span>
+                  <span class="diff-text">
+                    {#if item.row.spans && item.row.spans.length > 0}
+                      {#each item.row.spans as span, si (si)}
+                        {#if span.changed}<span
+                            class={item.row.kind === "delete"
+                              ? "diff-word-del"
+                              : "diff-word-add"}
+                          >{span.text}</span>{:else}{span.text}{/if}
+                      {/each}
+                    {:else}
+                      {item.row.text}
+                    {/if}
+                  </span>
+                </div>
+              {/if}
+            {/each}
+          </div>
+        {/if}
+      </section>
+    {:else if pane.document.mode === "plainText"}
+      <section
+        class="doc-wrap"
+        style={docCssVars}
+        aria-label="Plain text document"
+      >
+        {#if plainTextTruncated}
+          <div class="banner" role="status">
+            <span>
+              Showing first 256 KB of {(
+                pane.document.byteLen /
+                (1024 * 1024)
+              ).toFixed(1)} MB plain-text file.
+            </span>
+            <button
+              type="button"
+              class="btn"
+              onclick={() => {
+                showFullPlainText = true;
+              }}
+            >
+              Show full file
+            </button>
+          </div>
+        {/if}
+        <pre class="plain-text">{displayedPlainText}</pre>
+      </section>
+    {:else}
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <article
+        class="doc-body"
+        style={docCssVars}
+        bind:this={articleEl}
+        onclick={onDocumentClick}
+      >
+        {#key docRenderKey}
+          <!-- Sanitized in Rust via comrak (unsafe = false) + ammonia strict allowlist -->
+          {@html pane.document.html}
+        {/key}
+      </article>
+    {/if}
+
+    {#if !isEditing && pane.document && pane.indexedFileId !== null && (pane.showComments || pane.commentDraft !== null)}
+      <section
+        class="comments-panel"
+        style={`--doc-max-width: ${lineWidth}ch;`}
+        aria-label="Review comments"
+      >
+        <div class="comments-header">
+          <span class="comments-title">
+            Comments{#if openCommentCount > 0} ({openCommentCount}){/if}
+          </span>
+          <div class="comments-header-actions">
+            {#if openCommentCount > 0}
+              <button
+                type="button"
+                class="btn btn-inline"
+                onclick={() => onCopyComments?.(pane.paneId)}
+              >
+                {#if copiedFeedback}
+                  <Check size={16} strokeWidth={1.75} />
+                  <span>Copied</span>
+                {:else}
+                  <Copy size={16} strokeWidth={1.75} />
+                  <span>Copy for agent</span>
+                {/if}
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label="Close comments"
+              data-tooltip
+              onclick={() => onCloseComments?.(pane.paneId)}
+            >
+              <X size={16} strokeWidth={1.75} />
+            </button>
+          </div>
+        </div>
+
+        {#if pane.commentDraft}
+          <div class="comment-composer">
+            <blockquote class="comment-quote">
+              {pane.commentDraft.quote}
+            </blockquote>
+            <textarea
+              class="comment-input"
+              rows="3"
+              placeholder="Write feedback for the agent (Cmd+Enter to save)…"
+              value={pane.commentDraft.body}
+              oninput={(e) =>
+                onCommentDraftChange?.(
+                  pane.paneId,
+                  (e.currentTarget as HTMLTextAreaElement).value,
+                )}
+              onkeydown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  onSubmitComment?.(pane.paneId);
+                }
+              }}
+            ></textarea>
+            <div class="composer-actions">
+              <button
+                type="button"
+                class="btn"
+                onclick={() => onCancelCommentDraft?.(pane.paneId)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                class="btn"
+                disabled={!pane.commentDraft.body.trim()}
+                onclick={() => onSubmitComment?.(pane.paneId)}
+              >
+                Save comment
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        {#if pane.comments.length === 0 && !pane.commentDraft}
+          <p class="muted-text">
+            Select text or diff lines and press c to add a comment.
+          </p>
+        {:else if pane.comments.length > 0}
+          <div class="comments-list">
+            {#each pane.comments as comment (comment.id)}
+              <div
+                class={[
+                  "comment-card",
+                  { resolved: comment.status === "resolved" },
+                ]}
+              >
+                <div class="comment-card-top">
+                  <span class="comment-meta">
+                    {formatCommentLocation(comment)}
+                    {#if comment.status === "outdated"}
+                      <span class="comment-tag">Outdated</span>
+                    {:else if comment.status === "resolved"}
+                      <span class="comment-tag">Resolved</span>
+                    {/if}
+                  </span>
+                  <div class="comment-card-actions">
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      aria-label={comment.status === "resolved"
+                        ? "Reopen comment"
+                        : "Resolve comment"}
+                      data-tooltip
+                      onclick={() =>
+                        onToggleCommentResolved?.(pane.paneId, comment)}
+                    >
+                      {#if comment.status === "resolved"}
+                        <RotateCcw size={16} strokeWidth={1.75} />
+                      {:else}
+                        <Check size={16} strokeWidth={1.75} />
+                      {/if}
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      aria-label="Delete comment"
+                      data-tooltip
+                      onclick={() => onDeleteComment?.(pane.paneId, comment.id)}
+                    >
+                      <Trash2 size={16} strokeWidth={1.75} />
+                    </button>
+                  </div>
+                </div>
+                <blockquote class="comment-quote">{comment.quote}</blockquote>
+                <p class="comment-body">{comment.body}</p>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </section>
+    {/if}
+  </div>
+</section>
+
+<style>
+  .document-pane {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--reader);
+    color: var(--text);
+  }
+
+  .pane-toolbar {
+    height: 40px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 8px;
+    background: var(--list);
+    border-bottom: 1px solid var(--line);
+    font-family: var(--ui-font);
+  }
+
+  .pane-toolbar.focused {
+    background: var(--reader);
+  }
+
+  .pane-toolbar-left {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .pane-toolbar-right {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .pane-title-group {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 4px;
+  }
+
+  .pane-filename {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .dirty-dot {
+    width: 6px;
+    height: 6px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .missing-tag {
+    flex-shrink: 0;
+    padding: 0 6px;
+    height: 18px;
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--sidebar);
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1;
+  }
+
+  .icon-btn {
+    appearance: none;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .icon-btn:hover:not(:disabled) {
+    background: var(--selected);
+  }
+
+  .icon-btn.active,
+  .icon-btn[aria-pressed="true"] {
+    background: var(--selected);
+  }
+
+  .icon-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .drag-grip {
+    color: var(--muted);
+    cursor: grab;
+    touch-action: none;
+  }
+
+  .drag-grip:hover {
+    color: var(--text);
+  }
+
+  .drag-grip:active {
+    cursor: grabbing;
+  }
+
+  .diff-chip-btn {
+    appearance: none;
+    height: 24px;
+    border: 1px solid var(--line);
+    background: var(--reader);
+    color: var(--muted);
+    border-radius: 6px;
+    padding: 0 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--mono-font);
+    font-size: 11px;
+    line-height: 1;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .diff-chip-btn:hover,
+  .diff-chip-btn.active,
+  .diff-chip-btn[aria-pressed="true"] {
+    color: var(--text);
+    background: var(--selected);
+  }
+
+  .diff-chip-count {
+    white-space: nowrap;
+  }
+
+  .pane-body {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 24px;
+    background: var(--reader);
+  }
+
+  .pane-body.is-editing {
+    overflow: hidden;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .editor-host-wrap {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .banner {
+    max-width: var(--doc-max-width, 72ch);
+    margin: 0 auto 16px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-family: var(--ui-font);
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--text);
+  }
+
+  .editing-banner {
+    max-width: none;
+    margin: 0;
+    border-radius: 0;
+    border-width: 0 0 1px 0;
+    flex-shrink: 0;
+  }
+
+  .banner-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .pane-empty {
+    padding: 32px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .muted-text {
+    color: var(--muted);
+    font-family: var(--ui-font);
+    font-size: 12px;
+    margin: 0;
+  }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--line);
+    background: var(--sidebar);
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 13px;
+    font-weight: 500;
+    padding: 4px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .btn:hover:not(:disabled) {
+    background: var(--selected);
+  }
+
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .btn-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Document rendering */
+  .doc-wrap,
+  .doc-body {
+    max-width: var(--doc-max-width, 72ch);
+    margin: 0 auto;
+    min-width: 0;
+  }
+
+  .plain-text {
+    margin: 0;
+    padding: 16px;
+    background: var(--list);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    font-family: var(--mono-font);
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .doc-body {
+    font-family: var(--doc-font-family, Charter, ui-serif, Georgia, serif);
+    font-size: var(--doc-font-size, 17px);
+    line-height: 1.6;
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+
+  .doc-body :global(h1),
+  .doc-body :global(h2),
+  .doc-body :global(h3),
+  .doc-body :global(h4),
+  .doc-body :global(h5),
+  .doc-body :global(h6) {
+    font-family: var(--ui-font);
+    font-weight: 600;
+    line-height: 1.3;
+    margin: 24px 0 12px;
+  }
+
+  .doc-body :global(h1) {
+    font-size: 1.7em;
+    margin-top: 0;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .doc-body :global(h2) {
+    font-size: 1.35em;
+  }
+
+  .doc-body :global(h3) {
+    font-size: 1.15em;
+  }
+
+  .doc-body :global(p),
+  .doc-body :global(ul),
+  .doc-body :global(ol),
+  .doc-body :global(blockquote),
+  .doc-body :global(pre),
+  .doc-body :global(table) {
+    margin: 0 0 16px;
+  }
+
+  .doc-body :global(ul:has(> li > input[type="checkbox"])) {
+    list-style: none;
+    padding-left: 0;
+  }
+
+  .doc-body :global(li:has(> input[type="checkbox"])) {
+    position: relative;
+    padding-left: 24px;
+    margin-bottom: 4px;
+  }
+
+  .doc-body :global(input[type="checkbox"]) {
+    position: absolute;
+    left: 0;
+    top: 4px;
+    margin: 0;
+  }
+
+  .doc-body :global(a) {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .doc-body :global(blockquote) {
+    margin-left: 0;
+    padding: 4px 0 4px 16px;
+    border-left: 2px solid var(--line);
+    color: var(--muted);
+  }
+
+  .doc-body :global(code) {
+    font-family: var(--mono-font);
+    font-size: 0.85em;
+    background: var(--list);
+    border: 1px solid var(--line);
+    padding: 0 4px;
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+  }
+
+  .doc-body :global(pre) {
+    background: var(--list);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 12px 16px;
+    overflow-x: hidden;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+  }
+
+  .doc-body :global(pre code) {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font-size: 0.85em;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .doc-body :global(table) {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+    font-family: var(--ui-font);
+    font-size: 13px;
+  }
+
+  .doc-body :global(th),
+  .doc-body :global(td) {
+    text-align: left;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    overflow-wrap: anywhere;
+  }
+
+  .doc-body :global(th) {
+    background: var(--list);
+    font-weight: 600;
+  }
+
+  .doc-body :global(hr) {
+    border: 0;
+    border-top: 1px solid var(--line);
+    margin: 24px 0;
+  }
+
+  .doc-body :global(.doc-image) {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 16px 0;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+
+  .doc-body :global(.local-image-slot),
+  .doc-body :global(.local-image-missing) {
+    color: var(--muted);
+    font-family: var(--mono-font);
+    font-size: 12px;
+  }
+
+  .doc-body :global(.diagram-block) {
+    margin: 16px 0;
+    padding: 16px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+    overflow-x: hidden;
+  }
+
+  .doc-body :global(.diagram-block svg) {
+    max-width: 100%;
+    height: auto;
+  }
+
+  .doc-body :global(.diagram-error) {
+    margin: 16px 0;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+  }
+
+  .doc-body :global(.diagram-error-note) {
+    font-family: var(--ui-font);
+    font-size: 12px;
+    color: var(--muted);
+    margin: 0 0 8px;
+  }
+
+  .doc-body :global(.diagram-error pre) {
+    margin: 0;
+  }
+
+  /* Quiet highlight.js palette */
+  .doc-body :global(.hljs-keyword),
+  .doc-body :global(.hljs-selector-tag),
+  .doc-body :global(.hljs-literal) {
+    font-weight: 600;
+  }
+
+  .doc-body :global(.hljs-comment),
+  .doc-body :global(.hljs-quote) {
+    color: var(--muted);
+    font-style: italic;
+  }
+
+  .doc-body :global(.hljs-string),
+  .doc-body :global(.hljs-attr),
+  .doc-body :global(.hljs-number),
+  .doc-body :global(.hljs-title),
+  .doc-body :global(.hljs-type) {
+    color: var(--text);
+  }
+
+  /* Diff view */
+  .diff-view {
+    width: 100%;
+    margin: 0 auto;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    background: var(--reader);
+  }
+
+  .diff-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+  }
+
+  .diff-stats {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--mono-font);
+    font-size: 12px;
+  }
+
+  .diff-stat-add,
+  .diff-stat-del {
+    padding: 2px 8px;
+    border-radius: 4px;
+    color: var(--text);
+  }
+
+  .diff-stat-add {
+    background: var(--diff-add);
+  }
+
+  .diff-stat-del {
+    background: var(--diff-del);
+  }
+
+  .diff-nav {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .diff-hunk-label {
+    font-size: 12px;
+    color: var(--muted);
+    padding: 0 8px;
+    font-family: var(--mono-font);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .diff-split,
+  .diff-lines {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    overflow: hidden;
+    font-family: var(--mono-font);
+    font-size: 12.5px;
+    line-height: 1.55;
+    background: var(--reader);
+  }
+
+  .diff-split-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    background: var(--list);
+    border-bottom: 1px solid var(--line);
+    font-family: var(--ui-font);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+
+  .diff-split-col-label {
+    padding: 6px 12px;
+  }
+
+  .diff-split-col-label:first-child {
+    border-right: 1px solid var(--line);
+  }
+
+  .diff-split-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    border-left: 2px solid transparent;
+  }
+
+  .diff-split-row.hunk-active {
+    border-left-color: var(--accent);
+  }
+
+  .diff-split-cell {
+    display: flex;
+    align-items: stretch;
+    padding: 0 8px 0 6px;
+    gap: 6px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .diff-split-left {
+    border-right: 1px solid var(--line);
+  }
+
+  .diff-empty {
+    background: var(--list);
+  }
+
+  .diff-collapse-row {
+    appearance: none;
+    width: 100%;
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    background: var(--list);
+    color: var(--muted);
+    font-family: var(--ui-font);
+    font-size: 12px;
+    padding: 6px 12px;
+    text-align: center;
+    cursor: pointer;
+  }
+
+  .diff-collapse-row:hover {
+    background: var(--selected);
+    color: var(--text);
+  }
+
+  .diff-word-add {
+    background: var(--diff-add-word);
+    border-radius: 2px;
+  }
+
+  .diff-word-del {
+    background: var(--diff-del-word);
+    border-radius: 2px;
+  }
+
+  .diff-line {
+    display: flex;
+    align-items: stretch;
+    padding: 0 12px 0 8px;
+    gap: 8px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    border-left: 2px solid transparent;
+  }
+
+  .diff-add {
+    background: var(--diff-add);
+  }
+
+  .diff-del {
+    background: var(--diff-del);
+  }
+
+  .diff-line.hunk-active {
+    border-left-color: var(--accent);
+  }
+
+  .diff-line.diff-selected {
+    background: var(--selected);
+  }
+
+  .diff-lineno {
+    width: 36px;
+    flex-shrink: 0;
+    text-align: right;
+    color: var(--muted);
+    user-select: none;
+    font-size: 12px;
+  }
+
+  .diff-sign {
+    width: 12px;
+    flex-shrink: 0;
+    text-align: center;
+    user-select: none;
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .diff-text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* Review comments panel */
+  .comments-panel {
+    max-width: var(--doc-max-width, 72ch);
+    margin: 32px auto 0;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .comments-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .comments-title {
+    font-family: var(--ui-font);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .comments-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .comment-composer,
+  .comment-card {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .comment-card.resolved {
+    opacity: 0.6;
+  }
+
+  .comment-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .comment-meta {
+    font-family: var(--ui-font);
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .comment-tag {
+    font-size: 11px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 0 4px;
+    color: var(--muted);
+  }
+
+  .comment-card-actions,
+  .composer-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .comment-quote {
+    margin: 0;
+    padding: 4px 12px;
+    border-left: 2px solid var(--line);
+    font-family: var(--mono-font);
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--muted);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .comment-body {
+    margin: 0;
+    font-family: var(--ui-font);
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .comment-input {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    font-family: var(--ui-font);
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text);
+    background: var(--reader);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 8px 12px;
+  }
+
+  .comments-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+</style>
