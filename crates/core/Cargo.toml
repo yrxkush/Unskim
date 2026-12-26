@@ -10,7 +10,9 @@ name = "md_core"
 [dependencies]
 ammonia = "4.2"
 base64 = "0.23"
+blake3 = "1.8"
 comrak = { version = "1.4", default-features = false }
+notify = "9"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 url = "2.5"

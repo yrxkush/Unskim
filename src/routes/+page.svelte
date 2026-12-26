@@ -1,7 +1,13 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
-  import type { RenderedDocument } from "$lib/types";
+  import type {
+    FileEventPayload,
+    PendingStartup,
+    ReloadResult,
+    RenderedDocument,
+  } from "$lib/types";
 
   const MIN_FONT_SIZE = 13;
   const MAX_FONT_SIZE = 24;
@@ -12,7 +18,9 @@
 
   let doc = $state<RenderedDocument | null>(null);
   let errorMsg = $state<string | null>(null);
+  let fileMissing = $state(false);
   let loading = $state(false);
+  let dragActive = $state(false);
   let devMode = $state(false);
   let fontSize = $state(DEFAULT_FONT_SIZE);
 
@@ -33,13 +41,57 @@
       }
     }
 
-    void invoke<boolean>("is_dev_mode")
-      .then((flag) => {
-        devMode = flag;
-      })
-      .catch(() => {
+    const unlisteners: UnlistenFn[] = [];
+    let disposed = false;
+
+    void (async () => {
+      try {
+        devMode = await invoke<boolean>("is_dev_mode");
+      } catch {
         devMode = false;
-      });
+      }
+
+      // Attach listeners before draining cold-start queue so no warm event can slip through.
+      const listeners = await Promise.all([
+        listen<FileEventPayload>("file-opened", (event) => {
+          void openByFileId(event.payload.fileId);
+        }),
+        listen<string>("open-error", (event) => {
+          errorMsg = event.payload;
+        }),
+        listen<FileEventPayload>("file-changed", (event) => {
+          if (doc && doc.fileId === event.payload.fileId) {
+            void reloadFile(event.payload.fileId, true);
+          }
+        }),
+        listen<boolean>("drag-state", (event) => {
+          dragActive = event.payload;
+        }),
+      ]);
+
+      if (disposed) {
+        for (const unlisten of listeners) unlisten();
+        return;
+      }
+      unlisteners.push(...listeners);
+
+      try {
+        const startup = await invoke<PendingStartup>("take_pending_opens");
+        if (startup.errors.length > 0) {
+          errorMsg = startup.errors[startup.errors.length - 1];
+        }
+        if (startup.fileIds.length > 0) {
+          await openByFileId(startup.fileIds[startup.fileIds.length - 1]);
+        }
+      } catch (err) {
+        errorMsg = String(err);
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      for (const unlisten of unlisteners) unlisten();
+    };
   });
 
   function clampFontSize(size: number): number {
@@ -57,49 +109,71 @@
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   }
 
-  async function applyDocument(next: RenderedDocument): Promise<void> {
+  async function applyDocument(
+    next: RenderedDocument,
+    preserveScroll: boolean,
+  ): Promise<void> {
+    const savedScroll = preserveScroll ? window.scrollY : 0;
+
     doc = next;
     errorMsg = null;
+    fileMissing = false;
     linkError = null;
     pendingUrl = null;
     const token = ++renderToken;
 
     await tick();
     if (token !== renderToken || next.mode !== "markdown" || !docArticleEl) {
+      if (preserveScroll) restoreScroll(savedScroll);
       return;
     }
 
     const container = docArticleEl;
     const isStale = () => token !== renderToken;
 
-    // Hydrate validated local images as data: URIs (never raw paths or remote URLs).
+    const tasks: Promise<void>[] = [];
+
     if (next.localImages.length > 0) {
-      void hydrateLocalImages(container, next.fileId, isStale);
+      tasks.push(hydrateLocalImages(container, next.fileId, isStale));
     }
 
-    // Lazy-load syntax highlighting only when the document contains code blocks.
     if (next.hasCodeBlocks) {
-      try {
-        const { highlightCodeBlocks } = await import("$lib/highlight");
-        if (!isStale()) {
-          highlightCodeBlocks(container);
-        }
-      } catch {
-        // Leave code blocks readable in plain monospace if highlighting fails.
-      }
+      tasks.push(
+        import("$lib/highlight")
+          .then(({ highlightCodeBlocks }) => {
+            if (!isStale()) highlightCodeBlocks(container);
+          })
+          .catch(() => {
+            // Keep code blocks readable in plain monospace.
+          }),
+      );
     }
 
-    // Lazy-load Mermaid (securityLevel: "strict") only when a mermaid block exists.
     if (next.hasMermaid) {
-      try {
-        const { renderMermaidBlocks } = await import("$lib/mermaid");
-        if (!isStale()) {
-          await renderMermaidBlocks(container, isStale);
-        }
-      } catch {
-        // Leave escaped diagram source readable if Mermaid fails to load.
-      }
+      tasks.push(
+        import("$lib/mermaid")
+          .then(({ renderMermaidBlocks }) =>
+            !isStale() ? renderMermaidBlocks(container, isStale) : undefined,
+          )
+          .catch(() => {
+            // Keep escaped diagram source readable.
+          }),
+      );
     }
+
+    if (preserveScroll) {
+      restoreScroll(savedScroll);
+      await Promise.all(tasks);
+      if (!isStale()) restoreScroll(savedScroll);
+    }
+  }
+
+  function restoreScroll(targetY: number): void {
+    const maxScroll = Math.max(
+      0,
+      document.documentElement.scrollHeight - window.innerHeight,
+    );
+    window.scrollTo({ top: Math.min(targetY, maxScroll), behavior: "instant" });
   }
 
   async function hydrateLocalImages(
@@ -144,6 +218,37 @@
     }
   }
 
+  async function openByFileId(fileId: number): Promise<void> {
+    loading = true;
+    errorMsg = null;
+    try {
+      const next = await invoke<RenderedDocument>("get_document", { fileId });
+      await applyDocument(next, false);
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function reloadFile(
+    fileId: number,
+    preserveScroll: boolean,
+  ): Promise<void> {
+    try {
+      const result = await invoke<ReloadResult>("reload_document", { fileId });
+      if (result.status === "missing") {
+        fileMissing = true;
+      } else if (result.status === "updated") {
+        await applyDocument(result.document, preserveScroll);
+      } else if (result.status === "unchanged" && fileMissing) {
+        fileMissing = false;
+      }
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
   async function openFile(): Promise<void> {
     if (loading) return;
     loading = true;
@@ -153,7 +258,7 @@
         "pick_and_open_markdown",
       );
       if (picked) {
-        await applyDocument(picked);
+        await applyDocument(picked, false);
       }
     } catch (err) {
       errorMsg = String(err);
@@ -168,7 +273,7 @@
     errorMsg = null;
     try {
       const fixture = await invoke<RenderedDocument>("open_security_fixture");
-      await applyDocument(fixture);
+      await applyDocument(fixture, false);
     } catch (err) {
       errorMsg = String(err);
     } finally {
@@ -253,6 +358,11 @@
         void openFile();
         return;
       }
+      if (key.toLowerCase() === "r" && !event.shiftKey && doc) {
+        event.preventDefault();
+        void reloadFile(doc.fileId, true);
+        return;
+      }
     }
 
     if (isEditableTarget(event.target)) {
@@ -264,11 +374,13 @@
 <svelte:window onkeydown={handleKeydown} />
 
 <div class="shell">
-  <header class="toolbar">
-    <div class="toolbar-left">
-      <span class="doc-title">{doc ? doc.fileName : "Unskim"}</span>
+  <header class="toolbar" data-tauri-drag-region>
+    <div class="toolbar-left" data-tauri-drag-region>
+      <span class="doc-title" data-tauri-drag-region>
+        {doc ? doc.fileName : "Unskim"}
+      </span>
       {#if doc}
-        <span class="meta">{formatBytes(doc.byteLen)}</span>
+        <span class="meta" data-tauri-drag-region>{formatBytes(doc.byteLen)}</span>
         {#if doc.mode === "plainText"}
           <span class="meta-badge">Plain text (&gt; 2 MB)</span>
         {/if}
@@ -354,9 +466,18 @@
       </div>
     {/if}
 
+    {#if fileMissing && doc}
+      <div class="banner banner-warning" role="status">
+        <span>File moved or deleted. Open it again or drop a Markdown file here.</span>
+        <button type="button" class="tool-btn" onclick={openFile}>
+          Open file&hellip;
+        </button>
+      </div>
+    {/if}
+
     {#if !doc}
-      <section class="empty-state" aria-label="No file open">
-        <p class="empty-heading">Open a Markdown file to read it safely.</p>
+      <section class="empty-state glass-sheet" aria-label="No file open">
+        <p class="empty-heading">Open or drop a Markdown file to read it safely.</p>
         <div class="empty-actions">
           <button
             type="button"
@@ -378,13 +499,13 @@
           {/if}
         </div>
         <p class="empty-hint">
-          <kbd>&#8984;O</kbd> open &middot; <kbd>&#8984;=</kbd> /
-          <kbd>&#8984;&minus;</kbd> / <kbd>&#8984;0</kbd> text size
+          <kbd>&#8984;O</kbd> open &middot; <kbd>&#8984;R</kbd> reload &middot;
+          <kbd>&#8984;=</kbd> / <kbd>&#8984;&minus;</kbd> / <kbd>&#8984;0</kbd> text size
         </p>
       </section>
     {:else if doc.mode === "plainText"}
       <section
-        class="plain-view"
+        class="plain-view glass-sheet"
         style="--doc-font-size: {fontSize}px"
         aria-label="Plain text document"
       >
@@ -394,7 +515,7 @@
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
       <article
-        class="doc-body"
+        class="doc-body glass-sheet"
         style="--doc-font-size: {fontSize}px"
         bind:this={docArticleEl}
         onclick={handleDocumentClick}
@@ -407,6 +528,15 @@
     {/if}
   </main>
 </div>
+
+{#if dragActive}
+  <div class="drop-overlay" aria-live="polite">
+    <div class="drop-card">
+      <p class="drop-title">Drop Markdown file to open</p>
+      <p class="drop-hint">.md, .markdown, or .mdx</p>
+    </div>
+  </div>
+{/if}
 
 {#if pendingUrl !== null}
   <div
@@ -453,20 +583,35 @@
 
 <style>
   :root {
+    /* Core semantic tokens */
     --bg: #ffffff;
     --sidebar: #f3f4f6;
     --text: #1c1e21;
-    --muted: #5f6670;
+    --muted: #525963;
     --accent: #2456c8;
-    --added: #e3f4e5;
-    --removed: #fbe5e5;
-    --border: #e0e3e7;
-    --code-bg: #f6f7f9;
-    --syn-keyword: #8a2be2;
+    --added: rgba(227, 244, 229, 0.78);
+    --removed: rgba(251, 229, 229, 0.78);
+
+    /* Dynamic glass morphism surfaces layered over native macOS Liquid Glass */
+    --glass-canvas: rgba(248, 250, 252, 0.24);
+    --glass-toolbar: rgba(248, 249, 252, 0.44);
+    --glass-sheet: rgba(255, 255, 255, 0.54);
+    --glass-control: rgba(255, 255, 255, 0.52);
+    --glass-control-hover: rgba(255, 255, 255, 0.74);
+    --glass-surface: rgba(243, 245, 249, 0.58);
+    --glass-modal: rgba(252, 253, 255, 0.76);
+    --glass-border: rgba(28, 30, 33, 0.11);
+    --glass-highlight: rgba(255, 255, 255, 0.72);
+    --glass-shadow: 0 8px 32px rgba(15, 23, 42, 0.08);
+    --warning-bg: rgba(255, 244, 214, 0.72);
+    --backdrop-scrim: rgba(15, 23, 42, 0.22);
+
+    --syn-keyword: #7c2ae8;
     --syn-string: #1a6f3a;
-    --syn-comment: #6a737d;
+    --syn-comment: #5c6570;
     --syn-number: #9c4a00;
     --syn-title: #1e4ea8;
+
     --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
     --doc-font: Charter, ui-serif, Georgia, serif;
     --mono-font: ui-monospace, Menlo, monospace;
@@ -476,18 +621,42 @@
     :root {
       --bg: #1b1d21;
       --sidebar: #23262b;
-      --text: #e6e7e9;
-      --muted: #a0a6af;
+      --text: #eef0f3;
+      --muted: #b0b6c0;
       --accent: #8ab0ff;
-      --added: #1f3a27;
-      --removed: #44262a;
-      --border: #32363e;
-      --code-bg: #23262b;
+      --added: rgba(31, 58, 39, 0.72);
+      --removed: rgba(68, 38, 42, 0.74);
+
+      --glass-canvas: rgba(18, 20, 26, 0.26);
+      --glass-toolbar: rgba(26, 29, 36, 0.44);
+      --glass-sheet: rgba(25, 28, 34, 0.54);
+      --glass-control: rgba(255, 255, 255, 0.08);
+      --glass-control-hover: rgba(255, 255, 255, 0.15);
+      --glass-surface: rgba(255, 255, 255, 0.06);
+      --glass-modal: rgba(28, 31, 38, 0.78);
+      --glass-border: rgba(255, 255, 255, 0.13);
+      --glass-highlight: rgba(255, 255, 255, 0.14);
+      --glass-shadow: 0 12px 36px rgba(0, 0, 0, 0.32);
+      --warning-bg: rgba(94, 68, 20, 0.62);
+      --backdrop-scrim: rgba(0, 0, 0, 0.42);
+
       --syn-keyword: #c792ea;
       --syn-string: #a3be8c;
-      --syn-comment: #858d99;
+      --syn-comment: #959da8;
       --syn-number: #e5a972;
       --syn-title: #8ab0ff;
+    }
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    :root {
+      --glass-canvas: var(--bg);
+      --glass-toolbar: var(--sidebar);
+      --glass-sheet: var(--bg);
+      --glass-control: var(--bg);
+      --glass-control-hover: var(--sidebar);
+      --glass-surface: var(--sidebar);
+      --glass-modal: var(--bg);
     }
   }
 
@@ -501,7 +670,7 @@
   :global(body) {
     margin: 0;
     padding: 0;
-    background: var(--bg);
+    background: transparent;
     color: var(--text);
     font-family: var(--ui-font);
     font-size: 13px;
@@ -527,7 +696,7 @@
     min-height: 100vh;
     display: flex;
     flex-direction: column;
-    background: var(--bg);
+    background: var(--glass-canvas);
     color: var(--text);
   }
 
@@ -539,10 +708,14 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    min-height: 40px;
-    padding: 6px 14px;
-    background: var(--sidebar);
-    border-bottom: 1px solid var(--border);
+    min-height: 46px;
+    /* Room for native macOS overlay traffic lights */
+    padding: 8px 14px 8px 80px;
+    background: var(--glass-toolbar);
+    backdrop-filter: blur(28px) saturate(190%);
+    -webkit-backdrop-filter: blur(28px) saturate(190%);
+    border-bottom: 1px solid var(--glass-border);
+    box-shadow: inset 0 1px 0 var(--glass-highlight);
   }
 
   .toolbar-left,
@@ -572,29 +745,36 @@
 
   .meta-badge {
     color: var(--muted);
-    border: 1px solid var(--border);
-    background: var(--bg);
-    padding: 1px 6px;
-    border-radius: 4px;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-control);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    padding: 2px 7px;
+    border-radius: 999px;
     font-size: 11px;
     white-space: nowrap;
   }
 
   .tool-btn {
     appearance: none;
-    background: var(--bg);
+    background: var(--glass-control);
     color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 4px 10px;
+    border: 1px solid var(--glass-border);
+    border-radius: 999px;
+    padding: 4px 11px;
     font-family: var(--ui-font);
     font-size: 13px;
     line-height: 1.25;
     cursor: pointer;
     white-space: nowrap;
+    backdrop-filter: blur(16px) saturate(160%);
+    -webkit-backdrop-filter: blur(16px) saturate(160%);
+    box-shadow: inset 0 1px 0 var(--glass-highlight);
+    transition: background 120ms ease, border-color 120ms ease;
   }
 
   .tool-btn:hover:not(:disabled) {
+    background: var(--glass-control-hover);
     border-color: var(--muted);
   }
 
@@ -604,32 +784,46 @@
   }
 
   .tool-btn-primary {
-    border-color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 55%, var(--glass-border));
     color: var(--accent);
     font-weight: 500;
   }
 
   .font-controls {
-    gap: 2px;
+    gap: 3px;
   }
 
   .font-readout {
-    min-width: 46px;
+    min-width: 48px;
     text-align: center;
     color: var(--muted);
   }
 
   .canvas {
     flex: 1;
-    padding: 28px 24px 64px;
+    padding: 24px 24px 64px;
+  }
+
+  .glass-sheet {
+    background: var(--glass-sheet);
+    backdrop-filter: blur(22px) saturate(150%);
+    -webkit-backdrop-filter: blur(22px) saturate(150%);
+    border: 1px solid var(--glass-border);
+    border-radius: 14px;
+    box-shadow:
+      inset 0 1px 0 var(--glass-highlight),
+      var(--glass-shadow);
   }
 
   .banner {
-    max-width: 72ch;
-    margin: 0 auto 20px;
-    padding: 10px 12px;
-    border: 1px solid var(--border);
-    border-radius: 4px;
+    max-width: 78ch;
+    margin: 0 auto 18px;
+    padding: 10px 14px;
+    border: 1px solid var(--glass-border);
+    border-radius: 12px;
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+    box-shadow: inset 0 1px 0 var(--glass-highlight);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -642,9 +836,15 @@
     color: var(--text);
   }
 
+  .banner-warning {
+    background: var(--warning-bg);
+    color: var(--text);
+  }
+
   .empty-state {
     max-width: 44ch;
-    margin: 18vh auto 0;
+    margin: 16vh auto 0;
+    padding: 32px 28px;
     text-align: center;
   }
 
@@ -652,12 +852,13 @@
     font-family: var(--doc-font);
     font-size: 19px;
     line-height: 1.45;
-    margin: 0 0 18px;
+    margin: 0 0 20px;
   }
 
   .empty-actions {
     display: flex;
     justify-content: center;
+    flex-wrap: wrap;
     gap: 10px;
     margin-bottom: 18px;
   }
@@ -671,23 +872,24 @@
   kbd {
     font-family: var(--mono-font);
     font-size: 11px;
-    padding: 1px 4px;
-    border: 1px solid var(--border);
-    border-radius: 3px;
-    background: var(--sidebar);
+    padding: 1px 5px;
+    border: 1px solid var(--glass-border);
+    border-radius: 4px;
+    background: var(--glass-surface);
   }
 
   .plain-view {
-    max-width: 88ch;
+    max-width: 92ch;
     margin: 0 auto;
+    padding: 20px;
   }
 
   .plain-text {
     margin: 0;
     padding: 16px;
-    background: var(--code-bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
+    background: var(--glass-surface);
+    border: 1px solid var(--glass-border);
+    border-radius: 10px;
     font-family: var(--mono-font);
     font-size: calc(var(--doc-font-size) * 0.82);
     line-height: 1.5;
@@ -696,8 +898,9 @@
   }
 
   .doc-body {
-    max-width: 72ch;
+    max-width: 78ch;
     margin: 0 auto;
+    padding: 34px 40px 42px;
     font-family: var(--doc-font);
     font-size: var(--doc-font-size);
     line-height: 1.6;
@@ -719,9 +922,9 @@
 
   .doc-body :global(h1) {
     font-size: 1.75em;
-    margin-top: 0.25em;
+    margin-top: 0.1em;
     padding-bottom: 0.25em;
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid var(--glass-border);
   }
 
   .doc-body :global(h2) {
@@ -749,56 +952,73 @@
 
   .doc-body :global(blockquote) {
     margin-left: 0;
-    padding-left: 1em;
-    border-left: 3px solid var(--border);
+    padding: 4px 0 4px 1em;
+    border-left: 3px solid var(--glass-border);
     color: var(--muted);
   }
 
   .doc-body :global(code) {
     font-family: var(--mono-font);
     font-size: 0.85em;
-    background: var(--code-bg);
-    padding: 0.1em 0.35em;
-    border-radius: 3px;
+    background: var(--glass-surface);
+    border: 1px solid var(--glass-border);
+    padding: 0.08em 0.35em;
+    border-radius: 5px;
   }
 
   .doc-body :global(pre) {
-    background: var(--code-bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 12px 14px;
+    background: var(--glass-surface);
+    border: 1px solid var(--glass-border);
+    border-radius: 10px;
+    padding: 13px 15px;
     overflow-x: auto;
     line-height: 1.45;
+    box-shadow: inset 0 1px 0 var(--glass-highlight);
   }
 
   .doc-body :global(pre code) {
     background: transparent;
+    border: 0;
     padding: 0;
     font-size: 0.84em;
   }
 
   .doc-body :global(table) {
     width: 100%;
-    border-collapse: collapse;
+    border-collapse: separate;
+    border-spacing: 0;
     font-family: var(--ui-font);
     font-size: 0.86em;
+    border: 1px solid var(--glass-border);
+    border-radius: 10px;
+    overflow: hidden;
   }
 
   .doc-body :global(th),
   .doc-body :global(td) {
     text-align: left;
-    padding: 6px 10px;
-    border: 1px solid var(--border);
+    padding: 7px 11px;
+    border-bottom: 1px solid var(--glass-border);
+    border-right: 1px solid var(--glass-border);
+  }
+
+  .doc-body :global(th:last-child),
+  .doc-body :global(td:last-child) {
+    border-right: 0;
+  }
+
+  .doc-body :global(tr:last-child td) {
+    border-bottom: 0;
   }
 
   .doc-body :global(th) {
-    background: var(--sidebar);
+    background: var(--glass-surface);
     font-weight: 600;
   }
 
   .doc-body :global(hr) {
     border: 0;
-    border-top: 1px solid var(--border);
+    border-top: 1px solid var(--glass-border);
     margin: 1.75em 0;
   }
 
@@ -812,8 +1032,8 @@
     max-width: 100%;
     height: auto;
     margin: 1em 0;
-    border: 1px solid var(--border);
-    border-radius: 4px;
+    border: 1px solid var(--glass-border);
+    border-radius: 10px;
   }
 
   .doc-body :global(.local-image-slot),
@@ -825,18 +1045,18 @@
 
   .doc-body :global(.diagram-block) {
     margin: 1em 0;
-    padding: 12px;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    background: var(--bg);
+    padding: 14px;
+    border: 1px solid var(--glass-border);
+    border-radius: 10px;
+    background: var(--glass-surface);
     overflow-x: auto;
   }
 
   .doc-body :global(.diagram-error) {
     margin: 1em 0;
     padding: 10px 12px;
-    border: 1px solid var(--border);
-    border-radius: 4px;
+    border: 1px solid var(--glass-border);
+    border-radius: 10px;
     background: var(--removed);
   }
 
@@ -850,7 +1070,6 @@
     margin: 0;
   }
 
-  /* Minimal highlight.js token styling using app tokens */
   .doc-body :global(.hljs-keyword),
   .doc-body :global(.hljs-selector-tag),
   .doc-body :global(.hljs-literal) {
@@ -889,6 +1108,43 @@
     background: var(--removed);
   }
 
+  .drop-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: var(--backdrop-scrim);
+    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    pointer-events: none;
+  }
+
+  .drop-card {
+    padding: 28px 36px;
+    border-radius: 16px;
+    border: 1.5px dashed var(--accent);
+    background: var(--glass-modal);
+    box-shadow:
+      inset 0 1px 0 var(--glass-highlight),
+      var(--glass-shadow);
+    text-align: center;
+  }
+
+  .drop-title {
+    margin: 0 0 6px;
+    font-size: 16px;
+    font-weight: 600;
+  }
+
+  .drop-hint {
+    margin: 0;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
   .modal-backdrop {
     position: fixed;
     inset: 0;
@@ -897,17 +1153,24 @@
     align-items: center;
     justify-content: center;
     padding: 20px;
-    background: rgba(0, 0, 0, 0.35);
+    background: var(--backdrop-scrim);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
   }
 
   .modal {
     width: 100%;
     max-width: 520px;
-    background: var(--bg);
+    background: var(--glass-modal);
     color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 18px 20px;
+    backdrop-filter: blur(32px) saturate(185%);
+    -webkit-backdrop-filter: blur(32px) saturate(185%);
+    border: 1px solid var(--glass-border);
+    border-radius: 16px;
+    box-shadow:
+      inset 0 1px 0 var(--glass-highlight),
+      var(--glass-shadow);
+    padding: 20px 22px;
   }
 
   .modal-title {
@@ -924,10 +1187,10 @@
 
   .modal-url {
     display: block;
-    padding: 10px;
-    background: var(--code-bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
+    padding: 10px 12px;
+    background: var(--glass-surface);
+    border: 1px solid var(--glass-border);
+    border-radius: 10px;
     font-family: var(--mono-font);
     font-size: 12px;
     line-height: 1.45;
@@ -940,7 +1203,7 @@
     margin: 0 0 12px;
     padding: 8px 10px;
     background: var(--removed);
-    border-radius: 4px;
+    border-radius: 8px;
     font-size: 12px;
   }
 
@@ -953,10 +1216,15 @@
   @media (max-width: 720px) {
     .toolbar {
       flex-wrap: wrap;
+      padding-left: 76px;
     }
 
     .canvas {
-      padding: 20px 16px 48px;
+      padding: 16px 14px 48px;
+    }
+
+    .doc-body {
+      padding: 22px 20px 30px;
     }
   }
 </style>

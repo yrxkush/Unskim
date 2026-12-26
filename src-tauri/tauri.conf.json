@@ -13,8 +13,18 @@
     "windows": [
       {
         "title": "Unskim",
-        "width": 800,
-        "height": 600
+        "width": 980,
+        "height": 720,
+        "minWidth": 480,
+        "minHeight": 360,
+        "transparent": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "windowEffects": {
+          "effects": ["liquidGlassRegular", "underWindowBackground"],
+          "state": "followsWindowActiveState",
+          "interactive": true
+        }
       }
     ],
     "security": {
@@ -25,6 +35,13 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "fileAssociations": [
+      {
+        "ext": ["md", "markdown", "mdx"],
+        "name": "Markdown",
+        "role": "Viewer"
+      }
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

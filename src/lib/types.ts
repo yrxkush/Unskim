@@ -25,3 +25,17 @@ export interface RenderedDocument {
   localImages: LocalImageRef[];
   blockedRemoteImages: number;
 }
+
+export interface PendingStartup {
+  fileIds: number[];
+  errors: string[];
+}
+
+export interface FileEventPayload {
+  fileId: number;
+}
+
+export type ReloadResult =
+  | { status: "unchanged" }
+  | { status: "missing" }
+  | { status: "updated"; document: RenderedDocument };

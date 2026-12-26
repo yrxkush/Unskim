@@ -32,6 +32,9 @@ pub enum CoreError {
     #[error("link blocked: {0}")]
     BlockedUrl(&'static str),
 
+    #[error("failed to watch folder: {0}")]
+    Watch(String),
+
     #[error("failed to read file: {0}")]
     Io(#[from] std::io::Error),
 }
