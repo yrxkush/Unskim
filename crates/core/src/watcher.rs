@@ -13,6 +13,18 @@ use crate::registry::is_markdown_path;
 /// Default debounce interval per canonical path (300 ms).
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(300);
 
+/// Prefix used for atomic editor save temp files so watchers ignore only temp files,
+/// never the target Markdown file itself.
+pub const EDITOR_TEMP_PREFIX: &str = ".md-edit-tmp-";
+
+/// Returns true if `path`'s file name is an atomic-save temp file created by the editor.
+pub fn is_editor_temp_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with(EDITOR_TEMP_PREFIX))
+        .unwrap_or(false)
+}
+
 enum ControlMsg {
     SetTarget {
         target_path: PathBuf,
@@ -90,6 +102,9 @@ impl SingleFileWatcher {
                             };
                             let target_name = target.file_name();
                             for raw_path in paths {
+                                if is_editor_temp_path(&raw_path) {
+                                    continue;
+                                }
                                 let matches_exact = &raw_path == target;
                                 if matches_exact {
                                     pending.insert(target.clone(), Instant::now() + debounce);
@@ -260,7 +275,7 @@ impl ProjectWatcher {
                         }
                         Some(ProjectControlMsg::FsEvent(paths)) => {
                             for raw_path in paths {
-                                if !is_markdown_path(&raw_path) {
+                                if is_editor_temp_path(&raw_path) || !is_markdown_path(&raw_path) {
                                     continue;
                                 }
                                 // Skip ignored build/dependency directories before hitting disk with canonicalize().

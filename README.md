@@ -2,7 +2,7 @@
 
 A quiet macOS desktop inbox for Markdown files written by coding agents.
 
-Pick your project folders once. Files stay right where they are — Unskim never writes, moves, or deletes anything inside a watched folder — and new or changed Markdown shows up in one keyboard-driven inbox with line-by-line diffs since your last read.
+Pick your project folders once. Files stay right where they are — Unskim never writes, moves, or deletes anything inside a watched folder unless you explicitly press Save or confirm Restore — and new or changed Markdown shows up in one keyboard-driven inbox with line-by-line diffs since your last read.
 
 ## Demo
 
@@ -68,7 +68,7 @@ Quick 2-minute walkthrough:
 ## Security & privacy
 
 - **Local only:** no network calls, accounts, or telemetry.
-- **Read-only folders:** watched folders are never modified; metadata, snapshots, comments, and the FTS5 index live in `~/Library/Application Support/dev.yrxkush.reader/index.db`.
+- **Explicit-only writes:** watched folders are only written when you press Save or confirm Restore (atomic write, symlink rejection, hash conflict check, and backup in local history when enabled); metadata, snapshots, version history, comments, and the FTS5 index live in `~/Library/Application Support/dev.yrxkush.reader/`.
 - **Untrusted Markdown:** parsed with `comrak` (`unsafe = false`) and sanitized with `ammonia` strict allowlists; remote images are blocked; local raster images are canonicalized and confined to the project root (symlinks included, SVGs rejected); Mermaid runs in `securityLevel: "strict"`; external links require confirmation and allow only `http`, `https`, and `mailto`.
 - **Strict CSP & IPC:** release CSP blocks inline/remote scripts; UI has no `fs` or `shell` plugin access and passes opaque IDs rather than filesystem paths.
 

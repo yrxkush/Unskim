@@ -35,6 +35,12 @@ pub enum CoreError {
     #[error("failed to watch folder: {0}")]
     Watch(String),
 
+    #[error("file is read-only: {0}")]
+    ReadOnly(&'static str),
+
+    #[error("history error: {0}")]
+    History(String),
+
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
 

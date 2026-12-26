@@ -2,12 +2,14 @@ pub mod comments;
 pub mod db;
 pub mod diff;
 pub mod error;
+pub mod history;
 pub mod images;
 pub mod indexer;
 pub mod links;
 pub mod registry;
 pub mod render;
 pub mod watcher;
+pub mod writer;
 
 pub use comments::{
     CommentRow, CommentStatus, QuoteAnchor, find_quote_anchor, format_comments_for_agent,

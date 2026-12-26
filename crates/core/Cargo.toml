@@ -12,6 +12,7 @@ ammonia = "4.2"
 base64 = "0.23"
 blake3 = "1.8"
 comrak = { version = "1.4", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 ignore = "0.4"
 notify = "9"
 rusqlite = { version = "0.44", features = ["bundled"] }

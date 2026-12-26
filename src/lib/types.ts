@@ -155,6 +155,90 @@ export interface DemoState {
   fileId: number | null;
 }
 
+export type VersionSource = "app" | "outside";
+
+export interface VersionMeta {
+  id: number;
+  filePath: string;
+  versionNumber: number;
+  hash: string;
+  byteLen: number;
+  source: VersionSource;
+  createdAt: number;
+  pinnedReviewed: boolean;
+  addedLines: number;
+  removedLines: number;
+  isCurrent: boolean;
+}
+
+export interface HistoryStatus {
+  enabled: boolean;
+  healthy: boolean;
+  errorMessage: string | null;
+  totalVersions: number;
+  totalBytes: number;
+}
+
+export interface FileHistoryPayload {
+  versions: VersionMeta[];
+  fileMissing: boolean;
+  historyHealthy: boolean;
+  historyEnabled: boolean;
+  errorMessage: string | null;
+  likelyRenamed: boolean;
+}
+
+export type LineEnding = "lf" | "crlf";
+
+export interface EditableSource {
+  content: string;
+  hash: string;
+  lineEnding: LineEnding;
+  trailingNewline: boolean;
+  byteLen: number;
+  readOnly: boolean;
+  readOnlyReason: string | null;
+}
+
+export type SaveFileResponse =
+  | { status: "saved"; newHash: string; byteLen: number; backupStored: boolean }
+  | { status: "conflict"; diskHash: string; diskContent: string | null };
+
+export interface CompareLineCell {
+  lineNo: number | null;
+  kind: DiffLineKind;
+  text: string;
+  spans: InlineSpan[];
+  introducedByVersionId: number | null;
+  hunkIndex: number | null;
+}
+
+export interface CompareCardData {
+  version: VersionMeta;
+  colorSlot: 0 | 1 | 2 | 3 | 4;
+  baseVersionId: number | null;
+  addedLines: number;
+  removedLines: number;
+  hunkCount: number;
+  totalRows: number;
+  loadedOffset: number;
+  rows: CompareLineCell[];
+  hasMore: boolean;
+}
+
+export interface ComparePayload {
+  fileId: number;
+  fileName: string;
+  fileMissing: boolean;
+  diskHash: string | null;
+  cards: CompareCardData[];
+}
+
+export type RestoreResult =
+  | { status: "restored"; newHash: string; byteLen: number; backupStored: boolean }
+  | { status: "conflict"; diskHash: string; diskContent: string | null }
+  | { status: "needsConfirmRecreate" };
+
 export interface AppSettings {
   sidebarWidth: number;
   fontSize: number;
