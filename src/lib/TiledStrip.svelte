@@ -35,7 +35,7 @@
 </script>
 
 <script lang="ts" generics="T, Id extends string | number">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import type { Snippet } from "svelte";
 
   interface Props {
@@ -101,6 +101,7 @@
 
   let resizeState = $state<{
     key: string;
+    pointerId: number;
     side: "left" | "right";
     startX: number;
     startWidth: number;
@@ -111,6 +112,8 @@
     key: string;
     pointerId: number;
   } | null>(null);
+
+  let dragCaptureCleanup: (() => void) | null = null;
 
   const cardEls = new Map<string, HTMLElement>();
   const scrollBodyEls = new Map<string, HTMLElement>();
@@ -149,6 +152,7 @@
       const isDragging = dragState?.key === key;
       const width = getWidthForKey(key);
       const accent = getAccent?.(item) ?? null;
+      const resizeLabel = getMinimizedLabel?.(item) ?? "card";
       const canReorder = !hasActiveMaximize && items.length >= 2;
       return {
         item,
@@ -163,6 +167,7 @@
         isDragging,
         width,
         accent,
+        resizeLabel,
         canReorder,
       };
     }),
@@ -270,12 +275,15 @@
 
   function applySameWidth(next: boolean): void {
     if (next) {
-      const targetKey =
-        activeId !== null
-          ? toKey(activeId)
-          : items.length > 0
-            ? toKey(getId(items[0]))
-            : null;
+      const activeKey = activeId !== null ? toKey(activeId) : null;
+      const hasActiveInItems =
+        activeKey !== null &&
+        items.some((item) => toKey(getId(item)) === activeKey);
+      const targetKey = hasActiveInItems
+        ? activeKey
+        : items.length > 0
+          ? toKey(getId(items[0]))
+          : null;
       const targetWidth =
         targetKey !== null ? getWidthForKey(targetKey) : resolvedSharedWidth;
       storedSharedWidth = clampWidth(targetWidth);
@@ -431,6 +439,13 @@
     };
   }
 
+  function clearDragCaptureListener(): void {
+    if (dragCaptureCleanup) {
+      dragCaptureCleanup();
+      dragCaptureCleanup = null;
+    }
+  }
+
   function startDragReorder(id: Id, key: string, event: PointerEvent): void {
     if (event.button !== 0 || hasActiveMaximize || items.length < 2) {
       return;
@@ -438,9 +453,21 @@
     event.preventDefault();
     event.stopPropagation();
     const handle = event.currentTarget as HTMLElement;
-    handle.setPointerCapture(event.pointerId);
+    clearDragCaptureListener();
+    const pointerId = event.pointerId;
+    handle.setPointerCapture(pointerId);
+    const onLostCapture = (lostEvent: PointerEvent) => {
+      if (dragState && lostEvent.pointerId === dragState.pointerId) {
+        dragState = null;
+      }
+      clearDragCaptureListener();
+    };
+    handle.addEventListener("lostpointercapture", onLostCapture);
+    dragCaptureCleanup = () => {
+      handle.removeEventListener("lostpointercapture", onLostCapture);
+    };
     onFocusItem?.(id);
-    dragState = { id, key, pointerId: event.pointerId };
+    dragState = { id, key, pointerId };
   }
 
   function moveDragReorder(event: PointerEvent): void {
@@ -478,6 +505,7 @@
 
   function endDragReorder(event: PointerEvent): void {
     if (!dragState || event.pointerId !== dragState.pointerId) return;
+    clearDragCaptureListener();
     const handle = event.currentTarget as HTMLElement;
     if (handle.hasPointerCapture(event.pointerId)) {
       handle.releasePointerCapture(event.pointerId);
@@ -521,6 +549,7 @@
     onFocusItem?.(id);
     resizeState = {
       key,
+      pointerId: event.pointerId,
       side,
       startX: event.clientX,
       startWidth: getWidthForKey(key),
@@ -528,7 +557,7 @@
   }
 
   function moveResize(event: PointerEvent): void {
-    if (!resizeState) return;
+    if (!resizeState || event.pointerId !== resizeState.pointerId) return;
     const rawDelta = event.clientX - resizeState.startX;
     const delta = resizeState.side === "right" ? rawDelta : -rawDelta;
     const clamped = clampWidth(resizeState.startWidth + delta);
@@ -541,7 +570,7 @@
   }
 
   function endResize(event: PointerEvent): void {
-    if (!resizeState) return;
+    if (!resizeState || event.pointerId !== resizeState.pointerId) return;
     const handle = event.currentTarget as HTMLElement;
     if (handle.hasPointerCapture(event.pointerId)) {
       handle.releasePointerCapture(event.pointerId);
@@ -586,7 +615,36 @@
   $effect(() => {
     const nextKey = storageKey ?? null;
     if (!hydrated || nextKey !== loadedStorageKey) {
-      loadWidthPrefs(storageKey);
+      untrack(() => loadWidthPrefs(storageKey));
+    }
+  });
+
+  $effect(() => {
+    const liveKeys = new Set(items.map((item) => toKey(getId(item))));
+    const drag = dragState;
+    if (drag) {
+      const isInvalid =
+        !liveKeys.has(drag.key) ||
+        minimizedKeySet.has(drag.key) ||
+        hasActiveMaximize ||
+        items.length < 2 ||
+        isSingleFillActive;
+      if (isInvalid) {
+        clearDragCaptureListener();
+        dragState = null;
+      }
+    }
+    const resize = resizeState;
+    if (resize) {
+      const isInvalid =
+        !liveKeys.has(resize.key) ||
+        minimizedKeySet.has(resize.key) ||
+        hasActiveMaximize ||
+        isSingleFillActive;
+      if (isInvalid) {
+        resizeState = null;
+        untrack(() => saveWidthPrefs());
+      }
     }
   });
 
@@ -628,6 +686,7 @@
 
   onMount(() => {
     return () => {
+      clearDragCaptureListener();
       if (syncTimer !== null) {
         clearTimeout(syncTimer);
         syncTimer = null;
@@ -730,7 +789,7 @@
                 ]}
                 role="slider"
                 aria-orientation="vertical"
-                aria-label="Resize card left edge"
+                aria-label={`Resize ${entry.resizeLabel} left edge`}
                 aria-valuenow={entry.width}
                 aria-valuemin={resolvedMinWidth}
                 aria-valuemax={resolvedMaxWidth}
@@ -739,6 +798,7 @@
                 onpointermove={moveResize}
                 onpointerup={endResize}
                 onpointercancel={endResize}
+                onlostpointercapture={endResize}
                 ondblclick={() => resetWidthForKey(entry.key)}
                 onkeydown={(event) => handleResizeKeydown(entry.key, "left", event)}
               ></div>
@@ -751,7 +811,7 @@
                 ]}
                 role="slider"
                 aria-orientation="vertical"
-                aria-label="Resize card right edge"
+                aria-label={`Resize ${entry.resizeLabel} right edge`}
                 aria-valuenow={entry.width}
                 aria-valuemin={resolvedMinWidth}
                 aria-valuemax={resolvedMaxWidth}
@@ -760,6 +820,7 @@
                 onpointermove={moveResize}
                 onpointerup={endResize}
                 onpointercancel={endResize}
+                onlostpointercapture={endResize}
                 ondblclick={() => resetWidthForKey(entry.key)}
                 onkeydown={(event) => handleResizeKeydown(entry.key, "right", event)}
               ></div>
