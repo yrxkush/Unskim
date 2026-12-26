@@ -225,14 +225,15 @@ pub fn load_editable_source(
 /// Converts normalized editor text back into on-disk bytes matching `line_ending`.
 /// `load_editable_source` retains the exact trailing newline inside `content`, so round-tripping
 /// unmodified content is byte-for-byte identical while intentional additions or removals of a
-/// final newline are preserved.
+/// final newline are preserved. Any pasted `\r\n` or bare `\r` is normalized to the target
+/// `line_ending` so saves cannot accidentally introduce mixed/bare-CR endings.
 pub fn reconstruct_bytes(
     content: &str,
     line_ending: LineEnding,
     trailing_newline: bool,
 ) -> Vec<u8> {
     let _ = trailing_newline;
-    let normalized = content.replace("\r\n", "\n");
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
     let output = match line_ending {
         LineEnding::Lf => normalized,
         LineEnding::Crlf => normalized.replace('\n', "\r\n"),
@@ -278,10 +279,14 @@ fn open_temp_file(parent_dir: &Path) -> Result<(PathBuf, File), CoreError> {
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(MACOS_O_NOFOLLOW);
+        opts.mode(0o600);
+        #[cfg(target_os = "macos")]
+        {
+            opts.custom_flags(MACOS_O_NOFOLLOW);
+        }
     }
     let file = opts.open(&tmp_path)?;
     Ok((tmp_path, file))
@@ -479,6 +484,12 @@ mod tests {
                             .to_string_lossy()
                             .starts_with(EDITOR_TEMP_PREFIX)
                     );
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let tmp_mode = fs::metadata(tmp).unwrap().permissions().mode() & 0o777;
+                        assert_eq!(tmp_mode, 0o600, "{name} temp file must start as 0600");
+                    }
                     temp_seen.set(true);
                 },
             )
@@ -510,6 +521,14 @@ mod tests {
                 assert_eq!(mode, 0o640, "{name} permissions preserved");
             }
         }
+        assert_eq!(
+            reconstruct_bytes("a\r\nb\rc\n", LineEnding::Lf, true),
+            b"a\nb\nc\n"
+        );
+        assert_eq!(
+            reconstruct_bytes("a\r\nb\rc", LineEnding::Crlf, false),
+            b"a\r\nb\r\nc"
+        );
     }
 
     #[test]

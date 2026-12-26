@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { Compartment, EditorState, Transaction } from "@codemirror/state";
   import {
     EditorView,
@@ -60,6 +60,7 @@
   let currentText = $state("");
   let confirmingNoBackup = $state(false);
   let keepMineButton = $state<HTMLButtonElement | null>(null);
+  let cancelConfirmButton = $state<HTMLButtonElement | null>(null);
 
   let dirty = $derived(currentText !== loadedText);
 
@@ -156,10 +157,14 @@
     onSave(currentText, source.hash);
   }
 
-  function handleKeepMineClick(): void {
+  async function handleKeepMineClick(): Promise<void> {
     if (!conflict || saving || source.readOnly) return;
     if (!historyBackupAvailable) {
       confirmingNoBackup = true;
+      await tick();
+      if (confirmingNoBackup) {
+        cancelConfirmButton?.focus();
+      }
       return;
     }
     onSave(currentText, conflict.diskHash);
@@ -176,7 +181,7 @@
     keepMineButton?.focus();
   }
 
-  function handleWindowKeydown(event: KeyboardEvent): void {
+  function handleDocumentKeydown(event: KeyboardEvent): void {
     if (event.key === "Escape" && confirmingNoBackup) {
       event.preventDefault();
       event.stopPropagation();
@@ -186,9 +191,12 @@
     if (
       !event.defaultPrevented &&
       (event.metaKey || event.ctrlKey) &&
+      !event.shiftKey &&
+      !event.altKey &&
       event.key.toLowerCase() === "s"
     ) {
       event.preventDefault();
+      event.stopPropagation();
       triggerSave();
     }
   }
@@ -242,7 +250,10 @@
       parent: editorHost,
     });
 
+    document.addEventListener("keydown", handleDocumentKeydown, true);
+
     return () => {
+      document.removeEventListener("keydown", handleDocumentKeydown, true);
       view?.destroy();
       view = null;
     };
@@ -291,8 +302,6 @@
     }
   });
 </script>
-
-<svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="editor-shell">
   <header class="editor-header" data-tauri-drag-region>
@@ -407,6 +416,7 @@
           </span>
           <div class="banner-actions">
             <button
+              bind:this={cancelConfirmButton}
               type="button"
               class="banner-btn"
               onclick={cancelKeepMineConfirm}
