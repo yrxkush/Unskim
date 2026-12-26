@@ -9,7 +9,7 @@ use crate::CoreError;
 use crate::comments::{CommentRow, CommentStatus, find_quote_anchor};
 use crate::render::MAX_RENDER_BYTES;
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 pub const DEFAULT_SIDEBAR_WIDTH: u32 = 260;
 pub const MIN_SIDEBAR_WIDTH: u32 = 200;
@@ -63,6 +63,18 @@ pub struct FileRow {
     pub missing: bool,
     pub diff_added: usize,
     pub diff_removed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub file_id: i64,
+    pub project_id: i64,
+    pub project_name: String,
+    pub rel_path: String,
+    pub file_name: String,
+    pub status: FileStatus,
+    pub snippet: String,
 }
 
 #[derive(Debug, Clone)]
@@ -227,7 +239,15 @@ impl Database {
                 CREATE INDEX IF NOT EXISTS idx_comments_file
                     ON comments(file_id, status, id);
 
-                PRAGMA user_version = 3;",
+                CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
+                    file_id UNINDEXED,
+                    file_name,
+                    rel_path,
+                    content,
+                    tokenize = 'unicode61'
+                );
+
+                PRAGMA user_version = 4;",
             )?;
             tx.commit()?;
         } else if version < SCHEMA_VERSION {
@@ -259,6 +279,18 @@ impl Database {
                     CREATE INDEX IF NOT EXISTS idx_comments_file
                         ON comments(file_id, status, id);
                     PRAGMA user_version = 3;",
+                )?;
+            }
+            if version < 4 {
+                tx.execute_batch(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
+                        file_id UNINDEXED,
+                        file_name,
+                        rel_path,
+                        content,
+                        tokenize = 'unicode61'
+                    );
+                    PRAGMA user_version = 4;",
                 )?;
             }
             tx.commit()?;
@@ -401,8 +433,13 @@ impl Database {
 
     /// Removes a project and its indexed rows from SQLite only. Never modifies files on disk.
     pub fn remove_project(&self, project_id: i64) -> Result<(), CoreError> {
-        self.conn
-            .execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM search_index WHERE CAST(file_id AS INTEGER) IN (SELECT id FROM files WHERE project_id = ?1)",
+            params![project_id],
+        )?;
+        tx.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -723,11 +760,150 @@ impl Database {
         canonical_path: &Path,
     ) -> Result<bool, CoreError> {
         let path_str = canonical_path.to_string_lossy();
+        let id = self.find_file_id_by_path(project_id, canonical_path)?;
         let updated = self.conn.execute(
             "UPDATE files SET missing = 1 WHERE project_id = ?1 AND path = ?2 AND missing = 0",
             params![project_id, path_str],
         )?;
+        if updated > 0
+            && let Some(fid) = id
+        {
+            let _ = self.conn.execute(
+                "DELETE FROM search_index WHERE CAST(file_id AS INTEGER) = ?1",
+                params![fid],
+            );
+        }
         Ok(updated > 0)
+    }
+
+    pub fn upsert_search_doc(
+        &self,
+        file_id: i64,
+        file_name: &str,
+        rel_path: &str,
+        content: &str,
+    ) -> Result<(), CoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM search_index WHERE CAST(file_id AS INTEGER) = ?1",
+            params![file_id],
+        )?;
+        tx.execute(
+            "INSERT INTO search_index (file_id, file_name, rel_path, content)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![file_id, file_name, rel_path, content],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Indexes any non-missing files in `project_id` not yet present in `search_index`.
+    pub fn backfill_search_for_project(&self, project_id: i64) -> Result<usize, CoreError> {
+        let missing_docs: Vec<(i64, String, String, PathBuf)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT f.id, f.file_name, f.rel_path, f.path
+                 FROM files f
+                 WHERE f.project_id = ?1
+                   AND f.missing = 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM search_index s WHERE CAST(s.file_id AS INTEGER) = f.id
+                   )",
+            )?;
+            stmt.query_map(params![project_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    PathBuf::from(row.get::<_, String>(3)?),
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+
+        if missing_docs.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut indexed = 0usize;
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO search_index (file_id, file_name, rel_path, content)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (fid, file_name, rel_path, path) in missing_docs {
+                let content = read_bytes_capped(&path)
+                    .ok()
+                    .flatten()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                insert.execute(params![fid, file_name, rel_path, content])?;
+                indexed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(indexed)
+    }
+
+    /// Full-text search across indexed filenames, paths, and file contents.
+    /// Returns recent non-missing files when `query` is empty/whitespace.
+    pub fn search_files(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, CoreError> {
+        let limit_i64 = limit.clamp(1, 100) as i64;
+        let Some(fts_query) = sanitize_fts_query(query) else {
+            let mut stmt = self.conn.prepare(
+                "SELECT f.id, f.project_id, p.name, f.rel_path, f.file_name, f.read_hash, f.current_hash
+                 FROM files f
+                 JOIN projects p ON p.id = f.project_id
+                 WHERE f.missing = 0
+                 ORDER BY f.modified_at DESC, f.id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![limit_i64], |row| {
+                    let read_hash: Option<String> = row.get(5)?;
+                    let current_hash: String = row.get(6)?;
+                    Ok(SearchHit {
+                        file_id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        project_name: row.get(2)?,
+                        rel_path: row.get(3)?,
+                        file_name: row.get(4)?,
+                        status: status_from_hashes(read_hash.as_deref(), &current_hash),
+                        snippet: String::new(),
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(rows);
+        };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                f.id, f.project_id, p.name, f.rel_path, f.file_name,
+                f.read_hash, f.current_hash,
+                snippet(search_index, 3, '', '', '…', 14)
+             FROM search_index
+             JOIN files f ON f.id = CAST(search_index.file_id AS INTEGER)
+             JOIN projects p ON p.id = f.project_id
+             WHERE search_index MATCH ?1 AND f.missing = 0
+             ORDER BY bm25(search_index, 0.0, 6.0, 3.0, 1.0), f.modified_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![fts_query, limit_i64], |row| {
+                let read_hash: Option<String> = row.get(5)?;
+                let current_hash: String = row.get(6)?;
+                Ok(SearchHit {
+                    file_id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    project_name: row.get(2)?,
+                    rel_path: row.get(3)?,
+                    file_name: row.get(4)?,
+                    status: status_from_hashes(read_hash.as_deref(), &current_hash),
+                    snippet: row.get::<_, String>(7)?.replace('\n', " "),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn list_inbox(&self) -> Result<Vec<FileRow>, CoreError> {
@@ -1039,6 +1215,30 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
     })
 }
 
+fn status_from_hashes(read_hash: Option<&str>, current_hash: &str) -> FileStatus {
+    match read_hash {
+        None => FileStatus::Unread,
+        Some(rh) if rh != current_hash => FileStatus::Changed,
+        Some(_) => FileStatus::Read,
+    }
+}
+
+/// Converts untrusted search input into safe quoted FTS5 prefix tokens so punctuation
+/// or operators never trigger SQLite FTS5 syntax errors.
+fn sanitize_fts_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|tok| !tok.is_empty())
+        .take(12)
+        .map(|tok| format!("\"{tok}\"*"))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
+}
+
 fn read_bytes_capped(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
     use std::io::Read;
     let meta = std::fs::metadata(path)?;
@@ -1114,5 +1314,37 @@ mod tests {
 
         db.delete_comment(c1.id).unwrap();
         assert_eq!(db.list_comments(file_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn fts5_search_finds_content_and_survives_hostile_queries() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("auth.md"),
+            "# Auth refactor\nRotate refresh token on every wake.\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("notes.md"), "# Notes\nGrocery list.\n").unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        let (project, _) = db.add_or_get_project(dir.path()).unwrap();
+        crate::indexer::scan_project(&mut db, project.id).unwrap();
+        db.backfill_search_for_project(project.id).unwrap();
+
+        let hits = db.search_files("refresh token", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].file_name, "auth.md");
+        assert!(hits[0].snippet.to_lowercase().contains("refresh"));
+
+        // Punctuation/operator injection must never error.
+        for tricky in [
+            "\"unclosed",
+            "a OR b) AND (c",
+            "auth-refactor*",
+            "C++",
+            "   ",
+        ] {
+            let _ = db.search_files(tricky, 20).unwrap();
+        }
     }
 }

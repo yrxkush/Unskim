@@ -21,6 +21,7 @@
   import PanelLeft from "@lucide/svelte/icons/panel-left";
   import Plus from "@lucide/svelte/icons/plus";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Search from "@lucide/svelte/icons/search";
   import Settings from "@lucide/svelte/icons/settings";
   import SquarePen from "@lucide/svelte/icons/square-pen";
   import Trash2 from "@lucide/svelte/icons/trash-2";
@@ -39,6 +40,7 @@
     ProjectSummary,
     ReloadResult,
     RenderedDocument,
+    SearchHit,
   } from "$lib/types";
 
   type ViewMode = "inbox" | "all" | number;
@@ -120,6 +122,17 @@
 
   let settingsOpen = $state(false);
   let textPopoverOpen = $state(false);
+  let paletteOpen = $state(false);
+  let paletteQuery = $state("");
+  let paletteHits = $state<SearchHit[]>([]);
+  let paletteIndex = $state(0);
+  let paletteInputEl = $state<HTMLInputElement | null>(null);
+  let paletteSeq = 0;
+  let paletteTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let findOpen = $state(false);
+  let findQuery = $state("");
+  let findInputEl = $state<HTMLInputElement | null>(null);
   let resizingCol = $state<"sidebar" | "list" | null>(null);
 
   let pendingUrl = $state<string | null>(null);
@@ -821,6 +834,171 @@
     return comment.heading ? `${lines} · ${comment.heading}` : lines;
   }
 
+  type PaletteItem =
+    | { kind: "file"; id: string; hit: SearchHit }
+    | { kind: "action"; id: string; label: string; hint: string; run: () => void };
+
+  let paletteActions = $derived.by(() => {
+    const base: Array<{
+      id: string;
+      label: string;
+      hint: string;
+      run: () => void;
+    }> = [
+      { id: "act-inbox", label: "Go to Inbox", hint: "", run: () => void switchView("inbox") },
+      { id: "act-all", label: "Go to All files", hint: "", run: () => void switchView("all") },
+      { id: "act-add", label: "Add a folder", hint: "", run: () => void addFolder() },
+      { id: "act-open", label: "Open file…", hint: "⌘O", run: () => void openFile() },
+      {
+        id: "act-sidebar",
+        label: sidebarOpen ? "Hide sidebar" : "Show sidebar",
+        hint: "⌘\\",
+        run: () => {
+          sidebarOpen = !sidebarOpen;
+        },
+      },
+      {
+        id: "act-settings",
+        label: "Open Settings",
+        hint: "⌘,",
+        run: () => {
+          settingsOpen = true;
+        },
+      },
+    ];
+    if (activeDiff && activeDiff.hunkCount > 0) {
+      base.unshift({
+        id: "act-diff",
+        label: showDiff ? "Switch to rendered view" : "Show changes diff",
+        hint: "d",
+        run: () => void toggleDiffView(),
+      });
+    }
+    if (openCommentCount > 0 && activeIndexedFileId !== null) {
+      base.unshift({
+        id: "act-copy",
+        label: `Copy comments for agent (${openCommentCount})`,
+        hint: "",
+        run: () => void copyCommentsForAgent(),
+      });
+    }
+    const q = paletteQuery.trim().toLowerCase();
+    return q ? base.filter((a) => a.label.toLowerCase().includes(q)) : base;
+  });
+
+  let paletteItems = $derived<PaletteItem[]>([
+    ...paletteHits.map((hit) => ({
+      kind: "file" as const,
+      id: `file-${hit.fileId}`,
+      hit,
+    })),
+    ...paletteActions.map((a) => ({ kind: "action" as const, ...a })),
+  ]);
+
+  function openPalette(): void {
+    textPopoverOpen = false;
+    settingsOpen = false;
+    paletteOpen = true;
+    paletteQuery = "";
+    paletteIndex = 0;
+    void runPaletteSearch("");
+    void tick().then(() => paletteInputEl?.focus());
+  }
+
+  function closePalette(): void {
+    paletteOpen = false;
+    if (paletteTimer) {
+      clearTimeout(paletteTimer);
+      paletteTimer = null;
+    }
+  }
+
+  function schedulePaletteSearch(nextQuery: string): void {
+    paletteQuery = nextQuery;
+    paletteIndex = 0;
+    if (paletteTimer) clearTimeout(paletteTimer);
+    paletteTimer = setTimeout(() => {
+      void runPaletteSearch(nextQuery);
+    }, 100);
+  }
+
+  async function runPaletteSearch(q: string): Promise<void> {
+    const seq = ++paletteSeq;
+    try {
+      const hits = await invoke<SearchHit[]>("search_files", { query: q });
+      if (seq === paletteSeq) {
+        paletteHits = hits;
+        paletteIndex = 0;
+      }
+    } catch {
+      if (seq === paletteSeq) paletteHits = [];
+    }
+  }
+
+  function executePaletteItem(item: PaletteItem): void {
+    closePalette();
+    if (item.kind === "action") {
+      item.run();
+    } else {
+      activeFileMeta = {
+        projectName: item.hit.projectName,
+        relPath: item.hit.relPath,
+      };
+      void openIndexedFile(item.hit.fileId);
+    }
+  }
+
+  function handlePaletteKeydown(event: KeyboardEvent): void {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closePalette();
+      return;
+    }
+    if (
+      event.key === "ArrowDown" ||
+      (event.ctrlKey && event.key.toLowerCase() === "j")
+    ) {
+      event.preventDefault();
+      if (paletteItems.length > 0) {
+        paletteIndex = (paletteIndex + 1) % paletteItems.length;
+      }
+      return;
+    }
+    if (
+      event.key === "ArrowUp" ||
+      (event.ctrlKey && event.key.toLowerCase() === "k")
+    ) {
+      event.preventDefault();
+      if (paletteItems.length > 0) {
+        paletteIndex =
+          (paletteIndex - 1 + paletteItems.length) % paletteItems.length;
+      }
+      return;
+    }
+    if (event.key === "Enter") {
+      const item = paletteItems[paletteIndex];
+      if (item) {
+        event.preventDefault();
+        executePaletteItem(item);
+      }
+    }
+  }
+
+  function runFind(backwards: boolean): void {
+    const q = findQuery.trim();
+    if (!q) return;
+    // Standard browser text-find in WebView (does not mutate sanitized HTML).
+    const win = window as unknown as {
+      find?: (
+        str: string,
+        caseSensitive?: boolean,
+        backwards?: boolean,
+        wrapAround?: boolean,
+      ) => boolean;
+    };
+    win.find?.(q, false, backwards, true);
+  }
+
   async function openIndexedFile(fileId: number, index?: number): Promise<void> {
     if (typeof index === "number") selectedIndex = index;
     const row = visibleFiles.find((f) => f.id === fileId) ?? null;
@@ -1047,6 +1225,16 @@
         textPopoverOpen = false;
         return;
       }
+      if (paletteOpen) {
+        event.preventDefault();
+        closePalette();
+        return;
+      }
+      if (findOpen) {
+        event.preventDefault();
+        findOpen = false;
+        return;
+      }
       if (settingsOpen) {
         event.preventDefault();
         settingsOpen = false;
@@ -1064,7 +1252,26 @@
       if (key === ",") {
         event.preventDefault();
         textPopoverOpen = false;
+        paletteOpen = false;
         settingsOpen = !settingsOpen;
+        return;
+      }
+      if (key.toLowerCase() === "k" && !event.shiftKey) {
+        event.preventDefault();
+        if (paletteOpen) {
+          closePalette();
+        } else {
+          openPalette();
+        }
+        return;
+      }
+      if (key.toLowerCase() === "f" && !event.shiftKey && doc) {
+        event.preventDefault();
+        findOpen = true;
+        void tick().then(() => {
+          findInputEl?.focus();
+          findInputEl?.select();
+        });
         return;
       }
       if (key === "=" || key === "+") {
@@ -1100,7 +1307,12 @@
       return;
     }
 
-    if (settingsOpen || pendingUrl !== null || isEditableTarget(event.target)) {
+    if (
+      paletteOpen ||
+      settingsOpen ||
+      pendingUrl !== null ||
+      isEditableTarget(event.target)
+    ) {
       return;
     }
 
@@ -1371,6 +1583,16 @@
       </div>
 
       <div class="reader-actions">
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={openPalette}
+          aria-label="Search and commands"
+          title="Command palette (⌘K)"
+        >
+          <Search size={16} strokeWidth={1.75} />
+        </button>
+
         {#if doc}
           {#if activeDiff && activeDiff.hunkCount > 0}
             <button
@@ -1514,6 +1736,55 @@
     </header>
 
     <div class="reader-scroll" bind:this={readerPaneEl}>
+      {#if findOpen && doc}
+        <div class="find-bar" role="search" aria-label="Find in document">
+          <Search size={16} strokeWidth={1.75} />
+          <input
+            type="text"
+            class="find-input"
+            placeholder="Find in document…"
+            bind:this={findInputEl}
+            bind:value={findQuery}
+            onkeydown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                runFind(e.shiftKey);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                findOpen = false;
+              }
+            }}
+          />
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={() => runFind(true)}
+            aria-label="Previous match"
+            title="Previous match (Shift+Enter)"
+          >
+            <ChevronUp size={16} strokeWidth={1.75} />
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={() => runFind(false)}
+            aria-label="Next match"
+            title="Next match (Enter)"
+          >
+            <ChevronDown size={16} strokeWidth={1.75} />
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={() => (findOpen = false)}
+            aria-label="Close find"
+            title="Close (Esc)"
+          >
+            <X size={16} strokeWidth={1.75} />
+          </button>
+        </div>
+      {/if}
+
       {#if errorMsg}
         <div class="banner" role="alert">
           <span>{errorMsg}</span>
@@ -1811,6 +2082,78 @@
   <div class="drop-overlay" aria-live="polite">
     <div class="drop-box">
       <p class="drop-title">Drop Markdown file to open</p>
+    </div>
+  </div>
+{/if}
+
+{#if paletteOpen}
+  <div
+    class="modal-backdrop palette-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) closePalette();
+    }}
+  >
+    <div
+      class="palette-sheet"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command palette and search"
+    >
+      <div class="palette-input-row">
+        <Search size={16} strokeWidth={1.75} />
+        <input
+          type="text"
+          class="palette-input"
+          placeholder="Search files, contents, or commands…"
+          bind:this={paletteInputEl}
+          value={paletteQuery}
+          oninput={(e) =>
+            schedulePaletteSearch((e.currentTarget as HTMLInputElement).value)}
+          onkeydown={handlePaletteKeydown}
+        />
+      </div>
+
+      <div class="palette-results" role="listbox" aria-label="Search results">
+        {#if paletteItems.length === 0}
+          <p class="palette-empty">No matching files or commands.</p>
+        {:else}
+          {#each paletteItems as item, idx (item.id)}
+            <button
+              type="button"
+              role="option"
+              aria-selected={idx === paletteIndex}
+              class={["palette-item", { selected: idx === paletteIndex }]}
+              onclick={() => executePaletteItem(item)}
+              onmouseenter={() => (paletteIndex = idx)}
+            >
+              {#if item.kind === "file"}
+                <span class="palette-item-main">
+                  <span class="palette-item-title">
+                    {item.hit.fileName}
+                    <span class="palette-item-path">
+                      {item.hit.projectName} / {item.hit.relPath}
+                    </span>
+                  </span>
+                  {#if item.hit.snippet}
+                    <span class="palette-item-snippet">{item.hit.snippet}</span>
+                  {/if}
+                </span>
+                {#if item.hit.status === "unread"}
+                  <span class="palette-dot" aria-label="Unread"></span>
+                {:else if item.hit.status === "changed"}
+                  <span class="palette-dot changed" aria-label="Changed"></span>
+                {/if}
+              {:else}
+                <span class="palette-item-title">{item.label}</span>
+                {#if item.hint}
+                  <span class="palette-item-hint">{item.hint}</span>
+                {/if}
+              {/if}
+            </button>
+          {/each}
+        {/if}
+      </div>
     </div>
   </div>
 {/if}
@@ -2647,6 +2990,160 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  /* Find bar and Cmd+K palette (Phase 8) */
+  .find-bar {
+    max-width: var(--doc-max-width, 72ch);
+    margin: 0 auto 16px;
+    padding: 4px 8px 4px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--muted);
+  }
+
+  .find-input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 13px;
+    padding: 4px 0;
+    outline: none;
+  }
+
+  .palette-backdrop {
+    align-items: flex-start;
+    padding-top: 12vh;
+  }
+
+  .palette-sheet {
+    width: 100%;
+    max-width: 560px;
+    background: var(--reader);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    max-height: 64vh;
+  }
+
+  .palette-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+    color: var(--muted);
+  }
+
+  .palette-input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 14px;
+    outline: none;
+  }
+
+  .palette-results {
+    padding: 8px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .palette-empty {
+    margin: 0;
+    padding: 16px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .palette-item {
+    appearance: none;
+    width: 100%;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 13px;
+    padding: 8px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .palette-item.selected {
+    background: var(--selected);
+  }
+
+  .palette-item-main {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .palette-item-title {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .palette-item-path {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .palette-item-snippet {
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .palette-item-hint {
+    font-size: 11px;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+
+  .palette-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .palette-dot.changed {
+    background: transparent;
+    border: 1.5px solid var(--accent);
   }
 
   .diff-lineno {

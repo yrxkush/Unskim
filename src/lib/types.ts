@@ -100,6 +100,16 @@ export interface CopiedFeedback {
   text: string;
 }
 
+export interface SearchHit {
+  fileId: number;
+  projectId: number;
+  projectName: string;
+  relPath: string;
+  fileName: string;
+  status: FileStatus;
+  snippet: string;
+}
+
 export interface AppSettings {
   sidebarWidth: number;
   fontSize: number;

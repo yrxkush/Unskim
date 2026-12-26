@@ -15,7 +15,7 @@ pub use comments::{
 pub use db::{
     ALLOWED_EDITORS, AppSettings, DEFAULT_FONT_SIZE, DEFAULT_SIDEBAR_WIDTH, Database, FileRow,
     FileStatus, IndexedFileTarget, MAX_FONT_SIZE, MAX_SIDEBAR_WIDTH, MIN_FONT_SIZE,
-    MIN_SIDEBAR_WIDTH, ProjectRecord, ProjectSummary, ScanStats,
+    MIN_SIDEBAR_WIDTH, ProjectRecord, ProjectSummary, ScanStats, SearchHit,
 };
 pub use diff::{DiffLine, DiffLineKind, DocumentDiff, compute_diff, diff_stats};
 pub use error::CoreError;

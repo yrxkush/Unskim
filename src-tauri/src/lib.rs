@@ -11,8 +11,9 @@ use md_core::links::validate_external_url;
 use md_core::{
     AppSettings, CommentRow, CommentStatus, DEFAULT_DEBOUNCE, Database, DocumentDiff, FileId,
     FileRegistry, FileRow, MAX_RENDER_BYTES, ProjectFsEvent, ProjectSummary, ProjectWatcher,
-    ReloadResult, RenderedDocument, SingleFileWatcher, collect_scan_entries, compute_diff,
-    diff_stats, find_quote_anchor, format_comments_for_agent, is_markdown_path, scan_single_file,
+    ReloadResult, RenderedDocument, SearchHit, SingleFileWatcher, collect_scan_entries,
+    compute_diff, diff_stats, find_quote_anchor, format_comments_for_agent, is_markdown_path,
+    scan_single_file,
 };
 use serde::Serialize;
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WindowEvent};
@@ -445,6 +446,16 @@ fn mark_all_read(
 struct CopiedFeedback {
     count: usize,
     text: String,
+}
+
+#[tauri::command]
+fn search_files(state: State<'_, AppState>, query: String) -> Result<Vec<SearchHit>, String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+    db.search_files(&query, 40)
+        .map_err(|err| format!("Search failed: {err}"))
 }
 
 #[tauri::command]
@@ -929,6 +940,7 @@ fn spawn_project_scan(app: AppHandle, project_id: i64) {
                                 true,
                                 mark_all_read,
                             );
+                            let _ = db.backfill_search_for_project(project_id);
                         }
                     }
                     Err(err) => {
@@ -1011,6 +1023,12 @@ fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Pat
                         let _ = db.set_file_diff_counts(file_id, added, removed);
                     }
                     let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(&new_bytes));
+                    let _ = db.upsert_search_doc(
+                        file_id,
+                        &entry.file_name,
+                        &entry.rel_path,
+                        &String::from_utf8_lossy(&new_bytes),
+                    );
                 }
                 true
             } else {
@@ -1216,6 +1234,7 @@ pub fn run() {
             open_indexed_file,
             get_indexed_diff,
             reload_indexed_document,
+            search_files,
             list_comments,
             add_comment,
             set_comment_status,
