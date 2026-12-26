@@ -465,8 +465,11 @@
 
     const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
     const onSchemeChange = () => {
-      if (theme === "system" && panes.some((p) => p.document?.hasMermaid)) {
-        docRenderKey += 1;
+      if (theme === "system") {
+        void syncWindowAppearance(true);
+        if (panes.some((p) => p.document?.hasMermaid)) {
+          docRenderKey += 1;
+        }
       }
     };
     mediaQuery.addEventListener("change", onSchemeChange);
@@ -535,6 +538,9 @@
         }),
         listen("close-focused-pane", () => {
           requestCloseFocusedPane();
+        }),
+        listen<number>("window-corner-radius", (event) => {
+          applyCornerRadius(event.payload);
         }),
       ]);
 
@@ -793,6 +799,7 @@
   function setTheme(next: ThemePref): void {
     theme = next;
     saveUiPrefs();
+    void syncWindowAppearance(true);
     if (panes.some((p) => p.document?.hasMermaid)) {
       docRenderKey += 1;
     }
@@ -807,11 +814,12 @@
     );
   }
 
-  async function syncWindowAppearance(): Promise<void> {
+  async function syncWindowAppearance(forceReclip = false): Promise<void> {
     try {
       const caps = await invoke<AppearanceCapabilities>("set_window_appearance", {
         translucent: surface === "translucent",
         blurRadius: clampBlurRadius(blurRadius),
+        forceReclip,
       });
       blurAvailable = caps.blurAvailable;
       reduceTransparency = caps.reduceTransparency;

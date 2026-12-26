@@ -1040,12 +1040,14 @@ async fn set_window_appearance(
     app: AppHandle,
     translucent: bool,
     blur_radius: u32,
+    force_reclip: Option<bool>,
 ) -> Result<window_blur::AppearanceCapabilities, String> {
+    let reclip = force_reclip.unwrap_or(false);
     let (tx, rx) = mpsc::channel();
     let app_for_main = app.clone();
     app.run_on_main_thread(move || {
         let caps = if let Some(window) = app_for_main.get_webview_window("main") {
-            window_blur::apply_window_blur(&window, translucent, blur_radius)
+            window_blur::apply_window_blur(&window, translucent, blur_radius, reclip)
         } else {
             window_blur::get_capabilities()
         };
@@ -3023,7 +3025,7 @@ pub fn run() {
             sync_dock_badge(app.handle());
 
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window_blur::apply_corner_clip_only(&window);
+                let _ = window_blur::current_corner_radius(&window);
             }
 
             if let Ok(menu) = build_app_menu(app.handle()) {
@@ -3064,7 +3066,8 @@ pub fn run() {
                 }
                 WindowEvent::Resized(_) => {
                     if let Some(w) = app.get_webview_window("main") {
-                        let _ = window_blur::apply_corner_clip_only(&w);
+                        let radius = window_blur::handle_window_resized(&w);
+                        let _ = app.emit("window-corner-radius", radius);
                     }
                 }
                 WindowEvent::DragDrop(drag_event) => match drag_event {
