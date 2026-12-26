@@ -240,10 +240,29 @@ export type RestoreResult =
   | { status: "conflict"; diskHash: string; diskContent: string | null }
   | { status: "needsConfirmRecreate" };
 
+export type SortMode = "date" | "name";
+export type DocFont = "serif" | "sans";
+export type LineWidth = 60 | 72 | 84;
+
 export interface AppSettings {
   sidebarWidth: number;
   fontSize: number;
   editorCommand: string;
+  autoHideSidebar: boolean;
+  sortBy: SortMode;
+  docFont: DocFont;
+  lineWidth: LineWidth;
+}
+
+export interface OpenPanesState {
+  fileIds: number[];
+  focusedFileId: number | null;
+  minimizedFileIds: number[];
+}
+
+export interface IndexedFileChangedPayload {
+  fileId: number;
+  missing: boolean;
 }
 
 export interface PendingStartup {
@@ -259,3 +278,44 @@ export type ReloadResult =
   | { status: "unchanged" }
   | { status: "missing" }
   | { status: "updated"; document: RenderedDocument };
+
+export interface DocumentPaneState {
+  paneId: string;
+  indexedFileId: number | null;
+  sessionFileId: number | null;
+  projectName: string;
+  relPath: string;
+  fileName: string;
+  document: RenderedDocument | null;
+  diff: DocumentDiff | null;
+  showDiff: boolean;
+  activeHunk: number;
+  expandedDiffRuns: number[];
+  comments: CommentRow[];
+  showComments: boolean;
+  commentDraft: {
+    quote: string;
+    lineStart: number | null;
+    lineEnd: number | null;
+    body: string;
+  } | null;
+  selectedDiffRange: { startIdx: number; endIdx: number } | null;
+  scrollTop: number;
+  navHistory: number[];
+  navIndex: number;
+  fileMissing: boolean;
+  errorMsg: string | null;
+  loading: boolean;
+  editMode: boolean;
+  editorSource: EditableSource | null;
+  editorCurrentText: string;
+  editorDirty: boolean;
+  editorSaving: boolean;
+  editorConflict: { diskHash: string; diskContent: string | null } | null;
+  editorSaveError: string | null;
+  editorNotice: string | null;
+  editorShowPreview: boolean;
+  editorPreviewDoc: RenderedDocument | null;
+  editorSavedSinceOpen: boolean;
+  visibleMarkedRead: boolean;
+}
