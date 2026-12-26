@@ -1,0 +1,804 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { Compartment, EditorState, Transaction } from "@codemirror/state";
+  import {
+    EditorView,
+    drawSelection,
+    highlightActiveLine,
+    keymap,
+    lineNumbers,
+  } from "@codemirror/view";
+  import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+  import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+  import { markdown } from "@codemirror/lang-markdown";
+  import { tags } from "@lezer/highlight";
+  import Columns2 from "@lucide/svelte/icons/columns-2";
+  import Lock from "@lucide/svelte/icons/lock";
+  import Save from "@lucide/svelte/icons/save";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
+  import X from "@lucide/svelte/icons/x";
+  import type { EditableSource, RenderedDocument } from "./types";
+
+  interface Props {
+    fileName: string;
+    source: EditableSource;
+    saving: boolean;
+    historyBackupAvailable: boolean;
+    conflict: { diskHash: string; diskContent: string | null } | null;
+    saveError: string | null;
+    previewDoc: RenderedDocument | null;
+    showPreview: boolean;
+    onDirtyChange: (dirty: boolean) => void;
+    onContentChange: (content: string) => void;
+    onSave: (content: string, expectedHash: string) => void;
+    onTakeTheirs: () => void;
+    onCompareConflict: () => void;
+    onTogglePreview: () => void;
+    onClose: () => void;
+  }
+
+  let {
+    fileName,
+    source,
+    saving,
+    historyBackupAvailable,
+    conflict,
+    saveError,
+    previewDoc,
+    showPreview,
+    onDirtyChange,
+    onContentChange,
+    onSave,
+    onTakeTheirs,
+    onCompareConflict,
+    onTogglePreview,
+    onClose,
+  }: Props = $props();
+
+  let editorHost = $state<HTMLDivElement | null>(null);
+  let loadedText = $state("");
+  let currentText = $state("");
+  let confirmingNoBackup = $state(false);
+  let keepMineButton = $state<HTMLButtonElement | null>(null);
+
+  let dirty = $derived(currentText !== loadedText);
+
+  let view: EditorView | null = null;
+  const readOnlyCompartment = new Compartment();
+  let applyingExternalReset = false;
+  let lastSourceKey = "";
+  let lastReadOnly: boolean | null = null;
+  let lastReportedDirty = false;
+  let lastConflictHash: string | null = null;
+
+  const calmTheme = EditorView.theme({
+    "&": {
+      height: "100%",
+      backgroundColor: "var(--reader)",
+      color: "var(--text)",
+      fontFamily: "var(--mono-font)",
+      fontSize: "13px",
+    },
+    "&.cm-focused": {
+      outline: "none",
+    },
+    ".cm-scroller": {
+      fontFamily: "var(--mono-font)",
+      lineHeight: "1.6",
+      overflow: "auto",
+    },
+    ".cm-content": {
+      padding: "24px 24px 64px",
+      maxWidth: "72ch",
+      caretColor: "var(--accent)",
+    },
+    ".cm-line": {
+      padding: "0",
+    },
+    ".cm-gutters": {
+      backgroundColor: "var(--list)",
+      color: "var(--muted)",
+      borderRight: "1px solid var(--line)",
+      fontFamily: "var(--mono-font)",
+      fontSize: "12px",
+    },
+    ".cm-lineNumbers .cm-gutterElement": {
+      padding: "0 8px 0 12px",
+      minWidth: "40px",
+    },
+    ".cm-activeLine": {
+      backgroundColor: "color-mix(in srgb, var(--selected) 45%, transparent)",
+    },
+    ".cm-activeLineGutter": {
+      backgroundColor: "var(--selected)",
+      color: "var(--text)",
+    },
+    ".cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection": {
+      backgroundColor: "color-mix(in srgb, var(--accent) 22%, transparent)",
+    },
+    ".cm-cursor, .cm-dropCursor": {
+      borderLeftColor: "var(--accent)",
+      borderLeftWidth: "2px",
+    },
+  });
+
+  const markdownHighlight = HighlightStyle.define([
+    { tag: tags.heading, fontWeight: "600", color: "var(--text)" },
+    { tag: tags.strong, fontWeight: "600", color: "var(--text)" },
+    { tag: tags.emphasis, fontStyle: "italic", color: "var(--text)" },
+    { tag: tags.strikethrough, textDecoration: "line-through", color: "var(--muted)" },
+    { tag: [tags.link, tags.url], color: "var(--accent)", textDecoration: "underline" },
+    { tag: tags.quote, color: "var(--muted)", fontStyle: "italic" },
+    { tag: tags.monospace, fontFamily: "var(--mono-font)", color: "var(--text)" },
+    {
+      tag: [tags.meta, tags.processingInstruction, tags.punctuation, tags.comment],
+      color: "var(--muted)",
+    },
+  ]);
+
+  function sourceKey(name: string, src: EditableSource): string {
+    return `${name}\0${src.hash}\0${src.content.length}\0${src.content}`;
+  }
+
+  function reportDirty(nextDirty: boolean): void {
+    if (nextDirty !== lastReportedDirty) {
+      lastReportedDirty = nextDirty;
+      onDirtyChange(nextDirty);
+    }
+  }
+
+  function readOnlyExtensions(readOnly: boolean) {
+    return [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
+  }
+
+  function triggerSave(): void {
+    if (source.readOnly || saving || !dirty || conflict !== null) return;
+    onSave(currentText, source.hash);
+  }
+
+  function handleKeepMineClick(): void {
+    if (!conflict || saving || source.readOnly) return;
+    if (!historyBackupAvailable) {
+      confirmingNoBackup = true;
+      return;
+    }
+    onSave(currentText, conflict.diskHash);
+  }
+
+  function confirmKeepMineWithoutBackup(): void {
+    if (!conflict || saving || source.readOnly) return;
+    confirmingNoBackup = false;
+    onSave(currentText, conflict.diskHash);
+  }
+
+  function cancelKeepMineConfirm(): void {
+    confirmingNoBackup = false;
+    keepMineButton?.focus();
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent): void {
+    if (event.key === "Escape" && confirmingNoBackup) {
+      event.preventDefault();
+      event.stopPropagation();
+      cancelKeepMineConfirm();
+      return;
+    }
+    if (
+      !event.defaultPrevented &&
+      (event.metaKey || event.ctrlKey) &&
+      event.key.toLowerCase() === "s"
+    ) {
+      event.preventDefault();
+      triggerSave();
+    }
+  }
+
+  onMount(() => {
+    if (!editorHost) return;
+
+    const initialContent = source.content;
+    loadedText = initialContent;
+    currentText = initialContent;
+    lastSourceKey = sourceKey(fileName, source);
+    lastReadOnly = source.readOnly;
+    reportDirty(false);
+
+    const state = EditorState.create({
+      doc: initialContent,
+      extensions: [
+        lineNumbers(),
+        drawSelection(),
+        highlightActiveLine(),
+        history(),
+        markdown(),
+        EditorView.lineWrapping,
+        calmTheme,
+        syntaxHighlighting(markdownHighlight),
+        readOnlyCompartment.of(readOnlyExtensions(source.readOnly)),
+        keymap.of([
+          {
+            key: "Mod-s",
+            preventDefault: true,
+            run: () => {
+              triggerSave();
+              return true;
+            },
+          },
+          ...defaultKeymap,
+          ...historyKeymap,
+        ]),
+        EditorView.updateListener.of((update) => {
+          if (!update.docChanged || applyingExternalReset) return;
+          const next = update.state.doc.toString();
+          currentText = next;
+          onContentChange(next);
+          reportDirty(next !== loadedText);
+        }),
+      ],
+    });
+
+    view = new EditorView({
+      state,
+      parent: editorHost,
+    });
+
+    return () => {
+      view?.destroy();
+      view = null;
+    };
+  });
+
+  $effect(() => {
+    const nextKey = sourceKey(fileName, source);
+    const nextContent = source.content;
+    const nextReadOnly = source.readOnly;
+
+    if (!view) return;
+
+    if (nextReadOnly !== lastReadOnly) {
+      lastReadOnly = nextReadOnly;
+      view.dispatch({
+        effects: readOnlyCompartment.reconfigure(readOnlyExtensions(nextReadOnly)),
+      });
+    }
+
+    if (nextKey !== lastSourceKey) {
+      const sameDocText = view.state.doc.toString() === nextContent;
+      lastSourceKey = nextKey;
+      loadedText = nextContent;
+      currentText = nextContent;
+      if (!sameDocText) {
+        applyingExternalReset = true;
+        try {
+          view.dispatch({
+            changes: { from: 0, to: view.state.doc.length, insert: nextContent },
+            selection: { anchor: 0 },
+            annotations: Transaction.addToHistory.of(false),
+          });
+        } finally {
+          applyingExternalReset = false;
+        }
+      }
+      reportDirty(false);
+    }
+  });
+
+  $effect(() => {
+    const nextConflictHash = conflict?.diskHash ?? null;
+    if (nextConflictHash !== lastConflictHash) {
+      lastConflictHash = nextConflictHash;
+      confirmingNoBackup = false;
+    }
+  });
+</script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
+
+<div class="editor-shell">
+  <header class="editor-header" data-tauri-drag-region>
+    <div class="header-title-group" data-tauri-drag-region>
+      <span class="header-file-name">{fileName}</span>
+      {#if dirty}
+        <span class="unsaved-dot" role="status" aria-label="Unsaved changes"></span>
+      {/if}
+      {#if source.readOnly}
+        <span class="readonly-tag">Read-only</span>
+      {/if}
+    </div>
+
+    <div class="header-actions">
+      <button
+        type="button"
+        class="toolbar-btn"
+        aria-pressed={showPreview}
+        aria-label={showPreview ? "Hide preview" : "Show preview"}
+        data-tooltip
+        onclick={onTogglePreview}
+      >
+        <Columns2 size={16} strokeWidth={1.75} />
+        <span>Preview</span>
+      </button>
+
+      <button
+        type="button"
+        class="toolbar-btn save-btn"
+        disabled={!dirty || saving || source.readOnly || conflict !== null}
+        aria-label="Save changes (Cmd+S)"
+        data-tooltip
+        onclick={triggerSave}
+      >
+        <Save size={16} strokeWidth={1.75} />
+        <span>{saving ? "Saving..." : "Save"}</span>
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label="Close editor (Esc)"
+        data-tooltip
+        onclick={onClose}
+      >
+        <X size={16} strokeWidth={1.75} />
+      </button>
+    </div>
+  </header>
+
+  {#if source.readOnly}
+    <div class="editor-banner" role="status">
+      <div class="banner-message">
+        <Lock size={16} strokeWidth={1.75} />
+        <span>{source.readOnlyReason ?? "This file is read-only."}</span>
+      </div>
+    </div>
+  {/if}
+
+  {#if saveError}
+    <div class="editor-banner error-banner" role="alert">
+      <div class="banner-message">
+        <TriangleAlert size={16} strokeWidth={1.75} />
+        <span>{saveError}</span>
+      </div>
+    </div>
+  {/if}
+
+  {#if conflict !== null}
+    <div class="editor-banner conflict-banner" role="alert">
+      <div class="banner-top-row">
+        <div class="banner-message">
+          <TriangleAlert size={16} strokeWidth={1.75} />
+          <span>This file changed on disk since you loaded it.</span>
+        </div>
+        <div class="banner-actions">
+          <button
+            type="button"
+            class="banner-btn"
+            disabled={saving}
+            onclick={onCompareConflict}
+          >
+            Compare
+          </button>
+          <button
+            bind:this={keepMineButton}
+            type="button"
+            class="banner-btn"
+            disabled={saving || source.readOnly}
+            onclick={handleKeepMineClick}
+          >
+            Keep mine
+          </button>
+          <button
+            type="button"
+            class="banner-btn"
+            disabled={saving}
+            onclick={() => {
+              confirmingNoBackup = false;
+              onTakeTheirs();
+            }}
+          >
+            Take theirs
+          </button>
+        </div>
+      </div>
+
+      {#if confirmingNoBackup}
+        <div class="confirm-strip" role="alertdialog" aria-label="Confirm overwrite without backup">
+          <span class="confirm-copy">
+            History is off (or unavailable) — there is no backup copy of the current file.
+          </span>
+          <div class="banner-actions">
+            <button
+              type="button"
+              class="banner-btn"
+              onclick={cancelKeepMineConfirm}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="banner-btn danger-btn"
+              disabled={saving}
+              onclick={confirmKeepMineWithoutBackup}
+            >
+              Overwrite file
+            </button>
+          </div>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  <div class="editor-split">
+    <div
+      class={showPreview ? "editor-pane-wrap split-left" : "editor-pane-wrap"}
+      bind:this={editorHost}
+      aria-label={`Markdown source editor for ${fileName}`}
+    ></div>
+
+    {#if showPreview}
+      <aside class="preview-pane" aria-label="Sanitized Markdown preview">
+        {#if previewDoc === null}
+          <p class="preview-empty">Preview updates as you edit.</p>
+        {:else if previewDoc.mode === "plainText"}
+          <pre class="editor-preview-plain">{previewDoc.plainText}</pre>
+        {:else}
+          <div class="editor-preview-doc">{@html previewDoc.html}</div>
+        {/if}
+      </aside>
+    {/if}
+  </div>
+</div>
+
+<style>
+  .editor-shell {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--reader);
+    color: var(--text);
+  }
+
+  .editor-header {
+    height: 52px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 16px;
+    background: var(--reader);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .header-title-group {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .header-file-name {
+    font-family: var(--ui-font);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .unsaved-dot {
+    width: 6px;
+    height: 6px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .readonly-tag {
+    flex-shrink: 0;
+    padding: 0 8px;
+    height: 20px;
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+    color: var(--muted);
+    font-family: var(--ui-font);
+    font-size: 11px;
+    line-height: 1;
+  }
+
+  .header-actions {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .toolbar-btn,
+  .banner-btn {
+    height: 28px;
+    padding: 0 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .toolbar-btn:hover:not(:disabled),
+  .banner-btn:hover:not(:disabled),
+  .icon-btn:hover:not(:disabled) {
+    background: var(--selected);
+  }
+
+  .toolbar-btn[aria-pressed="true"] {
+    background: var(--selected);
+  }
+
+  .save-btn:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .danger-btn:not(:disabled) {
+    background: var(--diff-del);
+    color: var(--text);
+  }
+
+  .toolbar-btn:disabled,
+  .banner-btn:disabled,
+  .icon-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .icon-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+  }
+
+  .editor-banner {
+    flex-shrink: 0;
+    padding: 8px 16px;
+    background: var(--list);
+    border-bottom: 1px solid var(--line);
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .error-banner {
+    background: var(--diff-del);
+  }
+
+  .banner-top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .banner-message {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    line-height: 1.4;
+  }
+
+  .banner-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .confirm-strip {
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--reader);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .confirm-copy {
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--text);
+  }
+
+  .editor-split {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .editor-pane-wrap {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    background: var(--reader);
+  }
+
+  .editor-pane-wrap.split-left {
+    border-right: 1px solid var(--line);
+  }
+
+  .preview-pane {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 24px 32px;
+    background: var(--reader);
+  }
+
+  .preview-empty {
+    margin: 0;
+    font-family: var(--ui-font);
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .editor-preview-plain {
+    margin: 0;
+    padding: 16px;
+    background: var(--list);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    font-family: var(--mono-font);
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .editor-preview-doc {
+    max-width: var(--doc-max-width, 72ch);
+    margin: 0 auto;
+    font-family: var(--doc-font-family, Charter, ui-serif, Georgia, serif);
+    font-size: var(--doc-font-size, 17px);
+    line-height: 1.6;
+    color: var(--text);
+    overflow-wrap: break-word;
+  }
+
+  .editor-preview-doc :global(h1),
+  .editor-preview-doc :global(h2),
+  .editor-preview-doc :global(h3),
+  .editor-preview-doc :global(h4),
+  .editor-preview-doc :global(h5),
+  .editor-preview-doc :global(h6) {
+    font-family: var(--ui-font);
+    font-weight: 600;
+    line-height: 1.3;
+    margin: 24px 0 12px;
+  }
+
+  .editor-preview-doc :global(h1) {
+    font-size: 1.7em;
+    margin-top: 0;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .editor-preview-doc :global(h2) {
+    font-size: 1.35em;
+  }
+
+  .editor-preview-doc :global(h3) {
+    font-size: 1.15em;
+  }
+
+  .editor-preview-doc :global(p),
+  .editor-preview-doc :global(ul),
+  .editor-preview-doc :global(ol),
+  .editor-preview-doc :global(blockquote),
+  .editor-preview-doc :global(pre),
+  .editor-preview-doc :global(table) {
+    margin: 0 0 16px;
+  }
+
+  .editor-preview-doc :global(a) {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .editor-preview-doc :global(blockquote) {
+    margin-left: 0;
+    padding: 4px 0 4px 16px;
+    border-left: 2px solid var(--line);
+    color: var(--muted);
+  }
+
+  .editor-preview-doc :global(code) {
+    font-family: var(--mono-font);
+    font-size: 0.85em;
+    background: var(--list);
+    border: 1px solid var(--line);
+    padding: 0 4px;
+    border-radius: 4px;
+  }
+
+  .editor-preview-doc :global(pre) {
+    background: var(--list);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 12px 16px;
+    overflow-x: auto;
+    line-height: 1.5;
+  }
+
+  .editor-preview-doc :global(pre code) {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font-size: 0.85em;
+  }
+
+  .editor-preview-doc :global(table) {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--ui-font);
+    font-size: 13px;
+  }
+
+  .editor-preview-doc :global(th),
+  .editor-preview-doc :global(td) {
+    text-align: left;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+  }
+
+  .editor-preview-doc :global(th) {
+    background: var(--list);
+    font-weight: 600;
+  }
+
+  .editor-preview-doc :global(hr) {
+    border: 0;
+    border-top: 1px solid var(--line);
+    margin: 24px 0;
+  }
+
+  .editor-preview-doc :global(.doc-image) {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 16px 0;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+</style>
