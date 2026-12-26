@@ -20,6 +20,24 @@ pub const MIN_FONT_SIZE: u32 = 13;
 pub const MAX_FONT_SIZE: u32 = 24;
 
 pub const ALLOWED_EDITORS: &[&str] = &["default", "code", "cursor", "zed", "subl"];
+pub const DEFAULT_SORT_BY: &str = "date";
+pub const ALLOWED_SORT_MODES: &[&str] = &["date", "name"];
+pub const DEFAULT_DOC_FONT: &str = "serif";
+pub const ALLOWED_DOC_FONTS: &[&str] = &["serif", "sans"];
+pub const DEFAULT_LINE_WIDTH: u32 = 72;
+pub const ALLOWED_LINE_WIDTHS: &[u32] = &[60, 72, 84];
+
+fn default_sort_by() -> String {
+    DEFAULT_SORT_BY.to_string()
+}
+
+fn default_doc_font() -> String {
+    DEFAULT_DOC_FONT.to_string()
+}
+
+fn default_line_width() -> u32 {
+    DEFAULT_LINE_WIDTH
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +141,14 @@ pub struct AppSettings {
     pub sidebar_width: u32,
     pub font_size: u32,
     pub editor_command: String,
+    #[serde(default)]
+    pub auto_hide_sidebar: bool,
+    #[serde(default = "default_sort_by")]
+    pub sort_by: String,
+    #[serde(default = "default_doc_font")]
+    pub doc_font: String,
+    #[serde(default = "default_line_width")]
+    pub line_width: u32,
 }
 
 impl Default for AppSettings {
@@ -131,6 +157,10 @@ impl Default for AppSettings {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             font_size: DEFAULT_FONT_SIZE,
             editor_command: "default".to_string(),
+            auto_hide_sidebar: false,
+            sort_by: default_sort_by(),
+            doc_font: default_doc_font(),
+            line_width: DEFAULT_LINE_WIDTH,
         }
     }
 }
@@ -143,6 +173,15 @@ impl AppSettings {
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         if !ALLOWED_EDITORS.contains(&self.editor_command.as_str()) {
             self.editor_command = "default".to_string();
+        }
+        if !ALLOWED_SORT_MODES.contains(&self.sort_by.as_str()) {
+            self.sort_by = default_sort_by();
+        }
+        if !ALLOWED_DOC_FONTS.contains(&self.doc_font.as_str()) {
+            self.doc_font = default_doc_font();
+        }
+        if !ALLOWED_LINE_WIDTHS.contains(&self.line_width) {
+            self.line_width = DEFAULT_LINE_WIDTH;
         }
         self
     }
@@ -1025,6 +1064,14 @@ impl Database {
         Ok(rows)
     }
 
+    fn current_sort_by(&self) -> String {
+        self.get_raw_setting("sort_by")
+            .ok()
+            .flatten()
+            .filter(|v| ALLOWED_SORT_MODES.contains(&v.as_str()))
+            .unwrap_or_else(default_sort_by)
+    }
+
     pub fn list_all_files(&self) -> Result<Vec<FileRow>, CoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT
@@ -1036,9 +1083,10 @@ impl Database {
              WHERE f.missing = 0
              ORDER BY f.modified_at DESC, f.id DESC",
         )?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map([], map_file_row)?
             .collect::<Result<Vec<_>, _>>()?;
+        sort_file_rows(&mut rows, &self.current_sort_by());
         Ok(rows)
     }
 
@@ -1055,9 +1103,10 @@ impl Database {
                AND (f.read_hash IS NULL OR f.read_hash != f.current_hash)
              ORDER BY f.modified_at DESC, f.id DESC",
         )?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map([], map_file_row)?
             .collect::<Result<Vec<_>, _>>()?;
+        sort_file_rows(&mut rows, &self.current_sort_by());
         Ok(rows)
     }
 
@@ -1079,9 +1128,10 @@ impl Database {
                f.modified_at DESC,
                lower(f.rel_path) ASC",
         )?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(params![project_id], map_file_row)?
             .collect::<Result<Vec<_>, _>>()?;
+        sort_file_rows(&mut rows, &self.current_sort_by());
         Ok(rows)
     }
 
@@ -1217,6 +1267,20 @@ impl Database {
                 "editor_command" => {
                     settings.editor_command = value;
                 }
+                "auto_hide_sidebar" => {
+                    settings.auto_hide_sidebar = matches!(value.as_str(), "true" | "1");
+                }
+                "sort_by" => {
+                    settings.sort_by = value;
+                }
+                "doc_font" => {
+                    settings.doc_font = value;
+                }
+                "line_width" => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        settings.line_width = v;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1233,6 +1297,17 @@ impl Database {
         stmt.execute(params!["sidebar_width", clean.sidebar_width.to_string()])?;
         stmt.execute(params!["font_size", clean.font_size.to_string()])?;
         stmt.execute(params!["editor_command", &clean.editor_command])?;
+        stmt.execute(params![
+            "auto_hide_sidebar",
+            if clean.auto_hide_sidebar {
+                "true"
+            } else {
+                "false"
+            }
+        ])?;
+        stmt.execute(params!["sort_by", &clean.sort_by])?;
+        stmt.execute(params!["doc_font", &clean.doc_font])?;
+        stmt.execute(params!["line_width", clean.line_width.to_string()])?;
         drop(stmt);
         tx.commit()?;
         Ok(clean)
@@ -1423,6 +1498,18 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
     })
 }
 
+fn sort_file_rows(rows: &mut [FileRow], sort_by: &str) {
+    if sort_by == "name" {
+        rows.sort_by_cached_key(|row| {
+            (
+                row.file_name.to_lowercase(),
+                row.rel_path.to_lowercase(),
+                row.id,
+            )
+        });
+    }
+}
+
 fn status_from_hashes(read_hash: Option<&str>, current_hash: &str) -> FileStatus {
     match read_hash {
         None => FileStatus::Unread,
@@ -1553,5 +1640,165 @@ mod tests {
         ] {
             let _ = db.search_files(tricky, 20).unwrap();
         }
+    }
+
+    #[test]
+    fn settings_extended_round_trip_defaults_and_sanitization() {
+        let db = Database::open_in_memory().unwrap();
+        let defaults = db.get_settings().unwrap();
+        assert_eq!(defaults, AppSettings::default());
+        assert!(!defaults.auto_hide_sidebar);
+        assert_eq!(defaults.sort_by, "date");
+        assert_eq!(defaults.doc_font, "serif");
+        assert_eq!(defaults.line_width, 72);
+
+        let updated = AppSettings {
+            sidebar_width: 320,
+            font_size: 20,
+            editor_command: "cursor".to_string(),
+            auto_hide_sidebar: true,
+            sort_by: "name".to_string(),
+            doc_font: "sans".to_string(),
+            line_width: 84,
+        };
+        assert_eq!(db.update_settings(&updated).unwrap(), updated);
+        assert_eq!(db.get_settings().unwrap(), updated);
+
+        let invalid = AppSettings {
+            sidebar_width: 999,
+            font_size: 5,
+            editor_command: "invalid-editor".to_string(),
+            auto_hide_sidebar: true,
+            sort_by: "size".to_string(),
+            doc_font: "mono".to_string(),
+            line_width: 99,
+        };
+        let sanitized = db.update_settings(&invalid).unwrap();
+        assert_eq!(sanitized.sidebar_width, MAX_SIDEBAR_WIDTH);
+        assert_eq!(sanitized.font_size, MIN_FONT_SIZE);
+        assert_eq!(sanitized.editor_command, "default");
+        assert!(sanitized.auto_hide_sidebar);
+        assert_eq!(sanitized.sort_by, "date");
+        assert_eq!(sanitized.doc_font, "serif");
+        assert_eq!(sanitized.line_width, 72);
+        assert_eq!(db.get_settings().unwrap(), sanitized);
+    }
+
+    #[test]
+    fn list_methods_respect_sort_by_setting() {
+        let dir = TempDir::new().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let alpha = dir.path().join("Alpha.md");
+        let beta = dir.path().join("beta.md");
+        let zebra = dir.path().join("zebra.md");
+        let sub_alpha = sub.join("alpha.md");
+        std::fs::write(&beta, "# Beta\n").unwrap();
+        std::fs::write(&alpha, "# Alpha\n").unwrap();
+        std::fs::write(&sub_alpha, "# Sub Alpha\n").unwrap();
+        std::fs::write(&zebra, "# Zebra\n").unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        let (project, _) = db.add_or_get_project(dir.path()).unwrap();
+        crate::indexer::scan_project(&mut db, project.id).unwrap();
+
+        // Assign deterministic modified_at values: zebra newest, sub/alpha, Alpha, beta oldest.
+        for (path, ts) in [
+            (&beta, 100i64),
+            (&alpha, 200i64),
+            (&sub_alpha, 300i64),
+            (&zebra, 400i64),
+        ] {
+            let canon = std::fs::canonicalize(path).unwrap();
+            let fid = db
+                .find_file_id_by_path(project.id, &canon)
+                .unwrap()
+                .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE files SET modified_at = ?1 WHERE id = ?2",
+                    params![ts, fid],
+                )
+                .unwrap();
+        }
+        // Leave beta unread, mark others read to verify name sorting ignores status order in projects,
+        // and mark all unread for inbox assertions later.
+        let beta_id = db
+            .find_file_id_by_path(project.id, &std::fs::canonicalize(&beta).unwrap())
+            .unwrap()
+            .unwrap();
+        db.mark_unread(beta_id).unwrap();
+
+        // Date sort (default): list_all_files newest-first.
+        let all_date: Vec<String> = db
+            .list_all_files()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.rel_path)
+            .collect();
+        assert_eq!(
+            all_date,
+            vec!["zebra.md", "sub/alpha.md", "Alpha.md", "beta.md"]
+        );
+
+        // Name sort: case-insensitive file_name ASC, then rel_path ASC across all three list methods.
+        db.update_settings(&AppSettings {
+            sort_by: "name".to_string(),
+            ..AppSettings::default()
+        })
+        .unwrap();
+
+        let all_name: Vec<String> = db
+            .list_all_files()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.rel_path)
+            .collect();
+        assert_eq!(
+            all_name,
+            vec!["Alpha.md", "sub/alpha.md", "beta.md", "zebra.md"]
+        );
+
+        let proj_name: Vec<String> = db
+            .list_project_files(project.id)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.rel_path)
+            .collect();
+        assert_eq!(proj_name, all_name);
+
+        for row in db.list_all_files().unwrap() {
+            db.mark_unread(row.id).unwrap();
+        }
+        let inbox_name: Vec<String> = db
+            .list_inbox()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.rel_path)
+            .collect();
+        assert_eq!(inbox_name, all_name);
+
+        // Switch back to date: inbox returns newest-first.
+        db.update_settings(&AppSettings {
+            sort_by: "date".to_string(),
+            ..AppSettings::default()
+        })
+        .unwrap();
+        let inbox_date: Vec<String> = db
+            .list_inbox()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.rel_path)
+            .collect();
+        assert_eq!(inbox_date, all_date);
+
+        // Project list in date mode keeps unread-first (beta.md is unread, others too now).
+        let proj_date: Vec<String> = db
+            .list_project_files(project.id)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.rel_path)
+            .collect();
+        assert_eq!(proj_date, all_date);
     }
 }
