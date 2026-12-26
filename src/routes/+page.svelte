@@ -9,6 +9,7 @@
   import Files from "@lucide/svelte/icons/files";
   import Folder from "@lucide/svelte/icons/folder";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
+  import FolderTree from "@lucide/svelte/icons/folder-tree";
   import Inbox from "@lucide/svelte/icons/inbox";
   import LayoutGrid from "@lucide/svelte/icons/layout-grid";
   import Minus from "@lucide/svelte/icons/minus";
@@ -23,6 +24,8 @@
   import CompareView from "$lib/CompareView.svelte";
   import DocumentPane from "$lib/DocumentPane.svelte";
   import Guide from "$lib/Guide.svelte";
+  import ImportFoldersModal from "$lib/ImportFoldersModal.svelte";
+  import ImportProgressToast from "$lib/ImportProgressToast.svelte";
   import PaneNavigator from "$lib/PaneNavigator.svelte";
   import TaskView from "$lib/TaskView.svelte";
   import TiledStrip, { type TiledHeaderContext } from "$lib/TiledStrip.svelte";
@@ -47,6 +50,7 @@
     CommentRow,
     ComparePayload,
     DemoState,
+    DiscoverProjectsResponse,
     DocFont,
     DocumentDiff,
     DocumentPaneState,
@@ -56,6 +60,7 @@
     FileHistoryPayload,
     FileRow,
     HistoryStatus,
+    ImportProgressPayload,
     IndexedFileChangedPayload,
     IndexedOpenResult,
     IndexedReloadResult,
@@ -195,6 +200,10 @@
   // Modals / overlays
   let settingsOpen = $state(false);
   let guideOpen = $state(false);
+  let importDiscovery = $state<DiscoverProjectsResponse | null>(null);
+  let importDiscovering = $state(false);
+  let importConfirmBusy = $state(false);
+  let importProgress = $state<ImportProgressPayload | null>(null);
   let demoState = $state<DemoState>({
     exists: false,
     edited: false,
@@ -532,6 +541,12 @@
         }),
         listen("inbox-updated", () => {
           scheduleRefreshLists();
+        }),
+        listen<ImportProgressPayload>("folder-import-progress", (event) => {
+          importProgress = event.payload;
+          if (event.payload.status !== "running") {
+            scheduleRefreshLists();
+          }
         }),
         listen("open-guide", () => {
           openGuide();
@@ -2325,8 +2340,64 @@
   async function addFolder(): Promise<void> {
     globalError = null;
     try {
-      const added = await invoke<ProjectSummary | null>("add_project_folder");
-      if (added) await refreshLists();
+      await invoke<boolean>("add_project_folders");
+    } catch (err) {
+      globalError = String(err);
+    }
+  }
+
+  async function importProjectsFromFolder(): Promise<void> {
+    if (importDiscovering) return;
+    globalError = null;
+    importDiscovering = true;
+    try {
+      const discovery = await invoke<DiscoverProjectsResponse | null>(
+        "pick_import_parent",
+      );
+      if (discovery) {
+        importDiscovery = discovery;
+      }
+    } catch (err) {
+      globalError = String(err);
+    } finally {
+      importDiscovering = false;
+    }
+  }
+
+  async function confirmImportDiscovery(
+    batchId: number,
+    candidateIds: number[],
+  ): Promise<void> {
+    if (importConfirmBusy) return;
+    globalError = null;
+    importConfirmBusy = true;
+    try {
+      await invoke<number>("start_folder_import", {
+        batchId,
+        candidateIds,
+      });
+      importDiscovery = null;
+    } catch (err) {
+      globalError = String(err);
+      importDiscovery = null;
+    } finally {
+      importConfirmBusy = false;
+    }
+  }
+
+  function cancelImportDiscovery(): void {
+    importDiscovery = null;
+    void invoke("cancel_import_discovery").catch(() => {});
+  }
+
+  function cancelFolderImport(): void {
+    void invoke("cancel_folder_import").catch(() => {});
+  }
+
+  async function retryFailedImports(): Promise<void> {
+    globalError = null;
+    try {
+      await invoke<number>("retry_failed_imports");
     } catch (err) {
       globalError = String(err);
     }
@@ -2573,6 +2644,7 @@
       autoHideSidebar,
       onToggleAutoHide: (next) => setAutoHideSidebar(next),
       onAddFolder: () => void addFolder(),
+      onImportProjectsFromFolder: () => void importProjectsFromFolder(),
       onMarkAllRead: () => void markAllRead(),
     });
   }
@@ -2733,6 +2805,12 @@
       { id: "act-inbox", label: "Go to Inbox", hint: "", run: () => void switchView("inbox") },
       { id: "act-all", label: "Go to All files", hint: "", run: () => void switchView("all") },
       { id: "act-add", label: "Add a folder", hint: "", run: () => void addFolder() },
+      {
+        id: "act-import-parent",
+        label: "Import projects from a folder",
+        hint: "",
+        run: () => void importProjectsFromFolder(),
+      },
       { id: "act-mark-all", label: "Mark all read", hint: "", run: () => void markAllRead() },
       { id: "act-open", label: "Open file…", hint: "⌘O", run: () => void openFile() },
       {
@@ -2931,6 +3009,11 @@
       if (pendingUrl !== null) {
         event.preventDefault();
         closeLinkModal();
+        return;
+      }
+      if (importDiscovery) {
+        event.preventDefault();
+        cancelImportDiscovery();
         return;
       }
       if (paletteOpen) {
@@ -3228,6 +3311,16 @@
     <button
       type="button"
       class="icon-btn"
+      onclick={() => void importProjectsFromFolder()}
+      disabled={importDiscovering}
+      aria-label="Import projects from a folder"
+      data-tooltip
+    >
+      <FolderTree size={16} strokeWidth={1.75} />
+    </button>
+    <button
+      type="button"
+      class="icon-btn"
       onclick={openSettingsModal}
       aria-label="Settings"
       data-tooltip
@@ -3336,6 +3429,18 @@
       <span class="sidebar-row-label">
         <FolderPlus size={16} strokeWidth={1.75} />
         <span>Add folder</span>
+      </span>
+    </button>
+    <button
+      type="button"
+      class="sidebar-row drawer-add-folder"
+      onclick={() => void importProjectsFromFolder()}
+      disabled={importDiscovering}
+      aria-label="Import projects from a folder"
+    >
+      <span class="sidebar-row-label">
+        <FolderTree size={16} strokeWidth={1.75} />
+        <span>Import projects…</span>
       </span>
     </button>
   </nav>
@@ -4364,6 +4469,14 @@
               <button
                 type="button"
                 class="btn"
+                disabled={importDiscovering}
+                onclick={() => void importProjectsFromFolder()}
+              >
+                Import projects…
+              </button>
+              <button
+                type="button"
+                class="btn"
                 onclick={() => void addFolder()}
               >
                 Add folder
@@ -4581,6 +4694,24 @@
       </div>
     </div>
   </div>
+{/if}
+
+{#if importDiscovery}
+  <ImportFoldersModal
+    discovery={importDiscovery}
+    busy={importConfirmBusy}
+    onConfirm={(batchId, ids) => void confirmImportDiscovery(batchId, ids)}
+    onCancel={cancelImportDiscovery}
+  />
+{/if}
+
+{#if importProgress}
+  <ImportProgressToast
+    progress={importProgress}
+    onCancel={cancelFolderImport}
+    onRetry={() => void retryFailedImports()}
+    onDismiss={() => (importProgress = null)}
+  />
 {/if}
 
 {#if guideOpen}

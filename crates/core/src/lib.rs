@@ -22,8 +22,9 @@ pub use db::{
 pub use diff::{DiffLine, DiffLineKind, DocumentDiff, compute_diff, diff_stats};
 pub use error::CoreError;
 pub use indexer::{
-    IGNORED_DIRS, collect_scan_entries, hash_file_streaming, is_ignored_dir_name,
-    path_has_ignored_dir, scan_project, scan_single_file,
+    FolderSkipReason, IGNORED_DIRS, check_folder_conflict, collect_scan_entries,
+    contains_markdown_file, discover_child_projects, folder_display_name, hash_file_streaming,
+    is_ignored_dir_name, path_has_ignored_dir, scan_project, scan_single_file,
 };
 pub use links::{ExternalUrlInfo, validate_external_url, validate_external_url_info};
 pub use registry::{

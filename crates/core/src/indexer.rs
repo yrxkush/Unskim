@@ -232,6 +232,168 @@ fn build_scanned_entry(
     }))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderSkipReason {
+    Duplicate,
+    InsideExisting { parent_name: String },
+    ContainsExisting { child_name: String },
+    InsideBatch { parent_name: String },
+    ContainsBatch { child_name: String },
+}
+
+impl FolderSkipReason {
+    pub fn message(self) -> String {
+        match self {
+            Self::Duplicate => "Already added".to_string(),
+            Self::InsideExisting { parent_name } => {
+                format!("Inside existing project '{parent_name}'")
+            }
+            Self::ContainsExisting { child_name } => {
+                format!("Contains existing project '{child_name}'")
+            }
+            Self::InsideBatch { parent_name } => format!("Inside '{parent_name}'"),
+            Self::ContainsBatch { child_name } => format!("Contains '{child_name}'"),
+        }
+    }
+}
+
+pub fn folder_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Folder".to_string())
+}
+
+/// Checks whether canonical `candidate` duplicates or nests with any existing or earlier-batch
+/// canonical project root. Uses component-aware `Path::starts_with`, so `/a/proj-2` does not
+/// conflict with `/a/proj`.
+pub fn check_folder_conflict(
+    candidate: &Path,
+    existing: &[(PathBuf, String)],
+    batch_seen: &[(PathBuf, String)],
+) -> Option<FolderSkipReason> {
+    for (root, name) in existing {
+        if candidate == root {
+            return Some(FolderSkipReason::Duplicate);
+        }
+        if candidate.starts_with(root) {
+            return Some(FolderSkipReason::InsideExisting {
+                parent_name: name.clone(),
+            });
+        }
+        if root.starts_with(candidate) {
+            return Some(FolderSkipReason::ContainsExisting {
+                child_name: name.clone(),
+            });
+        }
+    }
+    for (root, name) in batch_seen {
+        if candidate == root {
+            return Some(FolderSkipReason::Duplicate);
+        }
+        if candidate.starts_with(root) {
+            return Some(FolderSkipReason::InsideBatch {
+                parent_name: name.clone(),
+            });
+        }
+        if root.starts_with(candidate) {
+            return Some(FolderSkipReason::ContainsBatch {
+                child_name: name.clone(),
+            });
+        }
+    }
+    None
+}
+
+/// Returns `true` as soon as a single regular Markdown file is found under `root`,
+/// including dotfiles/gitignored paths while pruning `IGNORED_DIRS` and skipping symlinks.
+pub fn contains_markdown_file(root: &Path) -> bool {
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    let root_for_filter = canonical_root.clone();
+    let walker = WalkBuilder::new(&canonical_root)
+        .hidden(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
+        .parents(false)
+        .follow_links(false)
+        .filter_entry(move |entry| {
+            if entry.path() == root_for_filter {
+                return true;
+            }
+            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                return !is_ignored_dir_name(entry.file_name());
+            }
+            true
+        })
+        .build();
+
+    for result in walker {
+        let Ok(dir_entry) = result else {
+            continue;
+        };
+        let path = dir_entry.path();
+        if !dir_entry
+            .file_type()
+            .map(|ft| ft.is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if !is_markdown_path(path) {
+            continue;
+        }
+        if path_has_ignored_dir(&canonical_root, path) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Lists direct child directories of `parent_root` (ignoring symlinks and `IGNORED_DIRS`),
+/// sorted case-insensitively by name, along with whether each contains any Markdown file.
+pub fn discover_child_projects(
+    parent_root: &Path,
+) -> Result<Vec<(PathBuf, String, bool)>, CoreError> {
+    let canonical_parent = fs::canonicalize(parent_root)?;
+    let mut children = Vec::new();
+    for entry in fs::read_dir(&canonical_parent)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let name_os = entry.file_name();
+        if is_ignored_dir_name(&name_os) {
+            continue;
+        }
+        let Ok(canonical_child) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical_child.starts_with(&canonical_parent) {
+            continue;
+        }
+        let name = folder_display_name(&canonical_child);
+        let has_markdown = contains_markdown_file(&canonical_child);
+        children.push((canonical_child, name, has_markdown));
+    }
+    children.sort_by(|a, b| {
+        a.1.to_lowercase()
+            .cmp(&b.1.to_lowercase())
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    Ok(children)
+}
+
 fn stat_parts(metadata: &Metadata) -> (u64, i64, u32) {
     let size = metadata.len();
     let (mtime_secs, mtime_nanos) = match metadata.modified() {
@@ -382,5 +544,65 @@ mod tests {
         let d = crate::diff::compute_diff(&snap, v2).unwrap();
         assert_eq!(d.lines[2].text, "- also drop the old users table");
         assert_eq!(d.hunk_count, 1);
+    }
+
+    #[test]
+    fn folder_conflict_detects_duplicates_and_nesting_without_prefix_false_positives() {
+        let root = TempDir::new().unwrap();
+        let proj = root.path().join("proj");
+        let sibling = root.path().join("proj-2");
+        let child = proj.join("docs");
+        let parent_dir = root.path().to_path_buf();
+        let batch_dir = root.path().join("batch-a");
+        let batch_child = batch_dir.join("sub");
+
+        let existing = vec![(proj.clone(), "proj".to_string())];
+        let batch = vec![(batch_dir.clone(), "batch-a".to_string())];
+
+        assert_eq!(
+            check_folder_conflict(&proj, &existing, &batch),
+            Some(FolderSkipReason::Duplicate)
+        );
+        assert_eq!(
+            check_folder_conflict(&child, &existing, &batch),
+            Some(FolderSkipReason::InsideExisting {
+                parent_name: "proj".to_string()
+            })
+        );
+        assert_eq!(
+            check_folder_conflict(&parent_dir, &existing, &batch),
+            Some(FolderSkipReason::ContainsExisting {
+                child_name: "proj".to_string()
+            })
+        );
+        assert_eq!(
+            check_folder_conflict(&sibling, &existing, &batch),
+            None,
+            "sibling sharing a string prefix must not be treated as nested"
+        );
+        assert_eq!(
+            check_folder_conflict(&batch_child, &existing, &batch),
+            Some(FolderSkipReason::InsideBatch {
+                parent_name: "batch-a".to_string()
+            })
+        );
+        assert_eq!(
+            check_folder_conflict(&batch_dir, &existing, &batch),
+            Some(FolderSkipReason::Duplicate)
+        );
+    }
+
+    #[test]
+    fn contains_markdown_includes_hidden_and_ignores_build_dirs() {
+        let dir = TempDir::new().unwrap();
+        let only_ignored = dir.path().join("ignored-only");
+        fs::create_dir_all(only_ignored.join("node_modules")).unwrap();
+        fs::write(only_ignored.join("node_modules").join("README.md"), "skip").unwrap();
+        assert!(!contains_markdown_file(&only_ignored));
+
+        let with_hidden = dir.path().join("hidden-md");
+        fs::create_dir_all(with_hidden.join(".claude")).unwrap();
+        fs::write(with_hidden.join(".claude").join("plan.md"), "# Plan").unwrap();
+        assert!(contains_markdown_file(&with_hidden));
     }
 }

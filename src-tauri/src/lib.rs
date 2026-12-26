@@ -1,5 +1,6 @@
 mod compare;
 mod context_menu;
+mod import_queue;
 mod window_blur;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -14,16 +15,20 @@ use compare::{
     ComparePayload, RestoreResult, SaveFileResponse, build_compare_payload, consume_if_self_write,
     write_and_sync_file,
 };
+use import_queue::{
+    DiscoverProjectsResponse, ImportItemOutcome, ImportQueueState, discover_parent_candidates,
+    spawn_import_worker,
+};
 use md_core::history::{HistoryStatus, HistoryStore, VersionMeta, VersionSource};
 use md_core::links::{ExternalUrlInfo, validate_external_url, validate_external_url_info};
 use md_core::writer::{EditableSource, LineEnding, load_editable_source, reconstruct_bytes};
 use md_core::{
     AppSettings, CommentRow, CommentStatus, DEFAULT_DEBOUNCE, Database, DocumentDiff, FileId,
     FileRegistry, FileRow, MAX_RENDER_BYTES, ProjectFsEvent, ProjectSummary, ProjectWatcher,
-    ReloadResult, RenderedDocument, SearchHit, SingleFileWatcher, blake3_hex, collect_scan_entries,
-    compute_diff, diff_stats, find_quote_anchor, format_comments_for_agent, is_markdown_path,
-    open_contained_regular_file, read_file_bytes_contained, render_document_bytes,
-    scan_single_file,
+    ReloadResult, RenderedDocument, SearchHit, SingleFileWatcher, blake3_hex,
+    check_folder_conflict, collect_scan_entries, compute_diff, diff_stats, find_quote_anchor,
+    folder_display_name, format_comments_for_agent, is_markdown_path, open_contained_regular_file,
+    read_file_bytes_contained, render_document_bytes, scan_single_file,
 };
 use serde::{Deserialize, Serialize};
 use tauri::menu::{
@@ -96,6 +101,8 @@ struct AppState {
     active_session_file: Mutex<Option<FileId>>,
     active_indexed_file: Mutex<Option<i64>>,
     scan_coord: Mutex<ScanCoord>,
+    import_queue: Arc<Mutex<ImportQueueState>>,
+    import_cancel: Arc<AtomicBool>,
     /// Last-read snapshot bytes for recent viewing sessions so `d` toggle and live reload
     /// keep diffing against the version the user actually last read.
     session_baselines: Mutex<BaselineCache>,
@@ -1148,7 +1155,38 @@ async fn list_project_files(app: AppHandle, project_id: i64) -> Result<Vec<FileR
 }
 
 #[tauri::command]
-async fn add_project_folder(app: AppHandle) -> Result<Option<ProjectSummary>, String> {
+async fn add_project_folders(app: AppHandle) -> Result<bool, String> {
+    let (tx, rx) = mpsc::channel();
+    app.dialog().file().pick_folders(move |picked| {
+        let _ = tx.send(picked);
+    });
+
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|err| format!("Could not open folder picker: {err}. Try again."))?
+        .map_err(|_| "Folder picker closed unexpectedly. Try again.".to_string())?;
+
+    let Some(folder_paths) = picked else {
+        return Ok(false);
+    };
+    if folder_paths.is_empty() {
+        return Ok(false);
+    }
+
+    let mut items = Vec::with_capacity(folder_paths.len());
+    for folder_path in folder_paths {
+        let path = folder_path.into_path().map_err(|err| {
+            format!("Selected item is not a local folder: {err}. Pick local folders.")
+        })?;
+        items.push((folder_display_name(&path), path));
+    }
+
+    enqueue_folder_imports(&app, items)?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn pick_import_parent(app: AppHandle) -> Result<Option<DiscoverProjectsResponse>, String> {
     let (tx, rx) = mpsc::channel();
     app.dialog().file().pick_folder(move |picked| {
         let _ = tx.send(picked);
@@ -1163,13 +1201,83 @@ async fn add_project_folder(app: AppHandle) -> Result<Option<ProjectSummary>, St
         return Ok(None);
     };
 
-    let path = folder_path.into_path().map_err(|err| {
+    let parent_path = folder_path.into_path().map_err(|err| {
         format!("Selected item is not a local folder: {err}. Pick a local folder.")
     })?;
 
-    tauri::async_runtime::spawn_blocking(move || add_folder_inner(&app, &path).map(Some))
-        .await
-        .map_err(|err| format!("Could not add folder: {err}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let existing_roots = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.list_project_records()
+                .map_err(|err| format!("Could not load projects: {err}"))?
+                .into_iter()
+                .map(|p| (p.root, p.name))
+                .collect::<Vec<_>>()
+        };
+        let mut queue = state
+            .import_queue
+            .lock()
+            .map_err(|_| "Import queue lock failed. Restart the app.".to_string())?;
+        discover_parent_candidates(&parent_path, &existing_roots, &mut queue).map(Some)
+    })
+    .await
+    .map_err(|err| format!("Could not scan subfolders: {err}"))?
+}
+
+#[tauri::command]
+fn cancel_import_discovery(app: AppHandle) {
+    if let Ok(mut queue) = app.state::<AppState>().import_queue.lock() {
+        queue.clear_discovery();
+    }
+}
+
+#[tauri::command]
+async fn start_folder_import(
+    app: AppHandle,
+    batch_id: u64,
+    candidate_ids: Vec<u64>,
+) -> Result<usize, String> {
+    let items = {
+        let state = app.state::<AppState>();
+        let mut queue = state
+            .import_queue
+            .lock()
+            .map_err(|_| "Import queue lock failed. Restart the app.".to_string())?;
+        queue.take_discovered_paths(batch_id, &candidate_ids)?
+    };
+    let count = items.len();
+    if count > 0 {
+        enqueue_folder_imports(&app, items)?;
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+fn cancel_folder_import(app: AppHandle) {
+    app.state::<AppState>()
+        .import_cancel
+        .store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn retry_failed_imports(app: AppHandle) -> Result<usize, String> {
+    let items = {
+        let state = app.state::<AppState>();
+        let mut queue = state
+            .import_queue
+            .lock()
+            .map_err(|_| "Import queue lock failed. Restart the app.".to_string())?;
+        queue.take_failed_for_retry()
+    };
+    let count = items.len();
+    if count > 0 {
+        enqueue_folder_imports(&app, items)?;
+    }
+    Ok(count)
 }
 
 #[tauri::command]
@@ -2396,183 +2504,286 @@ fn add_folder_inner(app: &AppHandle, path: &Path) -> Result<ProjectSummary, Stri
     Ok(summary)
 }
 
-fn spawn_project_scan(app: AppHandle, project_id: i64) {
-    {
-        let state = app.state::<AppState>();
-        let Ok(mut coord) = state.scan_coord.lock() else {
-            return;
-        };
-        if !coord.scanning.insert(project_id) {
-            return;
-        }
+fn enqueue_folder_imports(app: &AppHandle, items: Vec<(String, PathBuf)>) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let queue = state.import_queue.clone();
+    let cancel_flag = state.import_cancel.clone();
+    let should_spawn = {
+        let mut guard = queue
+            .lock()
+            .map_err(|_| "Import queue lock failed. Restart the app.".to_string())?;
+        guard.enqueue(items, &cancel_flag)
+    };
+    if !should_spawn {
+        return Ok(());
     }
 
+    let app_for_work = app.clone();
+    let app_for_emit = app.clone();
+    spawn_import_worker(
+        queue,
+        cancel_flag,
+        move |_name, path| process_import_item(&app_for_work, path),
+        move |payload| {
+            let _ = app_for_emit.emit("folder-import-progress", payload);
+        },
+    )?;
+    Ok(())
+}
+
+fn process_import_item(app: &AppHandle, path: &Path) -> ImportItemOutcome {
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(err) => return ImportItemOutcome::Failed(format!("Could not open folder: {err}")),
+    };
+    if !canonical.is_dir() {
+        return ImportItemOutcome::Failed("Path is not a folder.".to_string());
+    }
+
+    let state = app.state::<AppState>();
+    let existing = match state.db.lock() {
+        Ok(db) => match db.list_project_records() {
+            Ok(records) => records
+                .into_iter()
+                .map(|r| (r.root, r.name))
+                .collect::<Vec<_>>(),
+            Err(err) => {
+                return ImportItemOutcome::Failed(format!("Could not read projects: {err}"));
+            }
+        },
+        Err(_) => return ImportItemOutcome::Failed("Database lock failed.".to_string()),
+    };
+    if let Some(reason) = check_folder_conflict(&canonical, &existing, &[]) {
+        return ImportItemOutcome::Skipped(reason.message());
+    }
+
+    let (record, created) = match state.db.lock() {
+        Ok(db) => match db.add_or_get_project(&canonical) {
+            Ok(res) => res,
+            Err(err) => return ImportItemOutcome::Failed(format!("Could not add folder: {err}")),
+        },
+        Err(_) => return ImportItemOutcome::Failed("Database lock failed.".to_string()),
+    };
+    if !created {
+        return ImportItemOutcome::Skipped("Already added".to_string());
+    }
+
+    if !record.muted
+        && let Ok(mut guard) = state.project_watcher.lock()
+        && let Some(watcher) = guard.as_mut()
+    {
+        let _ = watcher.add_root(record.id, &record.root);
+    }
+
+    if let Err(err) = scan_project_sync(app, record.id, false) {
+        // Remove the newly inserted DB row and watcher so Retry can run cleanly.
+        if let Ok(mut guard) = state.project_watcher.lock()
+            && let Some(watcher) = guard.as_mut()
+        {
+            watcher.remove_root(record.id);
+        }
+        if let Ok(db) = state.db.lock() {
+            let _ = db.remove_project(record.id);
+        }
+        let _ = app.emit("inbox-updated", ());
+        return ImportItemOutcome::Failed(err);
+    }
+
+    ImportItemOutcome::Added
+}
+
+fn spawn_project_scan(app: AppHandle, project_id: i64) {
     thread::Builder::new()
         .name(format!("scan-project-{project_id}"))
         .spawn(move || {
-            let state = app.state::<AppState>();
-            let prep = state.db.lock().ok().and_then(|db| {
-                let project = db.get_project(project_id).ok()??;
-                let existing = db.existing_files_map(project_id).ok()?;
-                Some((project, existing))
-            });
+            let _ = scan_project_sync(&app, project_id, true);
+        })
+        .ok();
+}
 
-            let mut changed_events: Vec<IndexedFileChangedPayload> = Vec::new();
-            if let Some((project, existing)) = prep {
-                let mark_all_read = !project.initial_scan_completed;
-                match collect_scan_entries(&project.root, &existing) {
-                    Ok(entries) => {
-                        let seen_paths: HashSet<&Path> =
-                            entries.iter().map(|e| e.canonical_path.as_path()).collect();
-                        let scan_out = state.db.lock().ok().and_then(|mut db| {
-                            let (_stats, _changed_paths) = db
-                                .apply_scan_batch_with_existing(
-                                    project_id,
-                                    &existing,
-                                    &entries,
-                                    mark_all_read,
-                                    true,
-                                    mark_all_read,
-                                )
-                                .ok()?;
-                            let mut diff_lookup: Vec<(i64, PathBuf, Vec<u8>)> = Vec::new();
-                            for e in &entries {
-                                let Some(prev) = existing.get(&e.canonical_path) else {
-                                    continue;
-                                };
-                                if !mark_all_read
-                                    && (prev.current_hash != e.current_hash || prev.missing)
-                                    && let Some(fid) = db
-                                        .find_file_id_by_path(project_id, &e.canonical_path)
-                                        .ok()
-                                        .flatten()
-                                {
-                                    changed_events.push(IndexedFileChangedPayload {
-                                        file_id: fid,
-                                        missing: false,
-                                    });
-                                    if prev.current_hash != e.current_hash
-                                        && let Some(snap) = db.get_snapshot(fid).ok().flatten()
-                                    {
-                                        diff_lookup.push((fid, e.canonical_path.clone(), snap));
-                                    }
-                                }
-                            }
-                            for (path, meta) in &existing {
-                                if !meta.missing
-                                    && !seen_paths.contains(path.as_path())
-                                    && let Some(fid) =
-                                        db.find_file_id_by_path(project_id, path).ok().flatten()
-                                {
-                                    changed_events.push(IndexedFileChangedPayload {
-                                        file_id: fid,
-                                        missing: true,
-                                    });
-                                }
-                            }
-                            let pending_search =
-                                db.pending_search_docs(project_id).unwrap_or_default();
-                            Some((diff_lookup, pending_search))
-                        });
+fn scan_project_sync(
+    app: &AppHandle,
+    project_id: i64,
+    emit_error_banner: bool,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    {
+        let Ok(mut coord) = state.scan_coord.lock() else {
+            return Err("Scanner lock failed. Restart the app.".to_string());
+        };
+        if !coord.scanning.insert(project_id) {
+            return Ok(());
+        }
+    }
 
-                        if let Some((diff_lookup, pending_search)) = scan_out {
-                            // Compute diff stats off-lock with containment checks.
-                            let diff_updates: Vec<(i64, usize, usize)> = diff_lookup
-                                .into_iter()
-                                .filter_map(|(fid, path, snap)| {
-                                    let bytes =
-                                        read_contained_bytes_for_diff(&path, &project.root)?;
-                                    let (added, removed) = diff_stats(&snap, &bytes);
-                                    Some((fid, added, removed))
-                                })
-                                .collect();
+    let prep = state.db.lock().ok().and_then(|db| {
+        let project = db.get_project(project_id).ok()??;
+        let existing = db.existing_files_map(project_id).ok()?;
+        Some((project, existing))
+    });
 
-                            // Read pending search docs off-lock with containment checks.
-                            let search_batch: Vec<(i64, String, String, String)> = pending_search
-                                .into_iter()
-                                .map(|(fid, root, file_name, rel_path, path)| {
-                                    let content = read_contained_bytes_for_diff(&path, &root)
-                                        .map(|b| String::from_utf8_lossy(&b).into_owned())
-                                        .unwrap_or_default();
-                                    (fid, file_name, rel_path, content)
-                                })
-                                .collect();
-
-                            // Record offline changes / baseline versions in history (1 version per file).
-                            if let Ok(mut hist_guard) = state.history.lock()
-                                && let Some(store) = hist_guard.as_mut()
-                                && store.is_enabled().unwrap_or(false)
+    let mut changed_events: Vec<IndexedFileChangedPayload> = Vec::new();
+    let mut scan_err: Option<String> = None;
+    if let Some((project, existing)) = prep {
+        let mark_all_read = !project.initial_scan_completed;
+        match collect_scan_entries(&project.root, &existing) {
+            Ok(entries) => {
+                let seen_paths: HashSet<&Path> =
+                    entries.iter().map(|e| e.canonical_path.as_path()).collect();
+                let scan_out = state.db.lock().ok().and_then(|mut db| {
+                    let (_stats, _changed_paths) = db
+                        .apply_scan_batch_with_existing(
+                            project_id,
+                            &existing,
+                            &entries,
+                            mark_all_read,
+                            true,
+                            mark_all_read,
+                        )
+                        .ok()?;
+                    let mut diff_lookup: Vec<(i64, PathBuf, Vec<u8>)> = Vec::new();
+                    for e in &entries {
+                        let Some(prev) = existing.get(&e.canonical_path) else {
+                            continue;
+                        };
+                        if !mark_all_read
+                            && (prev.current_hash != e.current_hash || prev.missing)
+                            && let Some(fid) = db
+                                .find_file_id_by_path(project_id, &e.canonical_path)
+                                .ok()
+                                .flatten()
+                        {
+                            changed_events.push(IndexedFileChangedPayload {
+                                file_id: fid,
+                                missing: false,
+                            });
+                            if prev.current_hash != e.current_hash
+                                && let Some(snap) = db.get_snapshot(fid).ok().flatten()
                             {
-                                for e in &entries {
-                                    let prev = existing.get(&e.canonical_path);
-                                    let is_new_or_changed = match prev {
-                                        None => true,
-                                        Some(p) => p.current_hash != e.current_hash,
-                                    };
-                                    if is_new_or_changed
-                                        && let Some(bytes) = read_contained_bytes_for_diff(
-                                            &e.canonical_path,
-                                            &project.root,
-                                        )
-                                    {
-                                        if prev.is_none() {
-                                            let _ = store.record_baseline_if_missing(
-                                                &e.canonical_path,
-                                                &bytes,
-                                                mark_all_read,
-                                            );
-                                        } else {
-                                            let _ = store.record_version(
-                                                &e.canonical_path,
-                                                &bytes,
-                                                VersionSource::Outside,
-                                                mark_all_read,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (!diff_updates.is_empty() || !search_batch.is_empty())
-                                && let Ok(db) = state.db.lock()
-                            {
-                                for (fid, added, removed) in diff_updates {
-                                    let _ = db.set_file_diff_counts(fid, added, removed);
-                                }
-                                let _ = db.upsert_search_docs_batch(&search_batch);
+                                diff_lookup.push((fid, e.canonical_path.clone(), snap));
                             }
                         }
                     }
-                    Err(err) => {
-                        queue_or_emit_error(
-                            &app,
-                            format!("Could not scan folder '{}': {err}", project.name),
-                        );
+                    for (path, meta) in &existing {
+                        if !meta.missing
+                            && !seen_paths.contains(path.as_path())
+                            && let Some(fid) =
+                                db.find_file_id_by_path(project_id, path).ok().flatten()
+                        {
+                            changed_events.push(IndexedFileChangedPayload {
+                                file_id: fid,
+                                missing: true,
+                            });
+                        }
                     }
-                }
-            }
+                    let pending_search = db.pending_search_docs(project_id).unwrap_or_default();
+                    Some((diff_lookup, pending_search))
+                });
 
-            let buffered = {
-                if let Ok(mut coord) = state.scan_coord.lock() {
-                    coord.scanning.remove(&project_id);
-                    coord.buffered.remove(&project_id).unwrap_or_default()
+                if let Some((diff_lookup, pending_search)) = scan_out {
+                    // Compute diff stats off-lock with containment checks.
+                    let diff_updates: Vec<(i64, usize, usize)> = diff_lookup
+                        .into_iter()
+                        .filter_map(|(fid, path, snap)| {
+                            let bytes = read_contained_bytes_for_diff(&path, &project.root)?;
+                            let (added, removed) = diff_stats(&snap, &bytes);
+                            Some((fid, added, removed))
+                        })
+                        .collect();
+
+                    // Read pending search docs off-lock with containment checks.
+                    let search_batch: Vec<(i64, String, String, String)> = pending_search
+                        .into_iter()
+                        .map(|(fid, root, file_name, rel_path, path)| {
+                            let content = read_contained_bytes_for_diff(&path, &root)
+                                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                .unwrap_or_default();
+                            (fid, file_name, rel_path, content)
+                        })
+                        .collect();
+
+                    // Record offline changes / baseline versions in history (1 version per file).
+                    if let Ok(mut hist_guard) = state.history.lock()
+                        && let Some(store) = hist_guard.as_mut()
+                        && store.is_enabled().unwrap_or(false)
+                    {
+                        for e in &entries {
+                            let prev = existing.get(&e.canonical_path);
+                            let is_new_or_changed = match prev {
+                                None => true,
+                                Some(p) => p.current_hash != e.current_hash,
+                            };
+                            if is_new_or_changed
+                                && let Some(bytes) =
+                                    read_contained_bytes_for_diff(&e.canonical_path, &project.root)
+                            {
+                                if prev.is_none() {
+                                    let _ = store.record_baseline_if_missing(
+                                        &e.canonical_path,
+                                        &bytes,
+                                        mark_all_read,
+                                    );
+                                } else {
+                                    let _ = store.record_version(
+                                        &e.canonical_path,
+                                        &bytes,
+                                        VersionSource::Outside,
+                                        mark_all_read,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if (!diff_updates.is_empty() || !search_batch.is_empty())
+                        && let Ok(db) = state.db.lock()
+                    {
+                        for (fid, added, removed) in diff_updates {
+                            let _ = db.set_file_diff_counts(fid, added, removed);
+                        }
+                        let _ = db.upsert_search_docs_batch(&search_batch);
+                    }
                 } else {
-                    Vec::new()
+                    scan_err = Some(format!(
+                        "Could not save scan results for '{}'.",
+                        project.name
+                    ));
                 }
-            };
-
-            // Re-process any events that arrived during the scan so real edits aren't lost.
-            for path in buffered {
-                process_project_fs_event(&app, project_id, &path);
             }
-
-            for payload in changed_events {
-                let _ = app.emit("indexed-file-changed", payload);
+            Err(err) => {
+                let msg = format!("Could not scan folder '{}': {err}", project.name);
+                if emit_error_banner {
+                    queue_or_emit_error(app, msg.clone());
+                }
+                scan_err = Some(msg);
             }
-            let _ = app.emit("inbox-updated", ());
-            sync_dock_badge(&app);
-        })
-        .ok();
+        }
+    }
+
+    let buffered = {
+        if let Ok(mut coord) = state.scan_coord.lock() {
+            coord.scanning.remove(&project_id);
+            coord.buffered.remove(&project_id).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    };
+
+    // Re-process any events that arrived during the scan so real edits aren't lost.
+    for path in buffered {
+        process_project_fs_event(app, project_id, &path);
+    }
+
+    for payload in changed_events {
+        let _ = app.emit("indexed-file-changed", payload);
+    }
+    let _ = app.emit("inbox-updated", ());
+    sync_dock_badge(app);
+
+    match scan_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Path) {
@@ -3018,6 +3229,8 @@ pub fn run() {
                 active_session_file: Mutex::new(None),
                 active_indexed_file: Mutex::new(None),
                 scan_coord: Mutex::new(ScanCoord::default()),
+                import_queue: Arc::new(Mutex::new(ImportQueueState::default())),
+                import_cancel: Arc::new(AtomicBool::new(false)),
                 session_baselines: Mutex::new(BaselineCache::default()),
             });
 
@@ -3118,7 +3331,12 @@ pub fn run() {
             list_all_files,
             list_projects,
             list_project_files,
-            add_project_folder,
+            add_project_folders,
+            pick_import_parent,
+            cancel_import_discovery,
+            start_folder_import,
+            cancel_folder_import,
+            retry_failed_imports,
             add_claude_plans_folder,
             toggle_project_muted,
             remove_project,

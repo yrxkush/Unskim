@@ -38,6 +38,38 @@ export interface ProjectSummary {
   totalCount: number;
 }
 
+export interface FolderImportCandidate {
+  id: number;
+  name: string;
+  hasMarkdown: boolean;
+  preselected: boolean;
+  skipReason: string | null;
+}
+
+export interface DiscoverProjectsResponse {
+  batchId: number;
+  parentName: string;
+  candidates: FolderImportCandidate[];
+}
+
+export interface ImportIssue {
+  name: string;
+  reason: string;
+}
+
+export interface ImportProgressPayload {
+  status: "running" | "done" | "cancelled";
+  index: number;
+  total: number;
+  currentName: string | null;
+  added: number;
+  skipped: number;
+  failed: number;
+  skippedDetails: ImportIssue[];
+  failedDetails: ImportIssue[];
+  canRetry: boolean;
+}
+
 export interface FileRow {
   id: number;
   projectId: number;

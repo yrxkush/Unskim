@@ -252,6 +252,7 @@ export interface SidebarMenuOptions {
   autoHideSidebar: boolean;
   onToggleAutoHide: (next: boolean) => void;
   onAddFolder: () => void;
+  onImportProjectsFromFolder?: () => void;
   onMarkAllRead: () => void;
 }
 
@@ -272,6 +273,14 @@ export async function showSidebarMenu(
       text: "Add folder…",
       action: () => opts.onAddFolder(),
     }),
+    ...(opts.onImportProjectsFromFolder
+      ? [
+          f.item({
+            text: "Import projects from a folder…",
+            action: () => opts.onImportProjectsFromFolder?.(),
+          }),
+        ]
+      : []),
     f.item({
       text: "Mark all read",
       action: () => opts.onMarkAllRead(),
