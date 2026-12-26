@@ -1,12 +1,23 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { flip } from "svelte/animate";
+  import { onMount, tick } from "svelte";
+  import type { TransitionConfig } from "svelte/transition";
+  import GripVertical from "@lucide/svelte/icons/grip-vertical";
   import X from "@lucide/svelte/icons/x";
+  import {
+    MOTION_DURATION_MS,
+    motionDuration,
+    motionEase,
+    playDropSettle,
+    prefersReducedMotion,
+  } from "$lib/motion";
   import type { DocumentPaneState } from "$lib/types";
 
   type ElementAttachment = (node: HTMLElement) => () => void;
 
-  const DRAG_THRESHOLD_PX = 5;
   const MAX_PREVIEW_CHARS = 280;
+  const AUTO_SCROLL_EDGE_PX = 48;
+  const AUTO_SCROLL_MAX_PX = 14;
 
   interface Props {
     panes: DocumentPaneState[];
@@ -34,7 +45,8 @@
   let rows = $derived(Math.max(1, Math.ceil(panes.length / cols)));
 
   let selectedIndex = $state(0);
-  let gridEl = $state<HTMLElement | null>(null);
+  let sectionEl = $state<HTMLElement | null>(null);
+  let gridEl = $state<HTMLDivElement | null>(null);
   const tileEls = new Map<string, HTMLElement>();
   const tileBtnEls = new Map<string, HTMLElement>();
   const tileAttachments = new Map<string, ElementAttachment>();
@@ -43,11 +55,16 @@
   let dragState = $state<{
     paneId: string;
     pointerId: number;
-    startX: number;
-    startY: number;
-    moved: boolean;
+    originalOrder: string[];
+    grabCenterOffsetX: number;
+    grabCenterOffsetY: number;
+    pointerClientX: number;
+    pointerClientY: number;
+    offsetX: number;
+    offsetY: number;
   } | null>(null);
-  let suppressNextClick = false;
+  let dragWindowCleanup: (() => void) | null = null;
+  let dragAutoScrollRaf: number | null = null;
 
   let tileEntries = $derived(
     panes.map((pane, idx) => ({
@@ -62,9 +79,17 @@
           : "",
       folder: folderLabel(pane),
       preview: extractPlainPreview(pane),
-      isDragging: dragState?.paneId === pane.paneId && dragState.moved,
+      isDragging: dragState?.paneId === pane.paneId,
     })),
   );
+
+  function taskViewTransition(_node: Element): TransitionConfig {
+    return {
+      duration: motionDuration(),
+      easing: motionEase,
+      css: (t) => `opacity: ${t}; transform: scale(${0.97 + 0.03 * t});`,
+    };
+  }
 
   onMount(() => {
     const initialIdx = panes.findIndex((p) => p.paneId === focusedPaneId);
@@ -72,8 +97,11 @@
     queueMicrotask(() => {
       const target = panes[selectedIndex];
       if (target) tileBtnEls.get(target.paneId)?.focus();
-      else gridEl?.focus();
+      else sectionEl?.focus();
     });
+    return () => {
+      clearDragListeners();
+    };
   });
 
   $effect(() => {
@@ -171,50 +199,76 @@
     return `${Math.floor(diff / 86400)}d`;
   }
 
-  function handlePointerDown(paneId: string, event: PointerEvent): void {
-    if (event.button !== 0 || panes.length < 2) return;
-    if ((event.target as HTMLElement | null)?.closest(".tile-close-btn")) {
-      return;
+  function stopAutoScroll(): void {
+    if (dragAutoScrollRaf !== null) {
+      cancelAnimationFrame(dragAutoScrollRaf);
+      dragAutoScrollRaf = null;
     }
-    const el = event.currentTarget as HTMLElement;
-    el.setPointerCapture(event.pointerId);
+  }
+
+  function clearDragListeners(): void {
+    stopAutoScroll();
+    if (dragWindowCleanup) {
+      dragWindowCleanup();
+      dragWindowCleanup = null;
+    }
+  }
+
+  function syncDraggedOffset(pointerId: number): void {
+    const current = dragState;
+    if (!current || current.pointerId !== pointerId || !gridEl) return;
+    const draggedEl = tileEls.get(current.paneId);
+    if (!draggedEl) return;
+    const freshRect = gridEl.getBoundingClientRect();
+    const desiredCenterX =
+      current.pointerClientX - freshRect.left - current.grabCenterOffsetX;
+    const desiredCenterY =
+      current.pointerClientY - freshRect.top - current.grabCenterOffsetY;
+    const offsetX =
+      desiredCenterX - (draggedEl.offsetLeft + draggedEl.offsetWidth / 2);
+    const offsetY =
+      desiredCenterY - (draggedEl.offsetTop + draggedEl.offsetHeight / 2);
     dragState = {
-      paneId,
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      moved: false,
+      ...current,
+      offsetX,
+      offsetY,
     };
   }
 
-  function handlePointerMove(event: PointerEvent): void {
-    if (!dragState || event.pointerId !== dragState.pointerId) return;
-    if (!dragState.moved) {
-      const dx = event.clientX - dragState.startX;
-      const dy = event.clientY - dragState.startY;
-      if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
-      dragState = { ...dragState, moved: true };
-    }
+  function updateDragFromPointer(clientX: number, clientY: number): void {
+    const current = dragState;
+    if (!current || !gridEl) return;
 
     const ids = panes.map((p) => p.paneId);
-    const curIdx = ids.indexOf(dragState.paneId);
+    const curIdx = ids.indexOf(current.paneId);
     if (curIdx === -1) return;
 
+    const gridRect = gridEl.getBoundingClientRect();
+    const px = clientX - gridRect.left;
+    const py = clientY - gridRect.top;
+
+    // Hit-test against layout offsetLeft/offsetTop so flip transforms never cause swap jitter.
     let hitIdx = -1;
     for (let i = 0; i < ids.length; i++) {
       const el = tileEls.get(ids[i]);
       if (!el) continue;
-      const rect = el.getBoundingClientRect();
       if (
-        event.clientX >= rect.left &&
-        event.clientX <= rect.right &&
-        event.clientY >= rect.top &&
-        event.clientY <= rect.bottom
+        px >= el.offsetLeft &&
+        px <= el.offsetLeft + el.offsetWidth &&
+        py >= el.offsetTop &&
+        py <= el.offsetTop + el.offsetHeight
       ) {
         hitIdx = i;
         break;
       }
     }
+
+    const pointerId = current.pointerId;
+    dragState = {
+      ...current,
+      pointerClientX: clientX,
+      pointerClientY: clientY,
+    };
 
     if (hitIdx !== -1 && hitIdx !== curIdx) {
       const next = [...ids];
@@ -222,30 +276,159 @@
       next.splice(hitIdx, 0, moved);
       selectedIndex = hitIdx;
       onReorder(next);
+      // Wait for Svelte to move the DOM slot before reading offsetLeft/offsetTop.
+      void tick().then(() => syncDraggedOffset(pointerId));
+    } else {
+      syncDraggedOffset(pointerId);
     }
   }
 
-  function handlePointerUp(event: PointerEvent): void {
-    if (!dragState || event.pointerId !== dragState.pointerId) return;
-    const el = event.currentTarget as HTMLElement;
-    if (el.hasPointerCapture(event.pointerId)) {
-      el.releasePointerCapture(event.pointerId);
+  function stepAutoScroll(): void {
+    const current = dragState;
+    if (!current || !sectionEl) {
+      dragAutoScrollRaf = null;
+      return;
     }
-    const wasDrag = dragState.moved;
+    const rect = sectionEl.getBoundingClientRect();
+    let deltaY = 0;
+    if (current.pointerClientY < rect.top + AUTO_SCROLL_EDGE_PX) {
+      const ratio = Math.min(
+        1,
+        (rect.top + AUTO_SCROLL_EDGE_PX - current.pointerClientY) /
+          AUTO_SCROLL_EDGE_PX,
+      );
+      deltaY = -Math.ceil(ratio * AUTO_SCROLL_MAX_PX);
+    } else if (current.pointerClientY > rect.bottom - AUTO_SCROLL_EDGE_PX) {
+      const ratio = Math.min(
+        1,
+        (current.pointerClientY - (rect.bottom - AUTO_SCROLL_EDGE_PX)) /
+          AUTO_SCROLL_EDGE_PX,
+      );
+      deltaY = Math.ceil(ratio * AUTO_SCROLL_MAX_PX);
+    }
+    if (deltaY !== 0) {
+      const prev = sectionEl.scrollTop;
+      sectionEl.scrollTop += deltaY;
+      if (sectionEl.scrollTop !== prev) {
+        updateDragFromPointer(current.pointerClientX, current.pointerClientY);
+      }
+    }
+    dragAutoScrollRaf = requestAnimationFrame(stepAutoScroll);
+  }
+
+  function finishDrag(cancelled: boolean): void {
+    const current = dragState;
+    clearDragListeners();
+    if (!current) return;
+    const draggedEl = tileEls.get(current.paneId);
+    const fromTransform = `translate3d(${current.offsetX}px, ${current.offsetY}px, 0) scale(1.03)`;
     dragState = null;
-    if (wasDrag) {
-      suppressNextClick = true;
-      setTimeout(() => {
-        suppressNextClick = false;
-      }, 0);
+
+    if (cancelled) {
+      const curIds = panes.map((p) => p.paneId);
+      const changed =
+        curIds.length !== current.originalOrder.length ||
+        curIds.some((id, idx) => id !== current.originalOrder[idx]);
+      if (changed) {
+        onReorder(current.originalOrder);
+        const restoredIdx = current.originalOrder.indexOf(current.paneId);
+        if (restoredIdx >= 0) selectedIndex = restoredIdx;
+      }
     }
+    playDropSettle(draggedEl, fromTransform);
+  }
+
+  function handleGripPointerDown(paneId: string, event: PointerEvent): void {
+    if (event.button !== 0 || panes.length < 2 || !gridEl) return;
+    const tileEl = tileEls.get(paneId);
+    if (!tileEl) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    clearDragListeners();
+    const gridRect = gridEl.getBoundingClientRect();
+    const grabCenterOffsetX =
+      event.clientX - gridRect.left - (tileEl.offsetLeft + tileEl.offsetWidth / 2);
+    const grabCenterOffsetY =
+      event.clientY - gridRect.top - (tileEl.offsetTop + tileEl.offsetHeight / 2);
+
+    dragState = {
+      paneId,
+      pointerId: event.pointerId,
+      originalOrder: panes.map((p) => p.paneId),
+      grabCenterOffsetX,
+      grabCenterOffsetY,
+      pointerClientX: event.clientX,
+      pointerClientY: event.clientY,
+      offsetX: 0,
+      offsetY: 0,
+    };
+
+    const onWindowMove = (moveEvent: PointerEvent) => {
+      if (!dragState || moveEvent.pointerId !== dragState.pointerId) return;
+      moveEvent.preventDefault();
+      updateDragFromPointer(moveEvent.clientX, moveEvent.clientY);
+    };
+    const onWindowUp = (upEvent: PointerEvent) => {
+      if (!dragState || upEvent.pointerId !== dragState.pointerId) return;
+      finishDrag(false);
+    };
+    const onWindowCancel = (cancelEvent: PointerEvent) => {
+      if (!dragState || cancelEvent.pointerId !== dragState.pointerId) return;
+      finishDrag(true);
+    };
+    const onWindowBlur = () => {
+      finishDrag(false);
+    };
+    const onWindowKeydown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key === "Escape" && dragState) {
+        keyEvent.preventDefault();
+        keyEvent.stopPropagation();
+        finishDrag(true);
+      }
+    };
+
+    window.addEventListener("pointermove", onWindowMove, { passive: false });
+    window.addEventListener("pointerup", onWindowUp);
+    window.addEventListener("pointercancel", onWindowCancel);
+    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("keydown", onWindowKeydown, true);
+
+    dragWindowCleanup = () => {
+      window.removeEventListener("pointermove", onWindowMove);
+      window.removeEventListener("pointerup", onWindowUp);
+      window.removeEventListener("pointercancel", onWindowCancel);
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("keydown", onWindowKeydown, true);
+    };
+
+    dragAutoScrollRaf = requestAnimationFrame(stepAutoScroll);
+  }
+
+  function handleGripKeydown(paneId: string, event: KeyboardEvent): void {
+    if (
+      !event.altKey ||
+      (event.key !== "ArrowLeft" && event.key !== "ArrowRight")
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const ids = panes.map((p) => p.paneId);
+    const curIdx = ids.indexOf(paneId);
+    const nextIdx =
+      event.key === "ArrowLeft"
+        ? Math.max(0, curIdx - 1)
+        : Math.min(ids.length - 1, curIdx + 1);
+    if (curIdx === -1 || nextIdx === curIdx) return;
+    const next = [...ids];
+    const [moved] = next.splice(curIdx, 1);
+    next.splice(nextIdx, 0, moved);
+    selectedIndex = nextIdx;
+    onReorder(next);
   }
 
   function handleTileClick(paneId: string): void {
-    if (suppressNextClick) {
-      suppressNextClick = false;
-      return;
-    }
     onOpenPane(paneId);
   }
 
@@ -300,7 +483,10 @@
       event.preventDefault();
       moveSelection(selectedIndex - cols);
     } else if (event.key === "Enter" || event.key === " ") {
-      if ((event.target as HTMLElement | null)?.closest(".tile-close-btn")) {
+      if (
+        (event.target as HTMLElement | null)?.closest(".tile-close-btn") ||
+        (event.target as HTMLElement | null)?.closest(".tile-grip-btn")
+      ) {
         return;
       }
       const target = panes[selectedIndex];
@@ -313,16 +499,18 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
-  class={["task-view", { translucent, dragging: dragState?.moved }]}
+  class={["task-view", { translucent, dragging: dragState !== null }]}
   aria-label="Task view"
   tabindex="-1"
-  bind:this={gridEl}
+  bind:this={sectionEl}
+  transition:taskViewTransition
   onkeydown={handleKeydown}
 >
   <div
     class="task-grid"
     style:grid-template-columns={`repeat(${cols}, minmax(0, 1fr))`}
     style:grid-template-rows={`repeat(${rows}, minmax(0, 1fr))`}
+    bind:this={gridEl}
   >
     {#each tileEntries as entry (entry.pane.paneId)}
       <article
@@ -334,12 +522,14 @@
             dragging: entry.isDragging,
           },
         ]}
+        style:transform={entry.isDragging && dragState
+          ? `translate3d(${dragState.offsetX}px, ${dragState.offsetY}px, 0) scale(1.03)`
+          : undefined}
+        animate:flip={{
+          duration: entry.isDragging || prefersReducedMotion() ? 0 : MOTION_DURATION_MS,
+          easing: motionEase,
+        }}
         {@attach getTileAttachment(entry.pane.paneId)}
-        onpointerdown={(e) => handlePointerDown(entry.pane.paneId, e)}
-        onpointermove={handlePointerMove}
-        onpointerup={handlePointerUp}
-        onpointercancel={handlePointerUp}
-        onlostpointercapture={handlePointerUp}
       >
         <button
           type="button"
@@ -376,6 +566,17 @@
 
         <button
           type="button"
+          class="tile-grip-btn"
+          aria-label={`Reorder ${entry.pane.fileName}`}
+          title="Drag to reorder (or Alt+Arrow)"
+          onpointerdown={(e) => handleGripPointerDown(entry.pane.paneId, e)}
+          onkeydown={(e) => handleGripKeydown(entry.pane.paneId, e)}
+        >
+          <GripVertical size={14} strokeWidth={1.75} />
+        </button>
+
+        <button
+          type="button"
           class="tile-close-btn"
           aria-label={`Close ${entry.pane.fileName}`}
           onclick={() => onClosePane(entry.pane.paneId)}
@@ -395,7 +596,7 @@
     display: flex;
     padding: 16px;
     background: var(--sidebar);
-    animation: task-view-in 120ms ease-out;
+    overflow-y: auto;
   }
 
   .task-view.translucent {
@@ -407,24 +608,8 @@
     user-select: none;
   }
 
-  @keyframes task-view-in {
-    from {
-      opacity: 0;
-      transform: scale(0.985);
-    }
-    to {
-      opacity: 1;
-      transform: scale(1);
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .task-view {
-      animation: none;
-    }
-  }
-
   .task-grid {
+    position: relative;
     flex: 1;
     min-width: 0;
     min-height: 0;
@@ -442,7 +627,12 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    touch-action: none;
+    transform-origin: center center;
+    transition:
+      background-color var(--motion-duration, 200ms)
+        var(--motion-ease, cubic-bezier(0.2, 0, 0, 1)),
+      box-shadow var(--motion-duration, 200ms)
+        var(--motion-ease, cubic-bezier(0.2, 0, 0, 1));
   }
 
   .task-view.translucent .task-tile {
@@ -464,8 +654,11 @@
   }
 
   .task-tile.dragging {
-    opacity: 0.6;
-    cursor: grabbing;
+    z-index: 20;
+    pointer-events: none;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
+    border-color: var(--accent);
+    transition: none;
   }
 
   .tile-open-btn {
@@ -494,8 +687,38 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
+    padding-left: 24px;
     padding-right: 28px;
     flex-shrink: 0;
+  }
+
+  .tile-grip-btn {
+    position: absolute;
+    top: 10px;
+    left: 8px;
+    appearance: none;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: grab;
+    touch-action: none;
+    z-index: 2;
+  }
+
+  .tile-grip-btn:hover {
+    background: var(--selected);
+    color: var(--text);
+  }
+
+  .tile-grip-btn:active {
+    cursor: grabbing;
   }
 
   .tile-num {

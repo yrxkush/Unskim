@@ -35,8 +35,20 @@
 </script>
 
 <script lang="ts" generics="T, Id extends string | number">
-  import { onMount, untrack } from "svelte";
+  import { flip } from "svelte/animate";
+  import { onMount, tick, untrack } from "svelte";
   import type { Snippet } from "svelte";
+  import type { TransitionConfig } from "svelte/transition";
+  import {
+    MOTION_DURATION_MS,
+    motionDuration,
+    motionEase,
+    playDropSettle,
+    prefersReducedMotion,
+  } from "$lib/motion";
+
+  const AUTO_SCROLL_EDGE_PX = 64;
+  const AUTO_SCROLL_MAX_PX = 16;
 
   interface Props {
     items: T[];
@@ -113,9 +125,20 @@
     id: Id;
     key: string;
     pointerId: number;
+    originalOrder: Id[];
+    grabCenterOffsetX: number;
+    grabCenterOffsetY: number;
+    pointerClientX: number;
+    pointerClientY: number;
+    offsetX: number;
+    offsetY: number;
   } | null>(null);
 
-  let dragCaptureCleanup: (() => void) | null = null;
+  let stageEl = $state<HTMLDivElement | null>(null);
+  let rowEl = $state<HTMLDivElement | null>(null);
+  let dragWindowCleanup: (() => void) | null = null;
+  let dragAutoScrollRaf: number | null = null;
+  let suppressNextTransitionIds = $state(false);
 
   const cardEls = new Map<string, HTMLElement>();
   const scrollBodyEls = new Map<string, HTMLElement>();
@@ -317,13 +340,6 @@
     saveWidthPrefs();
   }
 
-  function prefersReducedMotion(): boolean {
-    return (
-      typeof window !== "undefined" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    );
-  }
-
   function scrollCardIntoView(key: string): void {
     const el = cardEls.get(key);
     if (!el) return;
@@ -332,6 +348,15 @@
       block: "nearest",
       behavior: prefersReducedMotion() ? "auto" : "smooth",
     });
+  }
+
+  function paneTransition(_node: Element): TransitionConfig {
+    const duration = motionDuration();
+    return {
+      duration,
+      easing: motionEase,
+      css: (t) => `opacity: ${t}; transform: scale(${0.97 + 0.03 * t});`,
+    };
   }
 
   export function focusItem(id: Id): void {
@@ -441,78 +466,228 @@
     };
   }
 
-  function clearDragCaptureListener(): void {
-    if (dragCaptureCleanup) {
-      dragCaptureCleanup();
-      dragCaptureCleanup = null;
+  function stopAutoScroll(): void {
+    if (dragAutoScrollRaf !== null) {
+      cancelAnimationFrame(dragAutoScrollRaf);
+      dragAutoScrollRaf = null;
     }
   }
 
-  function startDragReorder(id: Id, key: string, event: PointerEvent): void {
-    if (event.button !== 0 || hasActiveMaximize || items.length < 2) {
-      return;
+  function clearDragListeners(): void {
+    stopAutoScroll();
+    if (dragWindowCleanup) {
+      dragWindowCleanup();
+      dragWindowCleanup = null;
     }
-    event.preventDefault();
-    event.stopPropagation();
-    const handle = event.currentTarget as HTMLElement;
-    clearDragCaptureListener();
-    const pointerId = event.pointerId;
-    handle.setPointerCapture(pointerId);
-    const onLostCapture = (lostEvent: PointerEvent) => {
-      if (dragState && lostEvent.pointerId === dragState.pointerId) {
-        dragState = null;
-      }
-      clearDragCaptureListener();
-    };
-    handle.addEventListener("lostpointercapture", onLostCapture);
-    dragCaptureCleanup = () => {
-      handle.removeEventListener("lostpointercapture", onLostCapture);
-    };
-    onFocusItem?.(id);
-    dragState = { id, key, pointerId };
   }
 
-  function moveDragReorder(event: PointerEvent): void {
-    if (!dragState || event.pointerId !== dragState.pointerId) return;
-    const draggingId = dragState.id;
-    const pointerX = event.clientX;
+  function syncDraggedOffset(pointerId: number): void {
+    const current = dragState;
+    if (!current || current.pointerId !== pointerId || !rowEl) return;
+    const draggedEl = cardEls.get(current.key);
+    if (!draggedEl) return;
+    const rowRect = rowEl.getBoundingClientRect();
+    const desiredCenterX =
+      current.pointerClientX - rowRect.left - current.grabCenterOffsetX;
+    const desiredCenterY =
+      current.pointerClientY - rowRect.top - current.grabCenterOffsetY;
+    const offsetX =
+      desiredCenterX - (draggedEl.offsetLeft + draggedEl.offsetWidth / 2);
+    const offsetY =
+      desiredCenterY - (draggedEl.offsetTop + draggedEl.offsetHeight / 2);
+    dragState = {
+      ...current,
+      offsetX,
+      offsetY,
+    };
+  }
+
+  function updateDragFromPointer(clientX: number, clientY: number): void {
+    const current = dragState;
+    if (!current || !rowEl) return;
+
     const ids = items.map((item) => getId(item));
-    const currentIdx = ids.indexOf(draggingId);
+    const currentIdx = ids.indexOf(current.id);
     if (currentIdx === -1) return;
 
+    const rowRect = rowEl.getBoundingClientRect();
+    const pointerInRowX = clientX - rowRect.left;
+
+    // Use layout offsetLeft/offsetWidth so active flip animations never perturb swap checks.
     let targetIdx = currentIdx;
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i];
-      if (id === draggingId) continue;
+      if (id === current.id) continue;
       const el = cardEls.get(toKey(id));
       if (!el) continue;
-      const rect = el.getBoundingClientRect();
-      const midX = rect.left + rect.width / 2;
-      if (i < currentIdx && pointerX < midX) {
+      const midX = el.offsetLeft + el.offsetWidth / 2;
+      if (i < currentIdx && pointerInRowX < midX) {
         targetIdx = i;
         break;
       }
-      if (i > currentIdx && pointerX > midX) {
+      if (i > currentIdx && pointerInRowX > midX) {
         targetIdx = i;
       }
     }
+
+    const pointerId = current.pointerId;
+    dragState = {
+      ...current,
+      pointerClientX: clientX,
+      pointerClientY: clientY,
+    };
 
     if (targetIdx !== currentIdx) {
       const next = [...ids];
       const [moved] = next.splice(currentIdx, 1);
       next.splice(targetIdx, 0, moved);
       onReorder?.(next);
+      // Wait for Svelte to move the DOM slot before reading offsetLeft so the card never jumps.
+      void tick().then(() => syncDraggedOffset(pointerId));
+    } else {
+      syncDraggedOffset(pointerId);
     }
   }
 
-  function endDragReorder(event: PointerEvent): void {
-    if (!dragState || event.pointerId !== dragState.pointerId) return;
-    clearDragCaptureListener();
-    const handle = event.currentTarget as HTMLElement;
-    if (handle.hasPointerCapture(event.pointerId)) {
-      handle.releasePointerCapture(event.pointerId);
+  function stepAutoScroll(): void {
+    const current = dragState;
+    if (!current || !stageEl) {
+      dragAutoScrollRaf = null;
+      return;
     }
+    const stageRect = stageEl.getBoundingClientRect();
+    let delta = 0;
+    if (current.pointerClientX < stageRect.left + AUTO_SCROLL_EDGE_PX) {
+      const ratio = Math.min(
+        1,
+        (stageRect.left + AUTO_SCROLL_EDGE_PX - current.pointerClientX) /
+          AUTO_SCROLL_EDGE_PX,
+      );
+      delta = -Math.ceil(ratio * AUTO_SCROLL_MAX_PX);
+    } else if (current.pointerClientX > stageRect.right - AUTO_SCROLL_EDGE_PX) {
+      const ratio = Math.min(
+        1,
+        (current.pointerClientX - (stageRect.right - AUTO_SCROLL_EDGE_PX)) /
+          AUTO_SCROLL_EDGE_PX,
+      );
+      delta = Math.ceil(ratio * AUTO_SCROLL_MAX_PX);
+    }
+
+    if (delta !== 0) {
+      const prev = stageEl.scrollLeft;
+      stageEl.scrollLeft += delta;
+      if (stageEl.scrollLeft !== prev) {
+        updateDragFromPointer(current.pointerClientX, current.pointerClientY);
+      }
+    }
+
+    dragAutoScrollRaf = requestAnimationFrame(stepAutoScroll);
+  }
+
+  function finishDrag(cancelled: boolean): void {
+    const current = dragState;
+    clearDragListeners();
+    if (!current) return;
+    const draggedEl = cardEls.get(current.key);
+    const fromTransform = `translate3d(${current.offsetX}px, ${current.offsetY}px, 0) scale(1.03)`;
     dragState = null;
+
+    if (cancelled) {
+      const currentIds = items.map((item) => getId(item));
+      const changed =
+        currentIds.length !== current.originalOrder.length ||
+        currentIds.some((id, idx) => id !== current.originalOrder[idx]);
+      if (changed) {
+        onReorder?.(current.originalOrder);
+      }
+    }
+    playDropSettle(draggedEl, fromTransform);
+  }
+
+  function startDragReorder(id: Id, key: string, event: PointerEvent): void {
+    if (event.button !== 0 || hasActiveMaximize || items.length < 2 || !rowEl) {
+      return;
+    }
+    const cardEl = cardEls.get(key);
+    if (!cardEl) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    // Always tear down any prior drag so state can never get stuck.
+    clearDragListeners();
+    suppressNextTransitionIds = true;
+    queueMicrotask(() => {
+      suppressNextTransitionIds = false;
+    });
+
+    const rowRect = rowEl.getBoundingClientRect();
+    const grabCenterOffsetX =
+      event.clientX - rowRect.left - (cardEl.offsetLeft + cardEl.offsetWidth / 2);
+    const grabCenterOffsetY =
+      event.clientY - rowRect.top - (cardEl.offsetTop + cardEl.offsetHeight / 2);
+    const pointerId = event.pointerId;
+
+    onFocusItem?.(id);
+    dragState = {
+      id,
+      key,
+      pointerId,
+      originalOrder: items.map((item) => getId(item)),
+      grabCenterOffsetX,
+      grabCenterOffsetY,
+      pointerClientX: event.clientX,
+      pointerClientY: event.clientY,
+      offsetX: 0,
+      offsetY: 0,
+    };
+
+    const onWindowMove = (moveEvent: PointerEvent) => {
+      if (!dragState || moveEvent.pointerId !== dragState.pointerId) return;
+      moveEvent.preventDefault();
+      updateDragFromPointer(moveEvent.clientX, moveEvent.clientY);
+    };
+    const onWindowUp = (upEvent: PointerEvent) => {
+      if (!dragState || upEvent.pointerId !== dragState.pointerId) return;
+      finishDrag(false);
+    };
+    const onWindowCancel = (cancelEvent: PointerEvent) => {
+      if (!dragState || cancelEvent.pointerId !== dragState.pointerId) return;
+      finishDrag(true);
+    };
+    const onWindowBlur = () => {
+      finishDrag(false);
+    };
+    const onWindowKeydown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key === "Escape" && dragState) {
+        keyEvent.preventDefault();
+        keyEvent.stopPropagation();
+        finishDrag(true);
+      }
+    };
+
+    window.addEventListener("pointermove", onWindowMove, { passive: false });
+    window.addEventListener("pointerup", onWindowUp);
+    window.addEventListener("pointercancel", onWindowCancel);
+    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("keydown", onWindowKeydown, true);
+
+    dragWindowCleanup = () => {
+      window.removeEventListener("pointermove", onWindowMove);
+      window.removeEventListener("pointerup", onWindowUp);
+      window.removeEventListener("pointercancel", onWindowCancel);
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("keydown", onWindowKeydown, true);
+    };
+
+    dragAutoScrollRaf = requestAnimationFrame(stepAutoScroll);
+  }
+
+  function moveDragReorder(_event: PointerEvent): void {
+    // Handled via window pointermove listener so DOM reorders never drop capture.
+  }
+
+  function endDragReorder(_event: PointerEvent): void {
+    // Handled via window pointerup/pointercancel listeners.
   }
 
   function handleGripKeydown(id: Id, event: KeyboardEvent): void {
@@ -632,7 +807,7 @@
         items.length < 2 ||
         isSingleFillActive;
       if (isInvalid) {
-        clearDragCaptureListener();
+        clearDragListeners();
         dragState = null;
       }
     }
@@ -688,7 +863,7 @@
 
   onMount(() => {
     return () => {
-      clearDragCaptureListener();
+      clearDragListeners();
       if (syncTimer !== null) {
         clearTimeout(syncTimer);
         syncTimer = null;
@@ -708,6 +883,7 @@
   ]}
   role="region"
   aria-label={ariaLabel}
+  bind:this={stageEl}
 >
   {#if items.length === 0}
     <div class="stage-empty">
@@ -719,117 +895,146 @@
         "cards-row",
         (hasActiveMaximize || isSingleFillActive) && "cards-row-fill",
       ]}
+      bind:this={rowEl}
     >
       {#each renderedItems as entry (entry.id)}
-        {#if entry.isMinimized && !entry.isHiddenByMax}
-          <button
-            type="button"
-            class={["card-minimized", entry.accent !== null && "has-accent"]}
-            style:--card-accent={entry.accent ?? undefined}
-            aria-label={getMinimizedLabel?.(entry.item)}
-            data-tooltip={getMinimizedLabel ? "" : undefined}
-            {@attach getCardElAttachment(entry.key)}
-            onclick={() => onToggleMinimize?.(entry.id)}
-          >
-            {#if minimizedContent}
-              {@render minimizedContent({
+        <div
+          class={[
+            "card-slot",
+            entry.isMinimized && !entry.isHiddenByMax && "slot-minimized",
+            entry.isFullWidth && "slot-fill",
+            entry.isHiddenByMax && "slot-hidden",
+            entry.isDragging && "slot-dragging",
+          ]}
+          style:width={entry.isFullWidth
+            ? undefined
+            : entry.isMinimized
+              ? "36px"
+              : `${entry.width}px`}
+          style:min-width={entry.isFullWidth || entry.isMinimized
+            ? undefined
+            : `${resolvedMinWidth}px`}
+          style:transform={entry.isDragging && dragState
+            ? `translate3d(${dragState.offsetX}px, ${dragState.offsetY}px, 0) scale(1.03)`
+            : undefined}
+          animate:flip={{
+            duration:
+              entry.isDragging ||
+              resizeState !== null ||
+              suppressNextTransitionIds ||
+              prefersReducedMotion()
+                ? 0
+                : MOTION_DURATION_MS,
+            easing: motionEase,
+          }}
+          transition:paneTransition
+          {@attach getCardElAttachment(entry.key)}
+        >
+          {#if entry.isMinimized && !entry.isHiddenByMax}
+            <button
+              type="button"
+              class={["card-minimized", entry.accent !== null && "has-accent"]}
+              style:--card-accent={entry.accent ?? undefined}
+              aria-label={getMinimizedLabel?.(entry.item)}
+              data-tooltip={getMinimizedLabel ? "" : undefined}
+              onclick={() => onToggleMinimize?.(entry.id)}
+            >
+              {#if minimizedContent}
+                {@render minimizedContent({
+                  item: entry.item,
+                  id: entry.id,
+                  index: entry.index,
+                  isActive: entry.isActive,
+                })}
+              {/if}
+            </button>
+          {:else}
+            <article
+              class={[
+                "tiled-card",
+                entry.accent !== null && "has-accent",
+                entry.isActive && "card-active",
+                entry.isFullWidth && "card-fill",
+                entry.isDragging && "card-dragging",
+              ]}
+              data-active={entry.isActive ? "true" : "false"}
+              style:--card-accent={entry.accent ?? undefined}
+              onpointerdown={() => onFocusItem?.(entry.id)}
+            >
+              {@render header({
                 item: entry.item,
                 id: entry.id,
                 index: entry.index,
                 isActive: entry.isActive,
+                isMaximized: entry.isMaximized,
+                isDragging: entry.isDragging,
+                width: entry.width,
+                canReorder: entry.canReorder,
+                startDragReorder: (event) => startDragReorder(entry.id, entry.key, event),
+                moveDragReorder,
+                endDragReorder,
+                handleGripKeydown: (event) => handleGripKeydown(entry.id, event),
               })}
-            {/if}
-          </button>
-        {:else}
-          <article
-            class={[
-              "tiled-card",
-              entry.accent !== null && "has-accent",
-              entry.isActive && "card-active",
-              entry.isFullWidth && "card-fill",
-              entry.isHiddenByMax && "card-hidden",
-              entry.isDragging && "card-dragging",
-            ]}
-            data-active={entry.isActive ? "true" : "false"}
-            style:--card-accent={entry.accent ?? undefined}
-            style:width={entry.isFullWidth ? undefined : `${entry.width}px`}
-            style:min-width={entry.isFullWidth ? undefined : `${resolvedMinWidth}px`}
-            {@attach getCardElAttachment(entry.key)}
-            onpointerdown={() => onFocusItem?.(entry.id)}
-          >
-            {@render header({
-              item: entry.item,
-              id: entry.id,
-              index: entry.index,
-              isActive: entry.isActive,
-              isMaximized: entry.isMaximized,
-              isDragging: entry.isDragging,
-              width: entry.width,
-              canReorder: entry.canReorder,
-              startDragReorder: (event) => startDragReorder(entry.id, entry.key, event),
-              moveDragReorder,
-              endDragReorder,
-              handleGripKeydown: (event) => handleGripKeydown(entry.id, event),
-            })}
 
-            {@render body({
-              item: entry.item,
-              id: entry.id,
-              index: entry.index,
-              isActive: entry.isActive,
-              isMaximized: entry.isMaximized,
-              width: entry.width,
-              attachScrollBody: makeAttachScrollBody(entry.key),
-            })}
+              {@render body({
+                item: entry.item,
+                id: entry.id,
+                index: entry.index,
+                isActive: entry.isActive,
+                isMaximized: entry.isMaximized,
+                width: entry.width,
+                attachScrollBody: makeAttachScrollBody(entry.key),
+              })}
 
-            {#if !entry.isFullWidth}
-              <div
-                class={[
-                  "resize-handle resize-handle-left",
-                  resizeState?.key === entry.key &&
-                    resizeState.side === "left" &&
-                    "active",
-                ]}
-                role="slider"
-                aria-orientation="vertical"
-                aria-label={`Resize ${entry.resizeLabel} left edge`}
-                aria-valuenow={entry.width}
-                aria-valuemin={resolvedMinWidth}
-                aria-valuemax={resolvedMaxWidth}
-                tabindex="0"
-                onpointerdown={(event) => startResize(entry.id, entry.key, "left", event)}
-                onpointermove={moveResize}
-                onpointerup={endResize}
-                onpointercancel={endResize}
-                onlostpointercapture={endResize}
-                ondblclick={() => resetWidthForKey(entry.key)}
-                onkeydown={(event) => handleResizeKeydown(entry.key, "left", event)}
-              ></div>
-              <div
-                class={[
-                  "resize-handle resize-handle-right",
-                  resizeState?.key === entry.key &&
-                    resizeState.side === "right" &&
-                    "active",
-                ]}
-                role="slider"
-                aria-orientation="vertical"
-                aria-label={`Resize ${entry.resizeLabel} right edge`}
-                aria-valuenow={entry.width}
-                aria-valuemin={resolvedMinWidth}
-                aria-valuemax={resolvedMaxWidth}
-                tabindex="0"
-                onpointerdown={(event) => startResize(entry.id, entry.key, "right", event)}
-                onpointermove={moveResize}
-                onpointerup={endResize}
-                onpointercancel={endResize}
-                onlostpointercapture={endResize}
-                ondblclick={() => resetWidthForKey(entry.key)}
-                onkeydown={(event) => handleResizeKeydown(entry.key, "right", event)}
-              ></div>
-            {/if}
-          </article>
-        {/if}
+              {#if !entry.isFullWidth}
+                <div
+                  class={[
+                    "resize-handle resize-handle-left",
+                    resizeState?.key === entry.key &&
+                      resizeState.side === "left" &&
+                      "active",
+                  ]}
+                  role="slider"
+                  aria-orientation="vertical"
+                  aria-label={`Resize ${entry.resizeLabel} left edge`}
+                  aria-valuenow={entry.width}
+                  aria-valuemin={resolvedMinWidth}
+                  aria-valuemax={resolvedMaxWidth}
+                  tabindex="0"
+                  onpointerdown={(event) => startResize(entry.id, entry.key, "left", event)}
+                  onpointermove={moveResize}
+                  onpointerup={endResize}
+                  onpointercancel={endResize}
+                  onlostpointercapture={endResize}
+                  ondblclick={() => resetWidthForKey(entry.key)}
+                  onkeydown={(event) => handleResizeKeydown(entry.key, "left", event)}
+                ></div>
+                <div
+                  class={[
+                    "resize-handle resize-handle-right",
+                    resizeState?.key === entry.key &&
+                      resizeState.side === "right" &&
+                      "active",
+                  ]}
+                  role="slider"
+                  aria-orientation="vertical"
+                  aria-label={`Resize ${entry.resizeLabel} right edge`}
+                  aria-valuenow={entry.width}
+                  aria-valuemin={resolvedMinWidth}
+                  aria-valuemax={resolvedMaxWidth}
+                  tabindex="0"
+                  onpointerdown={(event) => startResize(entry.id, entry.key, "right", event)}
+                  onpointermove={moveResize}
+                  onpointerup={endResize}
+                  onpointercancel={endResize}
+                  onlostpointercapture={endResize}
+                  ondblclick={() => resetWidthForKey(entry.key)}
+                  onkeydown={(event) => handleResizeKeydown(entry.key, "right", event)}
+                ></div>
+              {/if}
+            </article>
+          {/if}
+        </div>
       {/each}
     </div>
   {/if}
@@ -892,6 +1097,7 @@
   }
 
   .cards-row {
+    position: relative;
     display: flex;
     align-items: stretch;
     gap: 8px;
@@ -904,9 +1110,39 @@
     width: 100%;
   }
 
+  .card-slot {
+    position: relative;
+    height: 100%;
+    flex-shrink: 0;
+    display: flex;
+    transform-origin: center center;
+    transition: width var(--motion-duration, 200ms)
+      var(--motion-ease, cubic-bezier(0.2, 0, 0, 1));
+  }
+
+  .cards-stage.is-resizing .card-slot,
+  .cards-stage.is-dragging .card-slot {
+    transition: none;
+  }
+
+  .card-slot.slot-fill {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+
+  .card-slot.slot-hidden {
+    display: none;
+  }
+
+  .card-slot.slot-dragging {
+    z-index: 20;
+    pointer-events: none;
+  }
+
   .card-minimized {
     appearance: none;
-    width: 36px;
+    width: 100%;
     height: 100%;
     flex-shrink: 0;
     padding: 12px 4px;
@@ -922,6 +1158,8 @@
     font-family: var(--mono-font);
     font-size: 12px;
     font-weight: 600;
+    transition: background-color var(--motion-duration, 200ms)
+      var(--motion-ease, cubic-bezier(0.2, 0, 0, 1));
   }
 
   .card-minimized.has-accent {
@@ -934,14 +1172,18 @@
 
   .tiled-card {
     position: relative;
+    width: 100%;
     height: 100%;
-    flex-shrink: 0;
+    flex: 1;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     border-radius: 8px;
     border: 1px solid var(--line);
     background: var(--reader);
     overflow: hidden;
+    transition: box-shadow var(--motion-duration, 200ms)
+      var(--motion-ease, cubic-bezier(0.2, 0, 0, 1));
   }
 
   .tiled-card.has-accent {
@@ -953,7 +1195,8 @@
   }
 
   .tiled-card.card-dragging {
-    opacity: 0.72;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
+    border-color: var(--accent);
   }
 
   .tiled-card.card-fill {
@@ -961,10 +1204,6 @@
     width: auto;
     min-width: 0;
     height: 100%;
-  }
-
-  .tiled-card.card-hidden {
-    display: none;
   }
 
   .resize-handle {
@@ -993,7 +1232,8 @@
     bottom: 0;
     width: 2px;
     background: transparent;
-    transition: background-color 120ms ease;
+    transition: background-color var(--motion-duration, 200ms)
+      var(--motion-ease, cubic-bezier(0.2, 0, 0, 1));
   }
 
   .resize-handle-left::after {
@@ -1015,6 +1255,9 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .card-slot,
+    .card-minimized,
+    .tiled-card,
     .resize-handle::after {
       transition: none;
     }

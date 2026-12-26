@@ -4745,6 +4745,8 @@
     --window-hairline: rgba(0, 0, 0, 0.08);
     --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
     --mono-font: ui-monospace, Menlo, monospace;
+    --motion-duration: 200ms;
+    --motion-ease: cubic-bezier(0.2, 0, 0, 1);
     color-scheme: light;
   }
 
@@ -4860,7 +4862,7 @@
     top: 0;
     left: 0;
     bottom: 0;
-    width: 12px;
+    width: 6px;
     z-index: 44;
   }
 
@@ -4885,7 +4887,11 @@
     bottom: 0;
     z-index: 45;
     transform: translateX(-100%);
-    transition: transform 160ms ease;
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      transform var(--motion-duration) var(--motion-ease),
+      opacity var(--motion-duration) var(--motion-ease);
     box-shadow: 4px 0 18px rgba(0, 0, 0, 0.14);
   }
 
@@ -4897,6 +4903,8 @@
 
   .col-drawer.drawer-overlay.shown {
     transform: translateX(0);
+    opacity: 1;
+    pointer-events: auto;
   }
 
   .drawer-top {

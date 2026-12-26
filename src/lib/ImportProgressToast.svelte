@@ -166,7 +166,8 @@
   .progress-fill {
     height: 100%;
     background: var(--accent);
-    transition: width 160ms ease;
+    transition: width var(--motion-duration, 200ms)
+      var(--motion-ease, cubic-bezier(0.2, 0, 0, 1));
   }
 
   .toast-actions {

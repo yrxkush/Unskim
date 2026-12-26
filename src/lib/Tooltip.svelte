@@ -13,6 +13,7 @@
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let activeTarget: HTMLElement | null = null;
+  let hideQueued = false;
 
   function clearTimer(): void {
     if (timer !== null) {
@@ -24,7 +25,15 @@
   function hide(): void {
     clearTimer();
     activeTarget = null;
-    visible = false;
+    if (!visible || hideQueued) return;
+    // Defer hiding out of synchronous focusout/blur events fired while Svelte reorders DOM nodes.
+    hideQueued = true;
+    queueMicrotask(() => {
+      hideQueued = false;
+      if (activeTarget === null) {
+        visible = false;
+      }
+    });
   }
 
   async function showFor(el: HTMLElement): Promise<void> {
