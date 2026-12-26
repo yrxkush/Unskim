@@ -12,6 +12,8 @@
   import Inbox from "@lucide/svelte/icons/inbox";
   import Minus from "@lucide/svelte/icons/minus";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
+  import Pin from "@lucide/svelte/icons/pin";
+  import PinOff from "@lucide/svelte/icons/pin-off";
   import Plus from "@lucide/svelte/icons/plus";
   import Search from "@lucide/svelte/icons/search";
   import Settings from "@lucide/svelte/icons/settings";
@@ -143,6 +145,7 @@
   // Local appearance prefs
   let listWidth = $state(DEFAULT_LIST_WIDTH);
   let sidebarOpen = $state(true);
+  let drawerPinned = $state(false);
   let autoHideVisible = $state(false);
   let sidebarEl = $state<HTMLElement | null>(null);
   let autoHideCtrl: AutoHideSidebarController | null = null;
@@ -172,7 +175,14 @@
   );
   let surfaceControlsDisabled = $derived(effectiveSurface === "solid");
   let sidebarDockedVisible = $derived(!autoHideSidebar && sidebarOpen);
-  let sidebarOverlayShown = $derived(autoHideSidebar && autoHideVisible);
+  let drawerDockedVisible = $derived(autoHideSidebar && drawerPinned);
+  let drawerOverlayShown = $derived(
+    autoHideSidebar && !drawerPinned && autoHideVisible,
+  );
+  let drawerTranslucent = $derived(sidebarTranslucent || listTranslucent);
+  let readerNeedsTrafficInset = $derived(
+    !sidebarDockedVisible && !drawerDockedVisible,
+  );
 
   // Modals / overlays
   let settingsOpen = $state(false);
@@ -286,7 +296,11 @@
 
   $effect(() => {
     const enabled = autoHideSidebar;
+    const pinned = drawerPinned;
     autoHideCtrl?.setEnabled(enabled);
+    if (enabled) {
+      autoHideCtrl?.setPinned(pinned);
+    }
   });
 
   $effect(() => {
@@ -309,6 +323,9 @@
       },
     });
     autoHideCtrl.setEnabled(autoHideSidebar);
+    if (autoHideSidebar) {
+      autoHideCtrl.setPinned(drawerPinned);
+    }
 
     const syncViewport = () => {
       const nowNarrow = window.innerWidth < NARROW_BREAKPOINT;
@@ -489,6 +506,7 @@
         blurRadius: number;
         bgOpacity: number;
         listWidth: number;
+        drawerPinned: boolean;
       }>;
       if (
         parsed.theme === "system" ||
@@ -517,6 +535,9 @@
       if (typeof parsed.listWidth === "number") {
         listWidth = clampListWidth(parsed.listWidth);
       }
+      if (typeof parsed.drawerPinned === "boolean") {
+        drawerPinned = parsed.drawerPinned;
+      }
     } catch {
       // Ignore corrupt local UI prefs.
     }
@@ -533,6 +554,7 @@
           blurRadius,
           bgOpacity,
           listWidth,
+          drawerPinned,
         }),
       );
     } catch {
@@ -605,9 +627,17 @@
   function setAutoHideSidebar(next: boolean): void {
     autoHideSidebar = next;
     if (!next) {
+      drawerPinned = false;
       sidebarOpen = true;
+      saveUiPrefs();
     }
     void persistCoreSettings();
+  }
+
+  function setDrawerPinned(next: boolean): void {
+    drawerPinned = next;
+    saveUiPrefs();
+    autoHideCtrl?.setPinned(next);
   }
 
   async function setSortBy(next: SortMode): Promise<void> {
@@ -2764,6 +2794,11 @@
         updatePane(focusedPane.paneId, { showDiff: false });
         return;
       }
+      if (autoHideSidebar && !drawerPinned && autoHideVisible) {
+        event.preventDefault();
+        autoHideCtrl?.hideNow();
+        return;
+      }
     }
 
     if (event.metaKey || event.ctrlKey) {
@@ -2820,7 +2855,12 @@
       if (key === "\\") {
         event.preventDefault();
         if (autoHideSidebar) {
-          autoHideVisible = !autoHideVisible;
+          if (drawerPinned) {
+            setDrawerPinned(false);
+            autoHideCtrl?.hideNow();
+          } else {
+            autoHideCtrl?.toggle();
+          }
         } else {
           sidebarOpen = !sidebarOpen;
         }
@@ -3017,6 +3057,159 @@
   </div>
 {/snippet}
 
+{#snippet drawerContent()}
+  <div class="top-row drawer-top" data-tauri-drag-region>
+    <div class="drawer-top-actions">
+      <button
+        type="button"
+        class={["icon-btn", { active: drawerPinned }]}
+        onclick={() => setDrawerPinned(!drawerPinned)}
+        aria-label={drawerPinned ? "Unpin drawer" : "Pin drawer"}
+        aria-pressed={drawerPinned}
+        data-tooltip
+      >
+        {#if drawerPinned}
+          <PinOff size={16} strokeWidth={1.75} />
+        {:else}
+          <Pin size={16} strokeWidth={1.75} />
+        {/if}
+      </button>
+      <button
+        type="button"
+        class="icon-btn"
+        onclick={openSettingsModal}
+        aria-label="Settings"
+        data-tooltip
+      >
+        <Settings size={16} strokeWidth={1.75} />
+      </button>
+    </div>
+  </div>
+
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <nav
+    class="drawer-switcher"
+    aria-label="Views"
+    oncontextmenu={handleSidebarContextMenu}
+  >
+    <button
+      type="button"
+      class={["sidebar-row", { selected: viewMode === "inbox" }]}
+      onclick={() => void switchView("inbox")}
+    >
+      <span class="sidebar-row-label">
+        <Inbox size={16} strokeWidth={1.75} />
+        <span>Inbox</span>
+      </span>
+      {#if totalInboxCount > 0}
+        <span class="row-count">{totalInboxCount}</span>
+      {/if}
+    </button>
+
+    <button
+      type="button"
+      class={["sidebar-row", { selected: viewMode === "all" }]}
+      onclick={() => void switchView("all")}
+    >
+      <span class="sidebar-row-label">
+        <Files size={16} strokeWidth={1.75} />
+        <span>All files</span>
+      </span>
+    </button>
+
+    {#if projects.length > 0}
+      <div class="section-label">Projects</div>
+      <div class="projects-group">
+        {#each projects as project (project.id)}
+          <div class="project-row-wrap">
+            <button
+              type="button"
+              class={[
+                "sidebar-row",
+                { selected: viewMode === project.id, muted: project.muted },
+              ]}
+              onclick={() => void switchView(project.id)}
+              oncontextmenu={(e) => handleProjectContextMenu(project, e)}
+              title={project.name}
+            >
+              <span class="sidebar-row-label">
+                <Folder size={16} strokeWidth={1.75} />
+                <span class="truncate">{project.name}</span>
+              </span>
+              {#if !project.muted && project.unreadCount + project.changedCount > 0}
+                <span class="row-count">
+                  {project.unreadCount + project.changedCount}
+                </span>
+              {/if}
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    <button
+      type="button"
+      class="sidebar-row drawer-add-folder"
+      onclick={() => void addFolder()}
+      aria-label="Add folder"
+    >
+      <span class="sidebar-row-label">
+        <FolderPlus size={16} strokeWidth={1.75} />
+        <span>Add folder</span>
+      </span>
+    </button>
+  </nav>
+
+  <section class="drawer-files" aria-label="File list">
+    <div class="drawer-files-header">
+      <span class="drawer-files-title">{listHeaderTitle}</span>
+      {#if visibleFiles.length > 0}
+        <span class="top-count">{visibleFiles.length}</span>
+      {/if}
+      {#if totalInboxCount > 0 && viewMode !== "all"}
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => void markAllRead()}
+          aria-label="Mark all read"
+          data-tooltip
+        >
+          <CheckCheck size={16} strokeWidth={1.75} />
+        </button>
+      {/if}
+    </div>
+
+    {#if projects.length === 0}
+      <div class="list-empty">
+        <span class="muted-text">No folders</span>
+      </div>
+    {:else if visibleFiles.length === 0}
+      <div class="list-empty">
+        <span class="muted-text">
+          {viewMode === "inbox" ? "Nothing new" : "No Markdown files"}
+        </span>
+      </div>
+    {:else}
+      <VirtualList
+        items={visibleFiles}
+        {selectedIndex}
+        activeFileId={focusedPane?.indexedFileId ?? null}
+        selectedIds={selectedFileIds}
+        {selectionAnchorIndex}
+        onSelect={(idx) => (selectedIndex = idx)}
+        onSelectionChange={(ids, anchor) => {
+          selectedFileIds = ids;
+          selectionAnchorIndex = anchor;
+        }}
+        onOpen={(fileId) => void openFileInPane(fileId, "replace")}
+        onOpenDiff={(fileId) =>
+          void openFileInPane(fileId, "replace", undefined, true)}
+        onRowContextMenu={handleFileListContextMenu}
+      />
+    {/if}
+  </section>
+{/snippet}
+
 {#snippet paneCardHeader(ctx: TiledHeaderContext<DocumentPaneState, string>)}
   <DocumentPane
     pane={ctx.item}
@@ -3104,47 +3297,152 @@
   style={`--bg-alpha: ${bgOpacity}%;`}
 >
   {#if autoHideSidebar}
-    <!-- Invisible left-edge hover trigger for auto-hide sidebar -->
-    <div
-      class="sidebar-edge-trigger"
-      role="presentation"
-      onpointerenter={() => autoHideCtrl?.enterEdge()}
-      onpointerleave={() => autoHideCtrl?.leaveEdge()}
-    ></div>
+    {#if drawerPinned}
+      <aside
+        class={[
+          "col-drawer",
+          "drawer-pinned",
+          { translucent: drawerTranslucent },
+        ]}
+        aria-label="Navigation drawer"
+        bind:this={sidebarEl}
+        oncontextmenu={handleSidebarContextMenu}
+      >
+        {@render drawerContent()}
+      </aside>
+    {:else}
+      <!-- Invisible left-edge hover trigger for auto-hide drawer -->
+      <div
+        class="sidebar-edge-trigger"
+        role="presentation"
+        onpointerenter={() => autoHideCtrl?.enterEdge()}
+        onpointerleave={() => autoHideCtrl?.leaveEdge()}
+      ></div>
 
-    <aside
-      class={[
-        "col-sidebar",
-        "sidebar-overlay",
-        { shown: sidebarOverlayShown, translucent: sidebarTranslucent },
-      ]}
-      style:width={`${sidebarWidth}px`}
-      aria-label="Sidebar"
-      aria-hidden={!sidebarOverlayShown}
-      bind:this={sidebarEl}
-      onpointerenter={() => autoHideCtrl?.enterSidebar()}
-      onpointerleave={() => autoHideCtrl?.leaveSidebar()}
-      onfocusin={() => autoHideCtrl?.setFocusInside(true)}
-      onfocusout={(e) => {
-        const next = e.relatedTarget as Node | null;
-        if (!next || !sidebarEl?.contains(next)) {
-          autoHideCtrl?.setFocusInside(false);
-        }
-      }}
-      oncontextmenu={handleSidebarContextMenu}
+      <aside
+        class={[
+          "col-drawer",
+          "drawer-overlay",
+          { shown: drawerOverlayShown, translucent: drawerTranslucent },
+        ]}
+        aria-label="Navigation drawer"
+        aria-hidden={!drawerOverlayShown}
+        inert={!drawerOverlayShown}
+        bind:this={sidebarEl}
+        onpointerenter={() => autoHideCtrl?.enterSidebar()}
+        onpointerleave={() => autoHideCtrl?.leaveSidebar()}
+        onfocusin={() => autoHideCtrl?.setFocusInside(true)}
+        onfocusout={(e) => {
+          const next = e.relatedTarget as Node | null;
+          if (!next || !sidebarEl?.contains(next)) {
+            autoHideCtrl?.setFocusInside(false);
+          }
+        }}
+        oncontextmenu={handleSidebarContextMenu}
+      >
+        {@render drawerContent()}
+      </aside>
+    {/if}
+  {:else}
+    {#if sidebarDockedVisible}
+      <aside
+        class={["col-sidebar", { translucent: sidebarTranslucent }]}
+        style:width={`${sidebarWidth}px`}
+        aria-label="Sidebar"
+        bind:this={sidebarEl}
+        oncontextmenu={handleSidebarContextMenu}
+      >
+        {@render sidebarContent()}
+      </aside>
+
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="divider"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize sidebar"
+        aria-valuemin={MIN_SIDEBAR_WIDTH}
+        aria-valuemax={MAX_SIDEBAR_WIDTH}
+        aria-valuenow={sidebarWidth}
+        tabindex="0"
+        onpointerdown={(e) => startResize("sidebar", e)}
+        onkeydown={(e) => handleSplitterKeydown("sidebar", e)}
+      ></div>
+    {/if}
+
+    <section
+      class={["col-list", { translucent: listTranslucent }]}
+      style:width={`${listWidth}px`}
+      aria-label="File list"
     >
-      {@render sidebarContent()}
-    </aside>
-  {:else if sidebarDockedVisible}
-    <aside
-      class={["col-sidebar", { translucent: sidebarTranslucent }]}
-      style:width={`${sidebarWidth}px`}
-      aria-label="Sidebar"
-      bind:this={sidebarEl}
-      oncontextmenu={handleSidebarContextMenu}
-    >
-      {@render sidebarContent()}
-    </aside>
+      <div
+        class={[
+          "top-row",
+          "list-top",
+          { "traffic-inset": !sidebarDockedVisible },
+        ]}
+        data-tauri-drag-region
+      >
+        {#if !sidebarDockedVisible}
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={() => (sidebarOpen = true)}
+            aria-label="Toggle sidebar"
+            data-tooltip
+          >
+            <PanelLeft size={16} strokeWidth={1.75} />
+          </button>
+        {/if}
+        <span class="top-title" data-tauri-drag-region>{listHeaderTitle}</span>
+        {#if visibleFiles.length > 0}
+          <span class="top-count" data-tauri-drag-region>
+            {visibleFiles.length}
+          </span>
+        {/if}
+        {#if totalInboxCount > 0 && viewMode !== "all"}
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={() => void markAllRead()}
+            aria-label="Mark all read"
+            data-tooltip
+          >
+            <CheckCheck size={16} strokeWidth={1.75} />
+          </button>
+        {/if}
+      </div>
+
+      {#if projects.length === 0}
+        <div class="list-empty">
+          <span class="muted-text">No folders</span>
+        </div>
+      {:else if visibleFiles.length === 0}
+        <div class="list-empty">
+          <span class="muted-text">
+            {viewMode === "inbox" ? "Nothing new" : "No Markdown files"}
+          </span>
+        </div>
+      {:else}
+        <VirtualList
+          items={visibleFiles}
+          {selectedIndex}
+          activeFileId={focusedPane?.indexedFileId ?? null}
+          selectedIds={selectedFileIds}
+          {selectionAnchorIndex}
+          onSelect={(idx) => (selectedIndex = idx)}
+          onSelectionChange={(ids, anchor) => {
+            selectedFileIds = ids;
+            selectionAnchorIndex = anchor;
+          }}
+          onOpen={(fileId) => void openFileInPane(fileId, "replace")}
+          onOpenDiff={(fileId) =>
+            void openFileInPane(fileId, "replace", undefined, true)}
+          onRowContextMenu={handleFileListContextMenu}
+        />
+      {/if}
+    </section>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -3152,109 +3450,28 @@
       class="divider"
       role="separator"
       aria-orientation="vertical"
-      aria-label="Resize sidebar"
-      aria-valuemin={MIN_SIDEBAR_WIDTH}
-      aria-valuemax={MAX_SIDEBAR_WIDTH}
-      aria-valuenow={sidebarWidth}
+      aria-label="Resize file list"
+      aria-valuemin={MIN_LIST_WIDTH}
+      aria-valuemax={MAX_LIST_WIDTH}
+      aria-valuenow={listWidth}
       tabindex="0"
-      onpointerdown={(e) => startResize("sidebar", e)}
-      onkeydown={(e) => handleSplitterKeydown("sidebar", e)}
+      onpointerdown={(e) => startResize("list", e)}
+      onkeydown={(e) => handleSplitterKeydown("list", e)}
     ></div>
   {/if}
-
-  <section
-    class={["col-list", { translucent: listTranslucent }]}
-    style:width={`${listWidth}px`}
-    aria-label="File list"
-  >
-    <div
-      class={[
-        "top-row",
-        "list-top",
-        { "traffic-inset": !sidebarDockedVisible },
-      ]}
-      data-tauri-drag-region
-    >
-      {#if !sidebarDockedVisible && !autoHideSidebar}
-        <button
-          type="button"
-          class="icon-btn"
-          onclick={() => (sidebarOpen = true)}
-          aria-label="Toggle sidebar"
-          data-tooltip
-        >
-          <PanelLeft size={16} strokeWidth={1.75} />
-        </button>
-      {/if}
-      <span class="top-title" data-tauri-drag-region>{listHeaderTitle}</span>
-      {#if visibleFiles.length > 0}
-        <span class="top-count" data-tauri-drag-region>
-          {visibleFiles.length}
-        </span>
-      {/if}
-      {#if totalInboxCount > 0 && viewMode !== "all"}
-        <button
-          type="button"
-          class="icon-btn"
-          onclick={() => void markAllRead()}
-          aria-label="Mark all read"
-          data-tooltip
-        >
-          <CheckCheck size={16} strokeWidth={1.75} />
-        </button>
-      {/if}
-    </div>
-
-    {#if projects.length === 0}
-      <div class="list-empty">
-        <span class="muted-text">No folders</span>
-      </div>
-    {:else if visibleFiles.length === 0}
-      <div class="list-empty">
-        <span class="muted-text">
-          {viewMode === "inbox" ? "Nothing new" : "No Markdown files"}
-        </span>
-      </div>
-    {:else}
-      <VirtualList
-        items={visibleFiles}
-        {selectedIndex}
-        activeFileId={focusedPane?.indexedFileId ?? null}
-        selectedIds={selectedFileIds}
-        {selectionAnchorIndex}
-        onSelect={(idx) => (selectedIndex = idx)}
-        onSelectionChange={(ids, anchor) => {
-          selectedFileIds = ids;
-          selectionAnchorIndex = anchor;
-        }}
-        onOpen={(fileId) => void openFileInPane(fileId, "replace")}
-        onOpenDiff={(fileId) =>
-          void openFileInPane(fileId, "replace", undefined, true)}
-        onRowContextMenu={handleFileListContextMenu}
-      />
-    {/if}
-  </section>
-
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-  <div
-    class="divider"
-    role="separator"
-    aria-orientation="vertical"
-    aria-label="Resize file list"
-    aria-valuemin={MIN_LIST_WIDTH}
-    aria-valuemax={MAX_LIST_WIDTH}
-    aria-valuenow={listWidth}
-    tabindex="0"
-    onpointerdown={(e) => startResize("list", e)}
-    onkeydown={(e) => handleSplitterKeydown("list", e)}
-  ></div>
 
   <main
     class={["col-reader", { translucent: readerTranslucent }]}
     aria-label="Document reader"
   >
-    <header class="top-row reader-top" data-tauri-drag-region>
+    <header
+      class={[
+        "top-row",
+        "reader-top",
+        { "traffic-inset": readerNeedsTrafficInset },
+      ]}
+      data-tauri-drag-region
+    >
       <div class="reader-title-group" data-tauri-drag-region>
         {#if panes.length >= 2}
           <label class="same-width-toggle">
@@ -3306,7 +3523,7 @@
           <Search size={16} strokeWidth={1.75} />
         </button>
 
-        {#if !sidebarDockedVisible}
+        {#if readerNeedsTrafficInset}
           <button
             type="button"
             class="icon-btn"
@@ -4270,6 +4487,100 @@
     z-index: 44;
   }
 
+  .col-drawer {
+    width: 290px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: var(--sidebar);
+    border-right: 1px solid var(--line);
+  }
+
+  .col-drawer.translucent {
+    background: color-mix(in srgb, var(--sidebar) var(--bg-alpha, 80%), transparent);
+  }
+
+  .col-drawer.drawer-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 45;
+    transform: translateX(-100%);
+    transition: transform 160ms ease;
+    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.14);
+  }
+
+  .col-drawer.drawer-overlay.translucent {
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    background: color-mix(in srgb, var(--sidebar) var(--bg-alpha, 80%), transparent);
+  }
+
+  .col-drawer.drawer-overlay.shown {
+    transform: translateX(0);
+  }
+
+  .drawer-top {
+    padding-left: 84px;
+    justify-content: flex-end;
+  }
+
+  .drawer-top-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .drawer-switcher {
+    flex-shrink: 0;
+    max-height: 228px;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .drawer-add-folder {
+    margin-top: 4px;
+    color: var(--muted);
+  }
+
+  .drawer-add-folder:hover {
+    color: var(--text);
+  }
+
+  .drawer-files {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .drawer-files-header {
+    height: 36px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .drawer-files-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .col-sidebar {
     flex-shrink: 0;
     display: flex;
@@ -4280,22 +4591,6 @@
 
   .col-sidebar.translucent {
     background: color-mix(in srgb, var(--sidebar) var(--bg-alpha, 80%), transparent);
-  }
-
-  .col-sidebar.sidebar-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    bottom: 0;
-    z-index: 45;
-    border-right: 1px solid var(--line);
-    transform: translateX(-100%);
-    transition: transform 160ms ease;
-    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.14);
-  }
-
-  .col-sidebar.sidebar-overlay.shown {
-    transform: translateX(0);
   }
 
   .col-list {
@@ -4379,6 +4674,10 @@
   .reader-top {
     justify-content: space-between;
     padding: 0 16px;
+  }
+
+  .reader-top.traffic-inset {
+    padding-left: 84px;
   }
 
   .reader-title-group {

@@ -8,6 +8,9 @@ export interface AutoHideSidebarOptions {
 
 export interface AutoHideSidebarController {
   setEnabled: (enabled: boolean) => void;
+  setPinned: (pinned: boolean) => void;
+  toggle: () => void;
+  hideNow: () => void;
   enterEdge: () => void;
   leaveEdge: () => void;
   enterSidebar: () => void;
@@ -24,6 +27,8 @@ export function createAutoHideSidebar(
   const delayMs = opts.delayMs ?? DEFAULT_HIDE_DELAY_MS;
 
   let enabled = false;
+  let pinned = false;
+  let manualOpen = false;
   let visible = false;
   let inEdge = false;
   let inSidebar = false;
@@ -45,7 +50,14 @@ export function createAutoHideSidebar(
   }
 
   function shouldStayOpen(): boolean {
-    return inEdge || inSidebar || focusInside || opts.isMenuOpen();
+    return (
+      pinned ||
+      manualOpen ||
+      inEdge ||
+      inSidebar ||
+      focusInside ||
+      opts.isMenuOpen()
+    );
   }
 
   function reveal(): void {
@@ -87,6 +99,8 @@ export function createAutoHideSidebar(
       enabled = next;
       clearTimer();
       if (!enabled) {
+        pinned = false;
+        manualOpen = false;
         inEdge = false;
         inSidebar = false;
         focusInside = false;
@@ -94,6 +108,44 @@ export function createAutoHideSidebar(
         return;
       }
       setVisible(shouldStayOpen());
+    },
+
+    setPinned(next: boolean): void {
+      if (destroyed) return;
+      pinned = next;
+      manualOpen = false;
+      clearTimer();
+      if (!enabled) return;
+      if (pinned) {
+        setVisible(true);
+      } else {
+        setVisible(shouldStayOpen());
+      }
+    },
+
+    toggle(): void {
+      if (destroyed || !enabled) return;
+      if (visible) {
+        manualOpen = false;
+        inEdge = false;
+        inSidebar = false;
+        focusInside = false;
+        clearTimer();
+        setVisible(false);
+      } else {
+        manualOpen = true;
+        reveal();
+      }
+    },
+
+    hideNow(): void {
+      if (destroyed || !enabled || pinned) return;
+      manualOpen = false;
+      inEdge = false;
+      inSidebar = false;
+      focusInside = false;
+      clearTimer();
+      setVisible(false);
     },
 
     enterEdge(): void {
@@ -113,6 +165,7 @@ export function createAutoHideSidebar(
 
     leaveSidebar(): void {
       inSidebar = false;
+      manualOpen = false;
       scheduleHide();
     },
 
