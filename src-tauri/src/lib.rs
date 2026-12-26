@@ -24,14 +24,18 @@ use md_core::{
     open_contained_regular_file, read_file_bytes_contained, render_document_bytes,
     scan_single_file,
 };
-use serde::Serialize;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use serde::{Deserialize, Serialize};
+use tauri::menu::{
+    AboutMetadata, HELP_SUBMENU_ID, Menu, MenuItem, PredefinedMenuItem, Submenu, WINDOW_SUBMENU_ID,
+};
 use tauri::{AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 const MAX_PENDING_ITEMS: usize = 100;
 const MAX_SESSION_BASELINES: usize = 8;
 const MAX_COMMENT_TEXT_BYTES: usize = 16 * 1024;
+const MAX_OPEN_PANES: usize = 8;
+const OPEN_PANES_SETTING_KEY: &str = "open_panes_v1";
 
 #[derive(Default)]
 struct ScanCoord {
@@ -107,6 +111,116 @@ struct PendingStartup {
 #[serde(rename_all = "camelCase")]
 struct FileEventPayload {
     file_id: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct IndexedFileChangedPayload {
+    file_id: i64,
+    missing: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPanesState {
+    #[serde(default)]
+    pub file_ids: Vec<i64>,
+    #[serde(default)]
+    pub focused_file_id: Option<i64>,
+    #[serde(default)]
+    pub minimized_file_ids: Vec<i64>,
+}
+
+fn sanitize_open_panes(raw: OpenPanesState, valid_ids: &HashSet<i64>) -> OpenPanesState {
+    let mut seen = HashSet::new();
+    let mut file_ids = Vec::with_capacity(raw.file_ids.len().min(MAX_OPEN_PANES));
+    for id in raw.file_ids {
+        if file_ids.len() >= MAX_OPEN_PANES {
+            break;
+        }
+        if valid_ids.contains(&id) && seen.insert(id) {
+            file_ids.push(id);
+        }
+    }
+
+    let focused_file_id = raw
+        .focused_file_id
+        .filter(|id| seen.contains(id))
+        .or_else(|| file_ids.first().copied());
+
+    let mut seen_min = HashSet::new();
+    let mut minimized_file_ids = Vec::new();
+    for id in raw.minimized_file_ids {
+        if seen.contains(&id) && seen_min.insert(id) {
+            minimized_file_ids.push(id);
+        }
+    }
+
+    OpenPanesState {
+        file_ids,
+        focused_file_id,
+        minimized_file_ids,
+    }
+}
+
+fn apply_open_read_state(
+    db: &Database,
+    file_id: i64,
+    previous: Option<&[u8]>,
+    current_bytes: Option<&[u8]>,
+    computed_diff: Option<&DocumentDiff>,
+    should_mark_read: bool,
+) -> Result<(), String> {
+    match (previous, computed_diff) {
+        (None, _) => {
+            if should_mark_read {
+                // Brand-new file: mark read and save the first snapshot (no diff).
+                db.mark_read_with_snapshot(file_id, current_bytes)
+                    .map_err(|err| format!("Could not mark file read: {err}"))?;
+                if current_bytes.is_none() {
+                    let _ = db.clear_snapshot(file_id);
+                }
+            }
+        }
+        (Some(_), Some(d)) => {
+            // Changed file: keep old snapshot and changed status until Mark reviewed.
+            let _ = db.set_file_diff_counts(file_id, d.added_lines, d.removed_lines);
+        }
+        (Some(_), None) => {
+            // Unchanged since snapshot: leave snapshot untouched.
+            if should_mark_read && current_bytes.is_some() {
+                db.mark_read_with_snapshot(file_id, None)
+                    .map_err(|err| format!("Could not mark file read: {err}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mark_pane_visible_read_in_db(
+    db: &Database,
+    file_id: i64,
+    current_bytes: Option<&[u8]>,
+) -> Result<bool, String> {
+    let previous = db
+        .get_snapshot(file_id)
+        .map_err(|err| format!("Could not read previous snapshot: {err}"))?;
+    match (previous.as_deref(), current_bytes) {
+        (None, _) => {
+            db.mark_read_with_snapshot(file_id, current_bytes)
+                .map_err(|err| format!("Could not mark file read: {err}"))?;
+            if current_bytes.is_none() {
+                let _ = db.clear_snapshot(file_id);
+            }
+            Ok(true)
+        }
+        (Some(old_bytes), Some(cur_bytes)) if old_bytes == cur_bytes => {
+            db.mark_read_with_snapshot(file_id, None)
+                .map_err(|err| format!("Could not mark file read: {err}"))?;
+            Ok(true)
+        }
+        (Some(_), _) => Ok(false),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1149,7 +1263,12 @@ async fn remove_project(app: AppHandle, project_id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn open_indexed_file(app: AppHandle, file_id: i64) -> Result<IndexedOpenResult, String> {
+async fn open_indexed_file(
+    app: AppHandle,
+    file_id: i64,
+    mark_read: Option<bool>,
+) -> Result<IndexedOpenResult, String> {
+    let should_mark_read = mark_read.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let target = {
@@ -1174,7 +1293,7 @@ async fn open_indexed_file(app: AppHandle, file_id: i64) -> Result<IndexedOpenRe
         };
 
         // Keep the last-reviewed snapshot intact for changed files until Mark reviewed (r).
-        // Brand-new files (no snapshot yet) are marked read and save their initial snapshot.
+        // Brand-new files (no snapshot yet) are marked read only when `mark_read` is true.
         let (diff, baseline_to_store) = {
             let db = state
                 .db
@@ -1197,32 +1316,19 @@ async fn open_indexed_file(app: AppHandle, file_id: i64) -> Result<IndexedOpenRe
                 .db
                 .lock()
                 .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-            match (&previous, &computed_diff) {
-                (None, _) => {
-                    // Brand-new file: mark read and save the first snapshot (no diff).
-                    db.mark_read_with_snapshot(file_id, current_bytes.as_deref())
-                        .map_err(|err| format!("Could not mark file read: {err}"))?;
-                    if current_bytes.is_none() {
-                        let _ = db.clear_snapshot(file_id);
-                    }
-                }
-                (Some(_), Some(d)) => {
-                    // Changed file: keep old snapshot and changed status until Mark reviewed.
-                    let _ = db.set_file_diff_counts(file_id, d.added_lines, d.removed_lines);
-                }
-                (Some(_), None) => {
-                    // Unchanged since snapshot: leave snapshot untouched.
-                    if current_bytes.is_some() {
-                        db.mark_read_with_snapshot(file_id, None)
-                            .map_err(|err| format!("Could not mark file read: {err}"))?;
-                    }
-                }
-            }
+            apply_open_read_state(
+                &db,
+                file_id,
+                previous.as_deref(),
+                current_bytes.as_deref(),
+                computed_diff.as_ref(),
+                should_mark_read,
+            )?;
             if let Some(bytes) = &current_bytes {
                 let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(bytes));
             }
             let _ = db.set_raw_setting("last_indexed_file_id", &file_id.to_string());
-            let baseline = if computed_diff.is_some() {
+            let baseline = if computed_diff.is_some() || (previous.is_none() && !should_mark_read) {
                 previous
             } else {
                 current_bytes
@@ -1246,8 +1352,10 @@ async fn open_indexed_file(app: AppHandle, file_id: i64) -> Result<IndexedOpenRe
             FileId(opened.document.file_id),
             &opened.canonical_path,
         )?;
-        let _ = app.emit("inbox-updated", ());
-        sync_dock_badge(&app);
+        if should_mark_read || diff.is_some() {
+            let _ = app.emit("inbox-updated", ());
+            sync_dock_badge(&app);
+        }
 
         Ok(IndexedOpenResult {
             indexed_file_id: file_id,
@@ -1257,6 +1365,208 @@ async fn open_indexed_file(app: AppHandle, file_id: i64) -> Result<IndexedOpenRe
     })
     .await
     .map_err(|err| format!("Could not open file: {err}"))?
+}
+
+#[tauri::command]
+async fn mark_pane_visible_read(app: AppHandle, file_id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer in the inbox. Refresh the list.".to_string())?
+        };
+
+        let current_bytes = read_file_bytes_contained(
+            &target.canonical_path,
+            Some(&target.project_root),
+            true,
+            MAX_RENDER_BYTES as u64,
+        )
+        .map_err(|err| format!("Could not read file: {err}"))?
+        .map(|(_, bytes)| bytes);
+
+        let marked = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            mark_pane_visible_read_in_db(&db, file_id, current_bytes.as_deref())?
+        };
+
+        if marked {
+            if let Ok(mut baselines) = state.session_baselines.lock() {
+                if let Some(bytes) = current_bytes {
+                    baselines.insert(file_id, bytes);
+                } else {
+                    baselines.remove(file_id);
+                }
+            }
+            let _ = app.emit("inbox-updated", ());
+            sync_dock_badge(&app);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("Could not mark file read: {err}"))?
+}
+
+#[tauri::command]
+async fn get_open_panes(app: AppHandle) -> Result<OpenPanesState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        let raw = db
+            .get_raw_setting(OPEN_PANES_SETTING_KEY)
+            .map_err(|err| format!("Could not load open panes: {err}"))?
+            .and_then(|json| serde_json::from_str::<OpenPanesState>(&json).ok())
+            .unwrap_or_default();
+        let valid_ids: HashSet<i64> = db
+            .list_all_indexed_targets()
+            .map_err(|err| format!("Could not verify open panes: {err}"))?
+            .into_iter()
+            .map(|(t, _)| t.id)
+            .collect();
+        Ok(sanitize_open_panes(raw, &valid_ids))
+    })
+    .await
+    .map_err(|err| format!("Could not load open panes: {err}"))?
+}
+
+#[tauri::command]
+async fn save_open_panes(app: AppHandle, panes: OpenPanesState) -> Result<OpenPanesState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        let valid_ids: HashSet<i64> = db
+            .list_all_indexed_targets()
+            .map_err(|err| format!("Could not verify open panes: {err}"))?
+            .into_iter()
+            .map(|(t, _)| t.id)
+            .collect();
+        let clean = sanitize_open_panes(panes, &valid_ids);
+        let json = serde_json::to_string(&clean)
+            .map_err(|err| format!("Could not serialize open panes: {err}"))?;
+        db.set_raw_setting(OPEN_PANES_SETTING_KEY, &json)
+            .map_err(|err| format!("Could not save open panes: {err}"))?;
+        Ok(clean)
+    })
+    .await
+    .map_err(|err| format!("Could not save open panes: {err}"))?
+}
+
+#[tauri::command]
+async fn reveal_in_finder(
+    app: AppHandle,
+    file_id: Option<i64>,
+    project_id: Option<i64>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let reveal_target = if let Some(fid) = file_id {
+            let target = {
+                let db = state
+                    .db
+                    .lock()
+                    .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+                db.get_file_target(fid)
+                    .map_err(|err| format!("Could not look up file: {err}"))?
+                    .ok_or_else(|| "File is no longer indexed. Refresh the list.".to_string())?
+            };
+            let meta = match std::fs::symlink_metadata(&target.canonical_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(
+                        "File is missing on disk. Reveal the project folder instead.".to_string(),
+                    );
+                }
+                Err(err) => return Err(format!("Could not access file: {err}")),
+            };
+            if meta.file_type().is_symlink() {
+                return Err("Cannot reveal a symlinked path outside the project.".to_string());
+            }
+            let canon_root = std::fs::canonicalize(&target.project_root)
+                .map_err(|err| format!("Project folder is missing on disk: {err}"))?;
+            let canon_path = std::fs::canonicalize(&target.canonical_path).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    "File is missing on disk. Reveal the project folder instead.".to_string()
+                } else {
+                    format!("Could not resolve file path: {err}")
+                }
+            })?;
+            if !canon_path.starts_with(&canon_root) {
+                return Err("File is outside the project folder.".to_string());
+            }
+            canon_path
+        } else if let Some(pid) = project_id {
+            let project = {
+                let db = state
+                    .db
+                    .lock()
+                    .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+                db.get_project(pid)
+                    .map_err(|err| format!("Could not look up project: {err}"))?
+                    .ok_or_else(|| "Project is no longer indexed.".to_string())?
+            };
+            let canon_root = std::fs::canonicalize(&project.root)
+                .map_err(|_| "Project folder is missing on disk.".to_string())?;
+            if !canon_root.is_dir() {
+                return Err("Project folder is missing on disk.".to_string());
+            }
+            canon_root
+        } else {
+            return Err("Select a file or folder to reveal in Finder.".to_string());
+        };
+
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg(&reveal_target)
+                .spawn()
+                .map(|_| ())
+                .map_err(|err| format!("Could not open Finder: {err}"))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = reveal_target;
+            Err("Reveal in Finder is supported on macOS only.".to_string())
+        }
+    })
+    .await
+    .map_err(|err| format!("Could not reveal in Finder: {err}"))?
+}
+
+#[tauri::command]
+async fn copy_path(app: AppHandle, file_id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer indexed. Refresh the list.".to_string())?
+        };
+        let (canon_path, _file, _meta) =
+            open_contained_regular_file(&target.canonical_path, Some(&target.project_root), true)
+                .map_err(|err| format!("Cannot copy path: {err}"))?;
+        copy_to_clipboard(&canon_path.to_string_lossy())
+    })
+    .await
+    .map_err(|err| format!("Could not copy path: {err}"))?
 }
 
 #[tauri::command]
@@ -2090,10 +2400,13 @@ fn spawn_project_scan(app: AppHandle, project_id: i64) {
                 Some((project, existing))
             });
 
+            let mut changed_events: Vec<IndexedFileChangedPayload> = Vec::new();
             if let Some((project, existing)) = prep {
                 let mark_all_read = !project.initial_scan_completed;
                 match collect_scan_entries(&project.root, &existing) {
                     Ok(entries) => {
+                        let seen_paths: HashSet<&Path> =
+                            entries.iter().map(|e| e.canonical_path.as_path()).collect();
                         let scan_out = state.db.lock().ok().and_then(|mut db| {
                             let (_stats, _changed_paths) = db
                                 .apply_scan_batch_with_existing(
@@ -2105,21 +2418,41 @@ fn spawn_project_scan(app: AppHandle, project_id: i64) {
                                     mark_all_read,
                                 )
                                 .ok()?;
-                            let diff_lookup: Vec<(i64, PathBuf, Vec<u8>)> = entries
-                                .iter()
-                                .filter_map(|e| {
-                                    let prev = existing.get(&e.canonical_path)?;
-                                    if !mark_all_read && prev.current_hash != e.current_hash {
-                                        let fid = db
-                                            .find_file_id_by_path(project_id, &e.canonical_path)
-                                            .ok()??;
-                                        let snap = db.get_snapshot(fid).ok()??;
-                                        Some((fid, e.canonical_path.clone(), snap))
-                                    } else {
-                                        None
+                            let mut diff_lookup: Vec<(i64, PathBuf, Vec<u8>)> = Vec::new();
+                            for e in &entries {
+                                let Some(prev) = existing.get(&e.canonical_path) else {
+                                    continue;
+                                };
+                                if !mark_all_read
+                                    && (prev.current_hash != e.current_hash || prev.missing)
+                                    && let Some(fid) = db
+                                        .find_file_id_by_path(project_id, &e.canonical_path)
+                                        .ok()
+                                        .flatten()
+                                {
+                                    changed_events.push(IndexedFileChangedPayload {
+                                        file_id: fid,
+                                        missing: false,
+                                    });
+                                    if prev.current_hash != e.current_hash
+                                        && let Some(snap) = db.get_snapshot(fid).ok().flatten()
+                                    {
+                                        diff_lookup.push((fid, e.canonical_path.clone(), snap));
                                     }
-                                })
-                                .collect();
+                                }
+                            }
+                            for (path, meta) in &existing {
+                                if !meta.missing
+                                    && !seen_paths.contains(path.as_path())
+                                    && let Some(fid) =
+                                        db.find_file_id_by_path(project_id, path).ok().flatten()
+                                {
+                                    changed_events.push(IndexedFileChangedPayload {
+                                        file_id: fid,
+                                        missing: true,
+                                    });
+                                }
+                            }
                             let pending_search =
                                 db.pending_search_docs(project_id).unwrap_or_default();
                             Some((diff_lookup, pending_search))
@@ -2216,6 +2549,9 @@ fn spawn_project_scan(app: AppHandle, project_id: i64) {
                 process_project_fs_event(&app, project_id, &path);
             }
 
+            for payload in changed_events {
+                let _ = app.emit("indexed-file-changed", payload);
+            }
             let _ = app.emit("inbox-updated", ());
             sync_dock_badge(&app);
         })
@@ -2254,76 +2590,89 @@ fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Pat
     };
 
     let mark_read_if_new = !project.initial_scan_completed;
-    let changed = match scan_single_file(&project.root, changed_path, existing.as_ref()) {
-        Ok(Some(entry)) => {
-            // Change #3: clear and ignore only if disk hash matches what our app wrote.
-            let is_self_write = state
-                .last_app_written_hash
-                .lock()
-                .ok()
-                .map(|mut map| {
-                    consume_if_self_write(&mut map, &entry.canonical_path, &entry.current_hash)
-                })
-                .unwrap_or(false);
-            if is_self_write {
-                return;
-            }
-
-            let upserted = state.db.lock().ok().and_then(|db| {
-                db.upsert_watched_file(project_id, &entry, mark_read_if_new)
+    let changed_event: Option<IndexedFileChangedPayload> =
+        match scan_single_file(&project.root, changed_path, existing.as_ref()) {
+            Ok(Some(entry)) => {
+                // Change #3: clear and ignore only if disk hash matches what our app wrote.
+                let is_self_write = state
+                    .last_app_written_hash
+                    .lock()
                     .ok()
-            });
-            if let Some((file_id, true)) = upserted {
-                if !mark_read_if_new
-                    && let Some(new_bytes) =
-                        read_contained_bytes_for_diff(&entry.canonical_path, &project.root)
-                {
-                    if let Ok(mut hist_guard) = state.history.lock()
-                        && let Some(store) = hist_guard.as_mut()
-                    {
-                        let _ = store.record_version(
-                            &entry.canonical_path,
-                            &new_bytes,
-                            VersionSource::Outside,
-                            false,
-                        );
-                    }
-
-                    let new_text = String::from_utf8_lossy(&new_bytes).into_owned();
-                    let snapshot = state
-                        .db
-                        .lock()
-                        .ok()
-                        .and_then(|db| db.get_snapshot(file_id).ok().flatten());
-                    let computed_diff = snapshot.map(|s| diff_stats(&s, &new_bytes));
-                    if let Ok(db) = state.db.lock() {
-                        if let Some((added, removed)) = computed_diff {
-                            let _ = db.set_file_diff_counts(file_id, added, removed);
-                        }
-                        let _ = db.reanchor_comments(file_id, &new_text);
-                        let _ = db.upsert_search_doc(
-                            file_id,
-                            &entry.file_name,
-                            &entry.rel_path,
-                            &new_text,
-                        );
-                    }
+                    .map(|mut map| {
+                        consume_if_self_write(&mut map, &entry.canonical_path, &entry.current_hash)
+                    })
+                    .unwrap_or(false);
+                if is_self_write {
+                    return;
                 }
-                true
-            } else {
-                false
-            }
-        }
-        Ok(None) => state
-            .db
-            .lock()
-            .ok()
-            .and_then(|db| db.mark_path_missing(project_id, changed_path).ok())
-            .unwrap_or(false),
-        Err(_) => false,
-    };
 
-    if changed {
+                let upserted = state.db.lock().ok().and_then(|db| {
+                    db.upsert_watched_file(project_id, &entry, mark_read_if_new)
+                        .ok()
+                });
+                if let Some((file_id, true)) = upserted {
+                    if !mark_read_if_new
+                        && let Some(new_bytes) =
+                            read_contained_bytes_for_diff(&entry.canonical_path, &project.root)
+                    {
+                        if let Ok(mut hist_guard) = state.history.lock()
+                            && let Some(store) = hist_guard.as_mut()
+                        {
+                            let _ = store.record_version(
+                                &entry.canonical_path,
+                                &new_bytes,
+                                VersionSource::Outside,
+                                false,
+                            );
+                        }
+
+                        let new_text = String::from_utf8_lossy(&new_bytes).into_owned();
+                        let snapshot = state
+                            .db
+                            .lock()
+                            .ok()
+                            .and_then(|db| db.get_snapshot(file_id).ok().flatten());
+                        let computed_diff = snapshot.map(|s| diff_stats(&s, &new_bytes));
+                        if let Ok(db) = state.db.lock() {
+                            if let Some((added, removed)) = computed_diff {
+                                let _ = db.set_file_diff_counts(file_id, added, removed);
+                            }
+                            let _ = db.reanchor_comments(file_id, &new_text);
+                            let _ = db.upsert_search_doc(
+                                file_id,
+                                &entry.file_name,
+                                &entry.rel_path,
+                                &new_text,
+                            );
+                        }
+                    }
+                    Some(IndexedFileChangedPayload {
+                        file_id,
+                        missing: false,
+                    })
+                } else {
+                    None
+                }
+            }
+            Ok(None) => state.db.lock().ok().and_then(|db| {
+                let marked = db.mark_path_missing(project_id, changed_path).ok()?;
+                if !marked {
+                    return None;
+                }
+                let fid = db
+                    .find_file_id_by_path(project_id, changed_path)
+                    .ok()
+                    .flatten()?;
+                Some(IndexedFileChangedPayload {
+                    file_id: fid,
+                    missing: true,
+                })
+            }),
+            Err(_) => None,
+        };
+
+    if let Some(payload) = changed_event {
+        let _ = app.emit("indexed-file-changed", payload);
         let _ = app.emit("inbox-updated", ());
         sync_dock_badge(app);
     }
@@ -2489,6 +2838,105 @@ fn handle_incoming_path_async(app: AppHandle, path: PathBuf) {
         .ok();
 }
 
+fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let pkg_info = app.package_info();
+    let config = app.config();
+    let about_metadata = AboutMetadata {
+        name: Some(pkg_info.name.clone()),
+        version: Some(pkg_info.version.to_string()),
+        copyright: config.bundle.copyright.clone(),
+        authors: config.bundle.publisher.clone().map(|p| vec![p]),
+        ..Default::default()
+    };
+
+    let close_pane = MenuItem::with_id(
+        app,
+        "close-focused-pane",
+        "Close Pane",
+        true,
+        Some("CmdOrCtrl+W"),
+    )?;
+
+    let window_menu = Submenu::with_id_and_items(
+        app,
+        WINDOW_SUBMENU_ID,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, None)?,
+        ],
+    )?;
+
+    let help_menu = Submenu::with_id_and_items(
+        app,
+        HELP_SUBMENU_ID,
+        "Help",
+        true,
+        &[
+            &MenuItem::with_id(app, "open-guide", "Open Guide", true, None::<&str>)?,
+            &PredefinedMenuItem::separator(app)?,
+            #[cfg(not(target_os = "macos"))]
+            &PredefinedMenuItem::about(app, None, Some(about_metadata.clone()))?,
+        ],
+    )?;
+
+    Menu::with_items(
+        app,
+        &[
+            #[cfg(target_os = "macos")]
+            &Submenu::with_items(
+                app,
+                pkg_info.name.clone(),
+                true,
+                &[
+                    &PredefinedMenuItem::about(app, None, Some(about_metadata))?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::services(app, None)?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::hide(app, None)?,
+                    &PredefinedMenuItem::hide_others(app, None)?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::quit(app, None)?,
+                ],
+            )?,
+            &Submenu::with_items(
+                app,
+                "File",
+                true,
+                &[
+                    &close_pane,
+                    #[cfg(not(target_os = "macos"))]
+                    &PredefinedMenuItem::quit(app, None)?,
+                ],
+            )?,
+            &Submenu::with_items(
+                app,
+                "Edit",
+                true,
+                &[
+                    &PredefinedMenuItem::undo(app, None)?,
+                    &PredefinedMenuItem::redo(app, None)?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::cut(app, None)?,
+                    &PredefinedMenuItem::copy(app, None)?,
+                    &PredefinedMenuItem::paste(app, None)?,
+                    &PredefinedMenuItem::select_all(app, None)?,
+                ],
+            )?,
+            #[cfg(target_os = "macos")]
+            &Submenu::with_items(
+                app,
+                "View",
+                true,
+                &[&PredefinedMenuItem::fullscreen(app, None)?],
+            )?,
+            &window_menu,
+            &help_menu,
+        ],
+    )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -2560,23 +3008,7 @@ pub fn run() {
                 let _ = window_blur::apply_corner_clip_only(&window);
             }
 
-            if let Ok(menu) = Menu::default(app.handle()) {
-                let help_menu = Submenu::with_items(
-                    app.handle(),
-                    "Help",
-                    true,
-                    &[
-                        &MenuItem::with_id(
-                            app.handle(),
-                            "open-guide",
-                            "Open Guide",
-                            true,
-                            None::<&str>,
-                        )?,
-                        &PredefinedMenuItem::separator(app.handle())?,
-                    ],
-                )?;
-                let _ = menu.append(&help_menu);
+            if let Ok(menu) = build_app_menu(app.handle()) {
                 let _ = app.set_menu(menu);
             }
 
@@ -2591,10 +3023,14 @@ pub fn run() {
 
             Ok(())
         })
-        .on_menu_event(|app, event| {
-            if event.id().as_ref() == "open-guide" {
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open-guide" => {
                 let _ = app.emit("open-guide", ());
             }
+            "close-focused-pane" => {
+                let _ = app.emit("close-focused-pane", ());
+            }
+            _ => {}
         })
         .on_window_event(|window, event| {
             let app = window.app_handle();
@@ -2660,6 +3096,11 @@ pub fn run() {
             toggle_project_muted,
             remove_project,
             open_indexed_file,
+            mark_pane_visible_read,
+            get_open_panes,
+            save_open_panes,
+            reveal_in_finder,
+            copy_path,
             get_indexed_diff,
             reload_indexed_document,
             search_files,
@@ -2707,4 +3148,186 @@ pub fn run() {
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let _ = (app_handle, event);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use md_core::FileStatus;
+    use md_core::db::ScannedEntry;
+
+    fn entry(path: &Path, name: &str, bytes: &[u8]) -> ScannedEntry {
+        ScannedEntry {
+            canonical_path: path.to_path_buf(),
+            rel_path: name.to_string(),
+            file_name: name.to_string(),
+            size: bytes.len() as u64,
+            mtime_secs: 100,
+            mtime_nanos: 0,
+            current_hash: blake3_hex(bytes),
+        }
+    }
+
+    #[test]
+    fn sanitize_open_panes_dedups_caps_and_filters() {
+        let valid: HashSet<i64> = (1..=12).collect();
+        let raw = OpenPanesState {
+            file_ids: vec![2, 99, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            focused_file_id: Some(10),
+            minimized_file_ids: vec![3, 10, 99, 3, 7],
+        };
+        let clean = sanitize_open_panes(raw, &valid);
+        assert_eq!(clean.file_ids, vec![2, 3, 4, 5, 6, 7, 8, 9]);
+        // 10 was truncated by MAX_OPEN_PANES, so focus falls back to first valid pane.
+        assert_eq!(clean.focused_file_id, Some(2));
+        // Minimized keeps only deduplicated IDs present in final file_ids.
+        assert_eq!(clean.minimized_file_ids, vec![3, 7]);
+
+        let kept_focus = sanitize_open_panes(
+            OpenPanesState {
+                file_ids: vec![4, 5],
+                focused_file_id: Some(5),
+                minimized_file_ids: vec![4],
+            },
+            &valid,
+        );
+        assert_eq!(kept_focus.focused_file_id, Some(5));
+        assert_eq!(kept_focus.minimized_file_ids, vec![4]);
+
+        let empty = sanitize_open_panes(
+            OpenPanesState {
+                file_ids: vec![999],
+                focused_file_id: Some(999),
+                minimized_file_ids: vec![999],
+            },
+            &valid,
+        );
+        assert!(empty.file_ids.is_empty());
+        assert_eq!(empty.focused_file_id, None);
+        assert!(empty.minimized_file_ids.is_empty());
+    }
+
+    #[test]
+    fn open_with_mark_read_false_and_mark_pane_visible_read() {
+        let db = Database::open_in_memory().unwrap();
+        let dir = std::env::temp_dir().join(format!("pane-read-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let new_path = dir.join("new.md");
+        let changed_path = dir.join("changed.md");
+        let clean_path = dir.join("clean.md");
+        std::fs::write(&new_path, b"# New\n").unwrap();
+        std::fs::write(&changed_path, b"# V1\n").unwrap();
+        std::fs::write(&clean_path, b"# Clean\n").unwrap();
+
+        let (project, _) = db.add_or_get_project(&dir).unwrap();
+        let canon_new = std::fs::canonicalize(&new_path).unwrap();
+        let canon_changed = std::fs::canonicalize(&changed_path).unwrap();
+        let canon_clean = std::fs::canonicalize(&clean_path).unwrap();
+
+        let (new_id, _) = db
+            .upsert_watched_file(project.id, &entry(&canon_new, "new.md", b"# New\n"), false)
+            .unwrap();
+        let (changed_id, _) = db
+            .upsert_watched_file(
+                project.id,
+                &entry(&canon_changed, "changed.md", b"# V1\n"),
+                true,
+            )
+            .unwrap();
+        db.save_snapshot(changed_id, b"# V1\n").unwrap();
+        let (clean_id, _) = db
+            .upsert_watched_file(
+                project.id,
+                &entry(&canon_clean, "clean.md", b"# Clean\n"),
+                true,
+            )
+            .unwrap();
+        db.save_snapshot(clean_id, b"# Clean\n").unwrap();
+
+        // Background open with mark_read = false keeps brand-new file unread with no snapshot.
+        apply_open_read_state(&db, new_id, None, Some(b"# New\n"), None, false).unwrap();
+        assert_eq!(
+            db.list_project_files(project.id)
+                .unwrap()
+                .iter()
+                .find(|r| r.id == new_id)
+                .unwrap()
+                .status,
+            FileStatus::Unread
+        );
+        assert!(db.get_snapshot(new_id).unwrap().is_none());
+
+        // Becoming visible marks new file read and saves its initial snapshot.
+        assert!(mark_pane_visible_read_in_db(&db, new_id, Some(b"# New\n")).unwrap());
+        assert_eq!(
+            db.list_project_files(project.id)
+                .unwrap()
+                .iter()
+                .find(|r| r.id == new_id)
+                .unwrap()
+                .status,
+            FileStatus::Read
+        );
+        assert_eq!(
+            db.get_snapshot(new_id).unwrap().as_deref(),
+            Some(b"# New\n".as_slice())
+        );
+
+        // Changed file (snapshot differs) stays Changed when mark_pane_visible_read runs.
+        std::fs::write(&changed_path, b"# V2\n").unwrap();
+        db.upsert_watched_file(
+            project.id,
+            &entry(&canon_changed, "changed.md", b"# V2\n"),
+            false,
+        )
+        .unwrap();
+        assert!(!mark_pane_visible_read_in_db(&db, changed_id, Some(b"# V2\n")).unwrap());
+        assert_eq!(
+            db.list_project_files(project.id)
+                .unwrap()
+                .iter()
+                .find(|r| r.id == changed_id)
+                .unwrap()
+                .status,
+            FileStatus::Changed
+        );
+        assert_eq!(
+            db.get_snapshot(changed_id).unwrap().as_deref(),
+            Some(b"# V1\n".as_slice())
+        );
+
+        // Unchanged file whose snapshot matches current bytes is marked read without overwriting snapshot.
+        db.mark_unread(clean_id).unwrap();
+        assert!(mark_pane_visible_read_in_db(&db, clean_id, Some(b"# Clean\n")).unwrap());
+        assert_eq!(
+            db.list_project_files(project.id)
+                .unwrap()
+                .iter()
+                .find(|r| r.id == clean_id)
+                .unwrap()
+                .status,
+            FileStatus::Read
+        );
+        assert_eq!(
+            db.get_snapshot(clean_id).unwrap().as_deref(),
+            Some(b"# Clean\n".as_slice())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_new_fields() {
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"sidebarWidth":300,"fontSize":19,"editorCommand":"zed"}"#)
+                .unwrap();
+        assert_eq!(legacy.sidebar_width, 300);
+        assert_eq!(legacy.font_size, 19);
+        assert_eq!(legacy.editor_command, "zed");
+        assert!(!legacy.auto_hide_sidebar);
+        assert_eq!(legacy.sort_by, "date");
+        assert_eq!(legacy.doc_font, "serif");
+        assert_eq!(legacy.line_width, 72);
+    }
 }
