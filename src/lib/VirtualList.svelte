@@ -81,17 +81,24 @@
     return parts[parts.length - 2];
   }
 
-  function displayTitle(item: FileRow): string {
-    if (
+  function isNestedSpecial(item: FileRow): boolean {
+    return (
       SPECIAL_NAMES.has(item.fileName.toLowerCase()) &&
       relPathParts(item).length > 1
-    ) {
+    );
+  }
+
+  function displayTitle(item: FileRow): string {
+    if (isNestedSpecial(item)) {
       return `${parentFolder(item)} / ${item.fileName}`;
     }
     return item.fileName;
   }
 
   function formatSubtitle(item: FileRow): string {
+    if (isNestedSpecial(item)) {
+      return item.projectName;
+    }
     return parentFolder(item);
   }
 

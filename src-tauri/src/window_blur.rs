@@ -9,6 +9,7 @@ pub const MAX_BLUR_RADIUS: u32 = 64;
 pub struct AppearanceCapabilities {
     pub blur_available: bool,
     pub reduce_transparency: bool,
+    pub corner_radius: f64,
 }
 
 #[cfg(target_os = "macos")]
@@ -90,9 +91,9 @@ mod macos {
             if workspace.is_null() {
                 return false;
             }
-            let msg_bool: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool =
+            let msg_bool: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_schar =
                 std::mem::transmute(objc_msgSend as *const ());
-            msg_bool(workspace, sel_reduce)
+            msg_bool(workspace, sel_reduce) != 0
         }
     }
 
@@ -100,6 +101,7 @@ mod macos {
         AppearanceCapabilities {
             blur_available: load_symbols().is_some(),
             reduce_transparency: reduce_transparency_enabled(),
+            corner_radius: 0.0,
         }
     }
 
@@ -256,7 +258,7 @@ mod macos {
                 changed = true;
             }
 
-            if should_mask && changed {
+            if should_mask {
                 let sel_set_curve = sel_registerName(c"setCornerCurve:".as_ptr());
                 if responds_to(layer, sel_set_curve) {
                     let ns_string_cls = objc_getClass(c"NSString".as_ptr());
@@ -292,6 +294,14 @@ mod macos {
         radius
     }
 
+    pub fn apply_corner_clip_only(window: &WebviewWindow) -> f64 {
+        window
+            .ns_window()
+            .ok()
+            .map(apply_content_corner_clip)
+            .unwrap_or(0.0)
+    }
+
     pub fn apply(
         window: &WebviewWindow,
         translucent: bool,
@@ -306,8 +316,8 @@ mod macos {
         if let Some(syms) = load_symbols() {
             // Ensure no sidebar vibrancy effect covers the custom blur radius.
             let _ = window.set_effects(None::<WindowEffectsConfig>);
-            if let Some(ns_win) = ns_win {
-                let _ = apply_content_corner_clip(ns_win);
+            let corner_radius = if let Some(ns_win) = ns_win {
+                let clipped_radius = apply_content_corner_clip(ns_win);
                 if let Some(win_id) = ns_window_number(ns_win) {
                     let radius = if active_translucent {
                         safe_radius
@@ -319,10 +329,14 @@ mod macos {
                         let _ = (syms.set_background_blur_radius)(cid, win_id, radius);
                     }
                 }
-            }
+                clipped_radius
+            } else {
+                0.0
+            };
             return AppearanceCapabilities {
                 blur_available: true,
                 reduce_transparency: reduce,
+                corner_radius,
             };
         }
 
@@ -339,12 +353,11 @@ mod macos {
         } else {
             let _ = window.set_effects(None::<WindowEffectsConfig>);
         }
-        if let Some(ns_win) = ns_win {
-            let _ = apply_content_corner_clip(ns_win);
-        }
+        let applied_radius = ns_win.map(apply_content_corner_clip).unwrap_or(0.0);
         AppearanceCapabilities {
             blur_available: false,
             reduce_transparency: reduce,
+            corner_radius: applied_radius,
         }
     }
 }
@@ -358,7 +371,12 @@ mod macos {
         AppearanceCapabilities {
             blur_available: false,
             reduce_transparency: false,
+            corner_radius: 0.0,
         }
+    }
+
+    pub fn apply_corner_clip_only(_window: &WebviewWindow) -> f64 {
+        0.0
     }
 
     pub fn apply(
@@ -372,6 +390,11 @@ mod macos {
 
 pub fn get_capabilities() -> AppearanceCapabilities {
     macos::capabilities()
+}
+
+#[allow(dead_code)]
+pub fn apply_corner_clip_only(window: &WebviewWindow) -> f64 {
+    macos::apply_corner_clip_only(window)
 }
 
 pub fn apply_window_blur(
