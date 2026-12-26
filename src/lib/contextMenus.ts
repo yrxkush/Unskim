@@ -1,31 +1,36 @@
-import {
-  CheckMenuItem,
-  Menu,
-  MenuItem,
-  PredefinedMenuItem,
-  Submenu,
-} from "@tauri-apps/api/menu";
-import type {
-  CheckMenuItemOptions,
-  MenuItemOptions,
-  PredefinedMenuItemOptions,
-} from "@tauri-apps/api/menu";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { DocFont, LineWidth, SortMode } from "./types";
 
-type NativeMenuItem = MenuItem | CheckMenuItem | PredefinedMenuItem | Submenu;
 type MenuOpenListener = (open: boolean) => void;
+
+type ContextMenuItemSpec =
+  | { kind: "item"; id: string; text: string; enabled: boolean }
+  | {
+      kind: "check";
+      id: string;
+      text: string;
+      checked: boolean;
+      enabled: boolean;
+    }
+  | { kind: "separator" }
+  | { kind: "predefined"; item: "cut" | "copy" | "paste" }
+  | { kind: "submenu"; text: string; items: ContextMenuItemSpec[] };
+
+interface ContextMenuActionPayload {
+  menuId: string;
+  itemId: string;
+}
 
 const EDITABLE_SELECTOR =
   'input, textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], .cm-editor, .cm-content';
-
-interface MenuHandles {
-  menu: Menu;
-  items: NativeMenuItem[];
-}
+const MAX_PENDING_MENUS = 4;
+const ACTION_CLEANUP_DELAY_MS = 2000;
 
 let openMenuCount = 0;
-let previousDisposables: MenuHandles[] = [];
-let unloadCleanupRegistered = false;
+let nextMenuSeq = 0;
+let actionListenerPromise: Promise<UnlistenFn | null> | null = null;
+const pendingActions = new Map<string, Map<string, () => void>>();
 const menuOpenListeners = new Set<MenuOpenListener>();
 
 function updateOpenMenuCount(delta: 1 | -1): void {
@@ -50,109 +55,131 @@ export function subscribeMenuOpen(listener: MenuOpenListener): () => void {
   };
 }
 
-function closeItems(items: NativeMenuItem[]): Promise<void> {
-  return Promise.allSettled(
-    items.map((item) => item.close().catch(() => {})),
-  ).then(() => {});
-}
-
-function disposeHandles(handles: MenuHandles): Promise<void> {
-  return handles.menu
-    .close()
-    .catch(() => {})
-    .finally(() => {
-      if (handles.items.length > 0) {
-        return closeItems(handles.items);
-      }
-      return undefined;
+function ensureActionListener(): Promise<UnlistenFn | null> {
+  if (!actionListenerPromise) {
+    actionListenerPromise = listen<ContextMenuActionPayload>(
+      "context-menu-action",
+      (event) => {
+        const { menuId, itemId } = event.payload;
+        const actions = pendingActions.get(menuId);
+        if (!actions) return;
+        pendingActions.delete(menuId);
+        const action = actions.get(itemId);
+        action?.();
+      },
+    ).catch(() => {
+      actionListenerPromise = null;
+      return null;
     });
+  }
+  return actionListenerPromise;
 }
 
-function flushPreviousDisposables(): void {
-  if (previousDisposables.length === 0) return;
-  const toDispose = previousDisposables;
-  previousDisposables = [];
-  for (const handles of toDispose) {
-    void disposeHandles(handles);
+function prunePendingActions(): void {
+  while (pendingActions.size >= MAX_PENDING_MENUS) {
+    const oldestKey = pendingActions.keys().next().value;
+    if (oldestKey === undefined) break;
+    pendingActions.delete(oldestKey);
   }
 }
 
-function ensureUnloadCleanup(): void {
-  if (unloadCleanupRegistered || typeof window === "undefined") return;
-  unloadCleanupRegistered = true;
-  window.addEventListener("beforeunload", () => {
-    flushPreviousDisposables();
+class MenuBuilder {
+  private readonly actions = new Map<string, () => void>();
+  private nextItemSeq = 0;
+
+  private register(action: () => void): string {
+    const id = `i_${++this.nextItemSeq}`;
+    this.actions.set(id, action);
+    return id;
+  }
+
+  item(opts: {
+    text: string;
+    enabled?: boolean;
+    action: () => void;
+  }): ContextMenuItemSpec {
+    return {
+      kind: "item",
+      id: this.register(opts.action),
+      text: opts.text,
+      enabled: opts.enabled ?? true,
+    };
+  }
+
+  checkItem(opts: {
+    text: string;
+    checked: boolean;
+    enabled?: boolean;
+    action: () => void;
+  }): ContextMenuItemSpec {
+    return {
+      kind: "check",
+      id: this.register(opts.action),
+      text: opts.text,
+      checked: opts.checked,
+      enabled: opts.enabled ?? true,
+    };
+  }
+
+  separator(): ContextMenuItemSpec {
+    return { kind: "separator" };
+  }
+
+  predefined(item: "cut" | "copy" | "paste"): ContextMenuItemSpec {
+    return { kind: "predefined", item };
+  }
+
+  submenu(text: string, items: ContextMenuItemSpec[]): ContextMenuItemSpec {
+    return { kind: "submenu", text, items };
+  }
+
+  getActions(): Map<string, () => void> {
+    return this.actions;
+  }
+}
+
+function yieldTurn(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
   });
 }
 
-async function popupAndDispose(
-  menu: Menu,
-  items: NativeMenuItem[] = [],
+async function createAndPopup(
+  build: (f: MenuBuilder) => ContextMenuItemSpec[],
 ): Promise<void> {
-  ensureUnloadCleanup();
-  flushPreviousDisposables();
+  if (openMenuCount > 0) return;
+
+  const builder = new MenuBuilder();
+  const items = build(builder);
+  if (items.length === 0) return;
+
+  await ensureActionListener();
+
+  const menuId = String(++nextMenuSeq);
+  prunePendingActions();
+  pendingActions.set(menuId, builder.getActions());
+
   updateOpenMenuCount(1);
   try {
-    await menu.popup();
+    // Let WKWebView finish processing the contextmenu event before AppKit enters
+    // modal NSMenu tracking on the main thread.
+    await yieldTurn();
+    const shown = await invoke<boolean>("show_context_menu", {
+      menuId,
+      items,
+    });
+    if (!shown) {
+      pendingActions.delete(menuId);
+    }
+  } catch (err) {
+    pendingActions.delete(menuId);
+    throw err;
   } finally {
     updateOpenMenuCount(-1);
-    previousDisposables.push({ menu, items });
+    setTimeout(() => {
+      pendingActions.delete(menuId);
+    }, ACTION_CLEANUP_DELAY_MS);
   }
-}
-
-async function createAndPopup(
-  build: (factory: MenuFactory) => Promise<NativeMenuItem[]>,
-): Promise<void> {
-  const disposables: NativeMenuItem[] = [];
-  let cancelled = false;
-
-  function track<T extends NativeMenuItem>(created: T): T {
-    if (cancelled) {
-      void created.close().catch(() => {});
-    } else {
-      disposables.push(created);
-    }
-    return created;
-  }
-
-  const factory: MenuFactory = {
-    async item(opts: MenuItemOptions): Promise<MenuItem> {
-      return track(await MenuItem.new(opts));
-    },
-    async checkItem(opts: CheckMenuItemOptions): Promise<CheckMenuItem> {
-      return track(await CheckMenuItem.new(opts));
-    },
-    async predefined(
-      opts: PredefinedMenuItemOptions,
-    ): Promise<PredefinedMenuItem> {
-      return track(await PredefinedMenuItem.new(opts));
-    },
-    async submenu(
-      text: string,
-      items: NativeMenuItem[],
-    ): Promise<Submenu> {
-      return track(await Submenu.new({ text, items }));
-    },
-  };
-
-  let menu: Menu;
-  try {
-    const items = await build(factory);
-    menu = await Menu.new({ items });
-  } catch (err) {
-    cancelled = true;
-    await closeItems(disposables);
-    throw err;
-  }
-
-  await popupAndDispose(menu, disposables);
-}
-
-interface MenuFactory {
-  item: (opts: MenuItemOptions) => Promise<MenuItem>;
-  checkItem: (opts: CheckMenuItemOptions) => Promise<CheckMenuItem>;
-  predefined: (opts: PredefinedMenuItemOptions) => Promise<PredefinedMenuItem>;
-  submenu: (text: string, items: NativeMenuItem[]) => Promise<Submenu>;
 }
 
 function getTargetElement(target: EventTarget | null): Element | null {
@@ -200,25 +227,22 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return el.closest(EDITABLE_SELECTOR) !== null;
 }
 
-async function buildTextEditItems(
+function buildTextEditItems(
   event: MouseEvent,
-  factory: MenuFactory,
-): Promise<PredefinedMenuItem[]> {
+  f: MenuBuilder,
+): ContextMenuItemSpec[] {
   if (isEditableTarget(event.target)) {
-    return Promise.all([
-      factory.predefined({ item: "Cut" }),
-      factory.predefined({ item: "Copy" }),
-      factory.predefined({ item: "Paste" }),
-      factory.predefined({ item: "Separator" }),
-    ]);
+    return [
+      f.predefined("cut"),
+      f.predefined("copy"),
+      f.predefined("paste"),
+      f.separator(),
+    ];
   }
 
   const selectedText = window.getSelection()?.toString().trim() ?? "";
   if (selectedText.length > 0) {
-    return Promise.all([
-      factory.predefined({ item: "Copy" }),
-      factory.predefined({ item: "Separator" }),
-    ]);
+    return [f.predefined("copy"), f.separator()];
   }
 
   return [];
@@ -237,24 +261,22 @@ export async function showSidebarMenu(
 ): Promise<void> {
   event.preventDefault();
   event.stopPropagation();
-  await createAndPopup(async (f) =>
-    Promise.all([
-      f.checkItem({
-        text: "Auto-hide sidebar",
-        checked: opts.autoHideSidebar,
-        action: () => opts.onToggleAutoHide(!opts.autoHideSidebar),
-      }),
-      f.predefined({ item: "Separator" }),
-      f.item({
-        text: "Add folder…",
-        action: () => opts.onAddFolder(),
-      }),
-      f.item({
-        text: "Mark all read",
-        action: () => opts.onMarkAllRead(),
-      }),
-    ]),
-  );
+  await createAndPopup((f) => [
+    f.checkItem({
+      text: "Auto-hide sidebar",
+      checked: opts.autoHideSidebar,
+      action: () => opts.onToggleAutoHide(!opts.autoHideSidebar),
+    }),
+    f.separator(),
+    f.item({
+      text: "Add folder…",
+      action: () => opts.onAddFolder(),
+    }),
+    f.item({
+      text: "Mark all read",
+      action: () => opts.onMarkAllRead(),
+    }),
+  ]);
 }
 
 export interface ProjectMenuOptions {
@@ -270,24 +292,22 @@ export async function showProjectMenu(
 ): Promise<void> {
   event.preventDefault();
   event.stopPropagation();
-  await createAndPopup(async (f) =>
-    Promise.all([
-      f.item({
-        text: "Reveal in Finder",
-        action: () => opts.onRevealInFinder(),
-      }),
-      f.checkItem({
-        text: "Mute",
-        checked: opts.muted,
-        action: () => opts.onToggleMute(!opts.muted),
-      }),
-      f.predefined({ item: "Separator" }),
-      f.item({
-        text: "Remove from app",
-        action: () => opts.onRemoveFromApp(),
-      }),
-    ]),
-  );
+  await createAndPopup((f) => [
+    f.item({
+      text: "Reveal in Finder",
+      action: () => opts.onRevealInFinder(),
+    }),
+    f.checkItem({
+      text: "Mute",
+      checked: opts.muted,
+      action: () => opts.onToggleMute(!opts.muted),
+    }),
+    f.separator(),
+    f.item({
+      text: "Remove from app",
+      action: () => opts.onRemoveFromApp(),
+    }),
+  ]);
 }
 
 export interface FileListMenuOptions {
@@ -313,8 +333,8 @@ export async function showFileListMenu(
 ): Promise<void> {
   event.preventDefault();
   event.stopPropagation();
-  await createAndPopup(async (f) => {
-    const items: Array<Promise<NativeMenuItem>> = [];
+  await createAndPopup((f) => {
+    const items: ContextMenuItemSpec[] = [];
 
     if (opts.selectedCount >= 2) {
       items.push(
@@ -341,7 +361,7 @@ export async function showFileListMenu(
     }
 
     items.push(
-      f.predefined({ item: "Separator" }),
+      f.separator(),
       opts.allRead
         ? f.item({
             text: "Mark unread",
@@ -364,7 +384,7 @@ export async function showFileListMenu(
         enabled: opts.selectedCount === 1,
         action: () => opts.onCopyPath(),
       }),
-      f.predefined({ item: "Separator" }),
+      f.separator(),
       f.checkItem({
         text: "Sort by Date",
         checked: opts.sortBy === "date",
@@ -377,7 +397,7 @@ export async function showFileListMenu(
       }),
     );
 
-    return Promise.all(items);
+    return items;
   });
 }
 
@@ -401,70 +421,58 @@ export async function showReaderMenu(
 ): Promise<void> {
   event.preventDefault();
   event.stopPropagation();
-  await createAndPopup(async (f) => {
-    const [textEditItems, textSizeItems, lineWidthItems, bodyItems] =
-      await Promise.all([
-        buildTextEditItems(event, f),
-        Promise.all([
-          f.item({
-            text: "Larger",
-            action: () => opts.onTextSizeLarger(),
-          }),
-          f.item({
-            text: "Smaller",
-            action: () => opts.onTextSizeSmaller(),
-          }),
-          f.item({
-            text: "Reset",
-            action: () => opts.onTextSizeReset(),
-          }),
-        ]),
-        Promise.all([
-          f.checkItem({
-            text: "60ch",
-            checked: opts.lineWidth === 60,
-            action: () => opts.onSelectLineWidth(60),
-          }),
-          f.checkItem({
-            text: "72ch",
-            checked: opts.lineWidth === 72,
-            action: () => opts.onSelectLineWidth(72),
-          }),
-          f.checkItem({
-            text: "84ch",
-            checked: opts.lineWidth === 84,
-            action: () => opts.onSelectLineWidth(84),
-          }),
-        ]),
-        Promise.all([
-          f.checkItem({
-            text: "Edit mode",
-            checked: opts.editMode,
-            enabled: opts.hasIndexedFile,
-            action: () => opts.onToggleEditMode(),
-          }),
-          f.item({
-            text: "Version history",
-            enabled: opts.hasIndexedFile,
-            action: () => opts.onOpenVersionHistory(),
-          }),
-          f.predefined({ item: "Separator" }),
-          f.checkItem({
-            text: "Serif font",
-            checked: opts.docFont === "serif",
-            action: () =>
-              opts.onToggleSerifFont(opts.docFont === "serif" ? "sans" : "serif"),
-          }),
-        ]),
-      ]);
-
-    const [textSizeSubmenu, lineWidthSubmenu] = await Promise.all([
-      f.submenu("Text size", textSizeItems),
-      f.submenu("Line width", lineWidthItems),
-    ]);
-
-    return [...textEditItems, ...bodyItems, textSizeSubmenu, lineWidthSubmenu];
-  });
+  await createAndPopup((f) => [
+    ...buildTextEditItems(event, f),
+    f.checkItem({
+      text: "Edit mode",
+      checked: opts.editMode,
+      enabled: opts.hasIndexedFile,
+      action: () => opts.onToggleEditMode(),
+    }),
+    f.item({
+      text: "Version history",
+      enabled: opts.hasIndexedFile,
+      action: () => opts.onOpenVersionHistory(),
+    }),
+    f.separator(),
+    f.checkItem({
+      text: "Serif font",
+      checked: opts.docFont === "serif",
+      action: () =>
+        opts.onToggleSerifFont(opts.docFont === "serif" ? "sans" : "serif"),
+    }),
+    f.submenu("Text size", [
+      f.item({
+        text: "Larger",
+        action: () => opts.onTextSizeLarger(),
+      }),
+      f.item({
+        text: "Smaller",
+        action: () => opts.onTextSizeSmaller(),
+      }),
+      f.item({
+        text: "Reset",
+        action: () => opts.onTextSizeReset(),
+      }),
+    ]),
+    f.submenu("Line width", [
+      f.checkItem({
+        text: "60ch",
+        checked: opts.lineWidth === 60,
+        action: () => opts.onSelectLineWidth(60),
+      }),
+      f.checkItem({
+        text: "72ch",
+        checked: opts.lineWidth === 72,
+        action: () => opts.onSelectLineWidth(72),
+      }),
+      f.checkItem({
+        text: "84ch",
+        checked: opts.lineWidth === 84,
+        action: () => opts.onSelectLineWidth(84),
+      }),
+    ]),
+  ]);
 }
 
 export interface PaneToolbarMenuOptions {
@@ -481,23 +489,21 @@ export async function showPaneToolbarMenu(
 ): Promise<void> {
   event.preventDefault();
   event.stopPropagation();
-  await createAndPopup(async (f) =>
-    Promise.all([
-      f.checkItem({
-        text: "Same width",
-        checked: opts.sameWidth,
-        action: () => opts.onToggleSameWidth(!opts.sameWidth),
-      }),
-      f.predefined({ item: "Separator" }),
-      f.item({
-        text: "Close pane",
-        action: () => opts.onClosePane(),
-      }),
-      f.item({
-        text: "Close others",
-        enabled: opts.paneCount > 1,
-        action: () => opts.onCloseOthers(),
-      }),
-    ]),
-  );
+  await createAndPopup((f) => [
+    f.checkItem({
+      text: "Same width",
+      checked: opts.sameWidth,
+      action: () => opts.onToggleSameWidth(!opts.sameWidth),
+    }),
+    f.separator(),
+    f.item({
+      text: "Close pane",
+      action: () => opts.onClosePane(),
+    }),
+    f.item({
+      text: "Close others",
+      enabled: opts.paneCount > 1,
+      action: () => opts.onCloseOthers(),
+    }),
+  ]);
 }

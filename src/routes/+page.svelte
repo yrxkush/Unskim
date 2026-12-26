@@ -2461,7 +2461,7 @@
       lineWidth,
       onToggleEditMode: () => void togglePaneEdit(paneId),
       onOpenVersionHistory: () => void openCompareViewForPane(paneId),
-      onToggleSerifFont: (serif) => setDocFont(serif ? "serif" : "sans"),
+      onToggleSerifFont: (next) => setDocFont(next),
       onTextSizeLarger: () => setFontSize(fontSize + 1),
       onTextSizeSmaller: () => setFontSize(fontSize - 1),
       onTextSizeReset: () => setFontSize(DEFAULT_FONT_SIZE),

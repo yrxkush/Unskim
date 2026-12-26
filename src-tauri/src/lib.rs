@@ -1,4 +1,5 @@
 mod compare;
+mod context_menu;
 mod window_blur;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -3000,6 +3001,7 @@ pub fn run() {
                 }
             }
 
+            app.manage(context_menu::ContextMenuState::default());
             app.manage(AppState {
                 single_watcher: Mutex::new(None),
                 project_watcher: Mutex::new(project_watcher),
@@ -3039,14 +3041,20 @@ pub fn run() {
 
             Ok(())
         })
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "open-guide" => {
-                let _ = app.emit("open-guide", ());
+        .on_menu_event(|app, event| {
+            let raw_id = event.id().as_ref();
+            if context_menu::handle_menu_event(app, raw_id) {
+                return;
             }
-            "close-focused-pane" => {
-                let _ = app.emit("close-focused-pane", ());
+            match raw_id {
+                "open-guide" => {
+                    let _ = app.emit("open-guide", ());
+                }
+                "close-focused-pane" => {
+                    let _ = app.emit("close-focused-pane", ());
+                }
+                _ => {}
             }
-            _ => {}
         })
         .on_window_event(|window, event| {
             let app = window.app_handle();
@@ -3140,6 +3148,7 @@ pub fn run() {
             read_local_image,
             prepare_external_link,
             open_external_url,
+            context_menu::show_context_menu,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
