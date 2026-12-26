@@ -392,7 +392,6 @@ pub fn get_capabilities() -> AppearanceCapabilities {
     macos::capabilities()
 }
 
-#[allow(dead_code)]
 pub fn apply_corner_clip_only(window: &WebviewWindow) -> f64 {
     macos::apply_corner_clip_only(window)
 }

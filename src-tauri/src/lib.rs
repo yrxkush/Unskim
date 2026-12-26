@@ -1,3 +1,4 @@
+mod compare;
 mod window_blur;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -8,13 +9,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
+use compare::{
+    ComparePayload, RestoreResult, SaveFileResponse, build_compare_payload, consume_if_self_write,
+    write_and_sync_file,
+};
+use md_core::history::{HistoryStatus, HistoryStore, VersionMeta, VersionSource};
 use md_core::links::{ExternalUrlInfo, validate_external_url, validate_external_url_info};
+use md_core::writer::{EditableSource, LineEnding, load_editable_source, reconstruct_bytes};
 use md_core::{
     AppSettings, CommentRow, CommentStatus, DEFAULT_DEBOUNCE, Database, DocumentDiff, FileId,
     FileRegistry, FileRow, MAX_RENDER_BYTES, ProjectFsEvent, ProjectSummary, ProjectWatcher,
-    ReloadResult, RenderedDocument, SearchHit, SingleFileWatcher, collect_scan_entries,
+    ReloadResult, RenderedDocument, SearchHit, SingleFileWatcher, blake3_hex, collect_scan_entries,
     compute_diff, diff_stats, find_quote_anchor, format_comments_for_agent, is_markdown_path,
-    open_contained_regular_file, read_file_bytes_contained, scan_single_file,
+    open_contained_regular_file, read_file_bytes_contained, render_document_bytes,
+    scan_single_file,
 };
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -73,6 +81,9 @@ struct AppState {
     single_watcher: Mutex<Option<SingleFileWatcher>>,
     project_watcher: Mutex<Option<ProjectWatcher>>,
     db: Arc<Mutex<Database>>,
+    history: Mutex<Option<HistoryStore>>,
+    history_error: Mutex<Option<String>>,
+    last_app_written_hash: Mutex<HashMap<PathBuf, String>>,
     registry: Mutex<FileRegistry>,
     pending_opens: Mutex<Vec<u64>>,
     pending_errors: Mutex<Vec<String>>,
@@ -335,6 +346,573 @@ async fn remove_demo(app: AppHandle) -> Result<(), String> {
     })
     .await
     .map_err(|err| format!("Could not remove demo: {err}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FileHistoryPayload {
+    versions: Vec<VersionMeta>,
+    file_missing: bool,
+    history_healthy: bool,
+    history_enabled: bool,
+    error_message: Option<String>,
+    likely_renamed: bool,
+}
+
+fn current_history_status(state: &AppState) -> HistoryStatus {
+    let err_msg = state.history_error.lock().ok().and_then(|g| g.clone());
+    let Ok(guard) = state.history.lock() else {
+        return HistoryStatus {
+            enabled: false,
+            healthy: false,
+            error_message: Some("History lock failed. Restart the app.".to_string()),
+            total_versions: 0,
+            total_bytes: 0,
+        };
+    };
+    match guard.as_ref() {
+        Some(store) => match store.status() {
+            Ok(s) => s,
+            Err(err) => HistoryStatus {
+                enabled: store.is_enabled().unwrap_or(false),
+                healthy: false,
+                error_message: Some(format!("History database error: {err}")),
+                total_versions: 0,
+                total_bytes: 0,
+            },
+        },
+        None => HistoryStatus {
+            enabled: false,
+            healthy: false,
+            error_message: err_msg.or_else(|| {
+                Some("History database unavailable. Files still open normally.".to_string())
+            }),
+            total_versions: 0,
+            total_bytes: 0,
+        },
+    }
+}
+
+fn spawn_history_backfill(app: AppHandle) {
+    thread::Builder::new()
+        .name("history-baseline-backfill".to_string())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            let targets = state
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| db.list_all_indexed_targets().ok())
+                .unwrap_or_default();
+            for (target, is_clean) in targets {
+                let needs = state
+                    .history
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        let store = g.as_ref()?;
+                        if !store.is_enabled().unwrap_or(false) {
+                            return Some(false);
+                        }
+                        Some(
+                            !store
+                                .has_versions_for_file(&target.canonical_path)
+                                .unwrap_or(true),
+                        )
+                    })
+                    .unwrap_or(false);
+                if !needs {
+                    continue;
+                }
+                if let Some(bytes) =
+                    read_contained_bytes_for_diff(&target.canonical_path, &target.project_root)
+                    && let Ok(mut g) = state.history.lock()
+                    && let Some(store) = g.as_mut()
+                {
+                    let _ =
+                        store.record_baseline_if_missing(&target.canonical_path, &bytes, is_clean);
+                }
+            }
+        })
+        .ok();
+}
+
+#[tauri::command]
+async fn get_file_source(app: AppHandle, file_id: i64) -> Result<EditableSource, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer indexed. Refresh the list.".to_string())?
+        };
+        load_editable_source(&target.canonical_path, Some(&target.project_root))
+            .map_err(|err| format!("Could not load file source: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Could not load file source: {err}"))?
+}
+
+#[tauri::command]
+async fn render_preview_markdown(content: String) -> Result<RenderedDocument, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = content.as_bytes();
+        let len = bytes.len() as u64;
+        Ok(render_document_bytes(
+            0,
+            "preview.md".to_string(),
+            bytes,
+            len,
+            false,
+        ))
+    })
+    .await
+    .map_err(|err| format!("Could not render preview: {err}"))?
+}
+
+#[tauri::command]
+async fn save_file(
+    app: AppHandle,
+    file_id: i64,
+    content: String,
+    expected_hash: String,
+    line_ending: LineEnding,
+    trailing_newline: bool,
+) -> Result<SaveFileResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer indexed. Refresh the list.".to_string())?
+        };
+
+        let bytes = reconstruct_bytes(&content, line_ending, trailing_newline);
+        let (resp, updated_baseline) = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            let mut hist_guard = state
+                .history
+                .lock()
+                .map_err(|_| "History lock failed. Restart the app.".to_string())?;
+            let mut self_writes = state
+                .last_app_written_hash
+                .lock()
+                .map_err(|_| "Internal lock failed. Restart the app.".to_string())?;
+            write_and_sync_file(
+                &db,
+                hist_guard.as_mut(),
+                &mut self_writes,
+                file_id,
+                target.project_id,
+                &target.project_root,
+                &target.canonical_path,
+                &bytes,
+                Some(&expected_hash),
+                false,
+            )
+            .map_err(|err| format!("Could not save file: {err}"))?
+        };
+
+        if let Some(baseline) = updated_baseline
+            && let Ok(mut baselines) = state.session_baselines.lock()
+        {
+            baselines.insert(file_id, baseline);
+        }
+
+        if matches!(resp, SaveFileResponse::Saved { .. }) {
+            let _ = app.emit("inbox-updated", ());
+            sync_dock_badge(&app);
+        }
+        Ok(resp)
+    })
+    .await
+    .map_err(|err| format!("Could not save file: {err}"))?
+}
+
+#[tauri::command]
+async fn get_history_status(app: AppHandle) -> Result<HistoryStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(current_history_status(&app.state::<AppState>()))
+    })
+    .await
+    .map_err(|err| format!("Could not check history status: {err}"))?
+}
+
+#[tauri::command]
+async fn set_history_enabled(app: AppHandle, enabled: bool) -> Result<HistoryStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let was_enabled = {
+            let state = app.state::<AppState>();
+            let mut guard = state
+                .history
+                .lock()
+                .map_err(|_| "History lock failed. Restart the app.".to_string())?;
+            let store = guard.as_mut().ok_or_else(|| {
+                "History database is unavailable. Restart the app or inspect app data.".to_string()
+            })?;
+            let prev = store.is_enabled().unwrap_or(false);
+            store
+                .set_enabled(enabled)
+                .map_err(|err| format!("Could not update history setting: {err}"))?;
+            prev
+        };
+
+        if !was_enabled && enabled {
+            // Change #4: backfill baselines for indexed files with no versions yet.
+            let app_for_backfill = app.clone();
+            spawn_history_backfill(app_for_backfill);
+        }
+        Ok(current_history_status(&app.state::<AppState>()))
+    })
+    .await
+    .map_err(|err| format!("Could not update history setting: {err}"))?
+}
+
+#[tauri::command]
+async fn list_file_versions(app: AppHandle, file_id: i64) -> Result<FileHistoryPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer indexed. Refresh the list.".to_string())?
+        };
+
+        let (file_missing, disk_hash) = match read_file_bytes_contained(
+            &target.canonical_path,
+            Some(&target.project_root),
+            true,
+            MAX_RENDER_BYTES as u64,
+        ) {
+            Ok(Some((_, bytes))) => (false, Some(blake3_hex(&bytes))),
+            Ok(None) => (false, None),
+            Err(md_core::CoreError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                (true, None)
+            }
+            Err(_) => (true, None),
+        };
+
+        let status = current_history_status(&state);
+        if !status.healthy {
+            return Ok(FileHistoryPayload {
+                versions: Vec::new(),
+                file_missing,
+                history_healthy: false,
+                history_enabled: status.enabled,
+                error_message: status.error_message,
+                likely_renamed: false,
+            });
+        }
+
+        let (mut versions, likely_renamed) = {
+            let guard = state
+                .history
+                .lock()
+                .map_err(|_| "History lock failed. Restart the app.".to_string())?;
+            let Some(store) = guard.as_ref() else {
+                return Ok(FileHistoryPayload {
+                    versions: Vec::new(),
+                    file_missing,
+                    history_healthy: false,
+                    history_enabled: false,
+                    error_message: status.error_message,
+                    likely_renamed: false,
+                });
+            };
+            let list = store
+                .list_versions(&target.canonical_path)
+                .map_err(|err| format!("Could not read versions: {err}"))?;
+            let renamed = if list.len() == 1 {
+                store
+                    .has_any_version_with_hash(&list[0].hash, &target.canonical_path)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            (list, renamed)
+        };
+
+        // Reconcile is_current accurately against live disk hash.
+        if let Some(ref current_disk) = disk_hash {
+            let mut matched = false;
+            for v in versions.iter_mut().rev() {
+                if !matched && &v.hash == current_disk {
+                    v.is_current = true;
+                    matched = true;
+                } else {
+                    v.is_current = false;
+                }
+            }
+        } else if file_missing {
+            for v in &mut versions {
+                v.is_current = false;
+            }
+        }
+
+        Ok(FileHistoryPayload {
+            versions,
+            file_missing,
+            history_healthy: true,
+            history_enabled: status.enabled,
+            error_message: None,
+            likely_renamed,
+        })
+    })
+    .await
+    .map_err(|err| format!("Could not load version history: {err}"))?
+}
+
+#[tauri::command]
+async fn delete_file_history(app: AppHandle, file_id: i64) -> Result<HistoryStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer indexed. Refresh the list.".to_string())?
+        };
+        let mut guard = state
+            .history
+            .lock()
+            .map_err(|_| "History lock failed. Restart the app.".to_string())?;
+        if let Some(store) = guard.as_mut() {
+            store
+                .delete_file_history(&target.canonical_path)
+                .map_err(|err| format!("Could not delete file history: {err}"))?;
+        }
+        drop(guard);
+        Ok(current_history_status(&state))
+    })
+    .await
+    .map_err(|err| format!("Could not delete file history: {err}"))?
+}
+
+#[tauri::command]
+async fn delete_all_history(app: AppHandle) -> Result<HistoryStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut guard = state
+            .history
+            .lock()
+            .map_err(|_| "History lock failed. Restart the app.".to_string())?;
+        if let Some(store) = guard.as_mut() {
+            store
+                .delete_all_history()
+                .map_err(|err| format!("Could not delete all history: {err}"))?;
+        }
+        drop(guard);
+        Ok(current_history_status(&state))
+    })
+    .await
+    .map_err(|err| format!("Could not delete all history: {err}"))?
+}
+
+#[tauri::command]
+async fn get_version_content(
+    app: AppHandle,
+    file_id: i64,
+    version_id: i64,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer indexed. Refresh the list.".to_string())?
+        };
+        let guard = state
+            .history
+            .lock()
+            .map_err(|_| "History lock failed. Restart the app.".to_string())?;
+        let store = guard
+            .as_ref()
+            .ok_or_else(|| "History database is unavailable.".to_string())?;
+        let bytes = store
+            .get_version_bytes(&target.canonical_path, version_id)
+            .map_err(|err| format!("Could not read version: {err}"))?
+            .ok_or_else(|| "Version not found for this file.".to_string())?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    })
+    .await
+    .map_err(|err| format!("Could not read version: {err}"))?
+}
+
+#[tauri::command]
+async fn get_compare_cards(
+    app: AppHandle,
+    file_id: i64,
+    version_ids: Vec<i64>,
+    chunk_offset: Option<usize>,
+    chunk_limit: Option<usize>,
+) -> Result<ComparePayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer indexed. Refresh the list.".to_string())?
+        };
+        let file_name = target
+            .canonical_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "document.md".to_string());
+        let guard = state
+            .history
+            .lock()
+            .map_err(|_| "History lock failed. Restart the app.".to_string())?;
+        let store = guard
+            .as_ref()
+            .ok_or_else(|| "History database is unavailable.".to_string())?;
+        build_compare_payload(
+            store,
+            compare::ComparePayloadRequest {
+                file_id,
+                file_name,
+                canonical_path: &target.canonical_path,
+                project_root: &target.project_root,
+                version_ids: &version_ids,
+                chunk_offset: chunk_offset.unwrap_or(0),
+                chunk_limit: chunk_limit.unwrap_or(400),
+            },
+        )
+        .map_err(|err| format!("Could not build comparison: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Could not build comparison: {err}"))?
+}
+
+#[tauri::command]
+async fn restore_version(
+    app: AppHandle,
+    file_id: i64,
+    version_id: i64,
+    expected_hash: Option<String>,
+    confirm_recreate: Option<bool>,
+) -> Result<RestoreResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer indexed. Refresh the list.".to_string())?
+        };
+
+        let exists = std::fs::symlink_metadata(&target.canonical_path).is_ok();
+        let allow_create = confirm_recreate.unwrap_or(false);
+        if !exists && !allow_create {
+            return Ok(RestoreResult::NeedsConfirmRecreate);
+        }
+
+        let version_bytes = {
+            let guard = state
+                .history
+                .lock()
+                .map_err(|_| "History lock failed. Restart the app.".to_string())?;
+            let store = guard
+                .as_ref()
+                .ok_or_else(|| "History database is unavailable.".to_string())?;
+            store
+                .get_version_bytes(&target.canonical_path, version_id)
+                .map_err(|err| format!("Could not read version: {err}"))?
+                .ok_or_else(|| "Version not found for this file.".to_string())?
+        };
+
+        let (resp, updated_baseline) = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            let mut hist_guard = state
+                .history
+                .lock()
+                .map_err(|_| "History lock failed. Restart the app.".to_string())?;
+            let mut self_writes = state
+                .last_app_written_hash
+                .lock()
+                .map_err(|_| "Internal lock failed. Restart the app.".to_string())?;
+            write_and_sync_file(
+                &db,
+                hist_guard.as_mut(),
+                &mut self_writes,
+                file_id,
+                target.project_id,
+                &target.project_root,
+                &target.canonical_path,
+                &version_bytes,
+                if exists {
+                    expected_hash.as_deref()
+                } else {
+                    None
+                },
+                allow_create,
+            )
+            .map_err(|err| format!("Could not restore version: {err}"))?
+        };
+
+        if let Some(baseline) = updated_baseline
+            && let Ok(mut baselines) = state.session_baselines.lock()
+        {
+            baselines.insert(file_id, baseline);
+        }
+
+        let result = match resp {
+            SaveFileResponse::Saved {
+                new_hash,
+                byte_len,
+                backup_stored,
+            } => {
+                let _ = app.emit("inbox-updated", ());
+                sync_dock_badge(&app);
+                RestoreResult::Restored {
+                    new_hash,
+                    byte_len,
+                    backup_stored,
+                }
+            }
+            SaveFileResponse::Conflict {
+                disk_hash,
+                disk_content,
+            } => RestoreResult::Conflict {
+                disk_hash,
+                disk_content,
+            },
+        };
+        Ok(result)
+    })
+    .await
+    .map_err(|err| format!("Could not restore version: {err}"))?
 }
 
 #[tauri::command]
@@ -841,6 +1419,15 @@ async fn mark_reviewed(app: AppHandle, file_id: i64) -> Result<(), String> {
             }
             if let Some(bytes) = &current_bytes {
                 let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(bytes));
+            }
+        }
+
+        if let Some(bytes) = &current_bytes {
+            let reviewed_hash = blake3_hex(bytes);
+            if let Ok(guard) = state.history.lock()
+                && let Some(store) = guard.as_ref()
+            {
+                let _ = store.pin_reviewed_hash(&target.canonical_path, &reviewed_hash);
             }
         }
 
@@ -1561,6 +2148,41 @@ fn spawn_project_scan(app: AppHandle, project_id: i64) {
                                 })
                                 .collect();
 
+                            // Record offline changes / baseline versions in history (1 version per file).
+                            if let Ok(mut hist_guard) = state.history.lock()
+                                && let Some(store) = hist_guard.as_mut()
+                                && store.is_enabled().unwrap_or(false)
+                            {
+                                for e in &entries {
+                                    let prev = existing.get(&e.canonical_path);
+                                    let is_new_or_changed = match prev {
+                                        None => true,
+                                        Some(p) => p.current_hash != e.current_hash,
+                                    };
+                                    if is_new_or_changed
+                                        && let Some(bytes) = read_contained_bytes_for_diff(
+                                            &e.canonical_path,
+                                            &project.root,
+                                        )
+                                    {
+                                        if prev.is_none() {
+                                            let _ = store.record_baseline_if_missing(
+                                                &e.canonical_path,
+                                                &bytes,
+                                                mark_all_read,
+                                            );
+                                        } else {
+                                            let _ = store.record_version(
+                                                &e.canonical_path,
+                                                &bytes,
+                                                VersionSource::Outside,
+                                                mark_all_read,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
                             if (!diff_updates.is_empty() || !search_batch.is_empty())
                                 && let Ok(db) = state.db.lock()
                             {
@@ -1634,6 +2256,19 @@ fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Pat
     let mark_read_if_new = !project.initial_scan_completed;
     let changed = match scan_single_file(&project.root, changed_path, existing.as_ref()) {
         Ok(Some(entry)) => {
+            // Change #3: clear and ignore only if disk hash matches what our app wrote.
+            let is_self_write = state
+                .last_app_written_hash
+                .lock()
+                .ok()
+                .map(|mut map| {
+                    consume_if_self_write(&mut map, &entry.canonical_path, &entry.current_hash)
+                })
+                .unwrap_or(false);
+            if is_self_write {
+                return;
+            }
+
             let upserted = state.db.lock().ok().and_then(|db| {
                 db.upsert_watched_file(project_id, &entry, mark_read_if_new)
                     .ok()
@@ -1643,6 +2278,17 @@ fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Pat
                     && let Some(new_bytes) =
                         read_contained_bytes_for_diff(&entry.canonical_path, &project.root)
                 {
+                    if let Ok(mut hist_guard) = state.history.lock()
+                        && let Some(store) = hist_guard.as_mut()
+                    {
+                        let _ = store.record_version(
+                            &entry.canonical_path,
+                            &new_bytes,
+                            VersionSource::Outside,
+                            false,
+                        );
+                    }
+
                     let new_text = String::from_utf8_lossy(&new_bytes).into_owned();
                     let snapshot = state
                         .db
@@ -1854,6 +2500,17 @@ pub fn run() {
             let db = Database::open(&db_path)?;
             let projects = db.list_project_records().unwrap_or_default();
 
+            let history_path = data_dir.join("history.db");
+            let (history_store, history_error) = match HistoryStore::open(&history_path) {
+                Ok(store) => (Some(store), None),
+                Err(err) => (
+                    None,
+                    Some(format!(
+                        "History database damaged or unreadable ({err}). Files still open normally; history is paused."
+                    )),
+                ),
+            };
+
             let (event_tx, event_rx) = mpsc::channel::<ProjectFsEvent>();
             let app_for_worker = app.handle().clone();
             thread::Builder::new()
@@ -1883,6 +2540,9 @@ pub fn run() {
                 single_watcher: Mutex::new(None),
                 project_watcher: Mutex::new(project_watcher),
                 db: Arc::new(Mutex::new(db)),
+                history: Mutex::new(history_store),
+                history_error: Mutex::new(history_error),
+                last_app_written_hash: Mutex::new(HashMap::new()),
                 registry: Mutex::new(FileRegistry::new()),
                 pending_opens: Mutex::new(Vec::new()),
                 pending_errors: Mutex::new(Vec::new()),
@@ -1895,6 +2555,10 @@ pub fn run() {
 
             restore_window_size(app.handle());
             sync_dock_badge(app.handle());
+
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window_blur::apply_corner_clip_only(&window);
+            }
 
             if let Ok(menu) = Menu::default(app.handle()) {
                 let help_menu = Submenu::with_items(
@@ -1922,6 +2586,8 @@ pub fn run() {
                     spawn_project_scan(app.handle().clone(), project.id);
                 }
             }
+            // Change #4: backfill baseline versions for any indexed file with no history yet.
+            spawn_history_backfill(app.handle().clone());
 
             Ok(())
         })
@@ -1935,6 +2601,11 @@ pub fn run() {
             match event {
                 WindowEvent::CloseRequested { .. } => {
                     save_window_size(app);
+                }
+                WindowEvent::Resized(_) => {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = window_blur::apply_corner_clip_only(&w);
+                    }
                 }
                 WindowEvent::DragDrop(drag_event) => match drag_event {
                     DragDropEvent::Enter { .. } => {
@@ -1961,6 +2632,17 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_file_source,
+            render_preview_markdown,
+            save_file,
+            get_history_status,
+            set_history_enabled,
+            list_file_versions,
+            delete_file_history,
+            delete_all_history,
+            get_version_content,
+            get_compare_cards,
+            restore_version,
             get_demo_state,
             try_demo,
             remove_demo,

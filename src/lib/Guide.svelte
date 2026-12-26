@@ -44,7 +44,7 @@
     {
       id: 1,
       title: "See what your agents wrote, and what they changed.",
-      copy: "Pick your project folders once. Unskim never writes, moves, or deletes anything inside them — new and changed Markdown lands in one calm inbox.",
+      copy: "Pick your project folders once. Unskim writes inside them only when you press Save or confirm Restore — new and changed Markdown lands in one calm inbox.",
       callouts: [
         { num: 1, label: "Folders and Inbox", x: 14, y: 12 },
         { num: 2, label: "Changed and unread rows", x: 35, y: 20 },

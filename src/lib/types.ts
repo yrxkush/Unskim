@@ -146,6 +146,7 @@ export interface ExternalUrlInfo {
 export interface AppearanceCapabilities {
   blurAvailable: boolean;
   reduceTransparency: boolean;
+  cornerRadius: number;
 }
 
 export interface DemoState {

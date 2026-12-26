@@ -15,19 +15,24 @@
   import Files from "@lucide/svelte/icons/files";
   import Folder from "@lucide/svelte/icons/folder";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
+  import History from "@lucide/svelte/icons/history";
   import Inbox from "@lucide/svelte/icons/inbox";
   import Mail from "@lucide/svelte/icons/mail";
   import MessageSquare from "@lucide/svelte/icons/message-square";
   import MessageSquarePlus from "@lucide/svelte/icons/message-square-plus";
   import Minus from "@lucide/svelte/icons/minus";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
+  import Pencil from "@lucide/svelte/icons/pencil";
   import Plus from "@lucide/svelte/icons/plus";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Search from "@lucide/svelte/icons/search";
   import Settings from "@lucide/svelte/icons/settings";
   import SquarePen from "@lucide/svelte/icons/square-pen";
   import Trash2 from "@lucide/svelte/icons/trash-2";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import X from "@lucide/svelte/icons/x";
+  import CompareView from "$lib/CompareView.svelte";
+  import EditorPane from "$lib/EditorPane.svelte";
   import Guide from "$lib/Guide.svelte";
   import Tooltip from "$lib/Tooltip.svelte";
   import VirtualList from "$lib/VirtualList.svelte";
@@ -35,12 +40,16 @@
     AppearanceCapabilities,
     AppSettings,
     CommentRow,
+    ComparePayload,
     CopiedFeedback,
     DemoState,
     DocumentDiff,
+    EditableSource,
     ExternalUrlInfo,
     FileEventPayload,
+    FileHistoryPayload,
     FileRow,
+    HistoryStatus,
     IndexedOpenResult,
     IndexedReloadResult,
     LastFileMeta,
@@ -48,6 +57,8 @@
     ProjectSummary,
     ReloadResult,
     RenderedDocument,
+    RestoreResult,
+    SaveFileResponse,
     SearchHit,
     SplitDiffRow,
   } from "$lib/types";
@@ -85,6 +96,7 @@
   const DIFF_COLLAPSE_MIN_RUN = 6;
   const READER_SPLIT_BREAKPOINT = 800;
   const MAX_PLAIN_TEXT_PREVIEW = 262_144;
+  const COMPARE_CHUNK_LIMIT = 400;
 
   const EDITORS = [
     { id: "default", label: "Default" },
@@ -201,6 +213,55 @@
   let readerWidth = $state(900);
   let showFullPlainText = $state(false);
   let docRenderKey = $state(0);
+
+  // Built-in editor state
+  let editMode = $state(false);
+  let editorFileId = $state<number | null>(null);
+  let editorFileName = $state("");
+  let editorSource = $state<EditableSource | null>(null);
+  let editorCurrentText = $state("");
+  let editorDirty = $state(false);
+  let editorSaving = $state(false);
+  let editorConflict = $state<{ diskHash: string; diskContent: string | null } | null>(
+    null,
+  );
+  let editorSaveError = $state<string | null>(null);
+  let editorNotice = $state<string | null>(null);
+  let editorShowPreview = $state(true);
+  let editorPreviewDoc = $state<RenderedDocument | null>(null);
+  let editorWrapperEl = $state<HTMLDivElement | null>(null);
+  let pendingDiscardAction = $state<(() => void) | null>(null);
+  let discardCancelBtnEl = $state<HTMLButtonElement | null>(null);
+  let editorPreviewSeq = 0;
+  let editorPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+  let editorSavedSinceOpen = false;
+
+  // Version history & compare view state
+  let historyStatus = $state<HistoryStatus>({
+    enabled: true,
+    healthy: true,
+    errorMessage: null,
+    totalVersions: 0,
+    totalBytes: 0,
+  });
+  let historyBusy = $state(false);
+  let confirmDeleteAllHistory = $state(false);
+  let deleteAllCancelBtnEl = $state<HTMLButtonElement | null>(null);
+  let compareOpen = $state(false);
+  let compareLoading = $state(false);
+  let compareFileId = $state<number | null>(null);
+  let compareFileName = $state("");
+  let compareHistory = $state<FileHistoryPayload | null>(null);
+  let comparePayload = $state<ComparePayload | null>(null);
+  let compareSelectedIds = $state<number[]>([]);
+  let compareBanner = $state<string | null>(null);
+  let pendingRecreateRestore = $state<{
+    versionId: number;
+    expectedHash: string | null;
+  } | null>(null);
+  let recreateCancelBtnEl = $state<HTMLButtonElement | null>(null);
+  let compareSeq = 0;
+  let compareRestoredSinceOpen = false;
 
   let renderToken = 0;
   let openSeq = 0;
@@ -368,11 +429,12 @@
 
     void (async () => {
       try {
-        const [hasPlans, saved, caps, demo] = await Promise.all([
+        const [hasPlans, saved, caps, demo, hist] = await Promise.all([
           invoke<boolean>("has_claude_plans_folder"),
           invoke<AppSettings>("get_settings"),
           invoke<AppearanceCapabilities>("get_appearance_capabilities"),
           invoke<DemoState>("get_demo_state"),
+          invoke<HistoryStatus>("get_history_status").catch(() => null),
         ]);
         if (disposed) return;
         hasClaudePlans = hasPlans;
@@ -380,7 +442,9 @@
         editorCommand = saved.editorCommand;
         blurAvailable = caps.blurAvailable;
         reduceTransparency = caps.reduceTransparency;
+        applyCornerRadius(caps.cornerRadius);
         demoState = demo;
+        if (hist) historyStatus = hist;
         await syncWindowAppearance();
       } catch {
         // Keep safe defaults if startup metadata load fails.
@@ -404,7 +468,7 @@
           errorMsg = event.payload;
         }),
         listen<FileEventPayload>("file-changed", (event) => {
-          if (doc && doc.fileId === event.payload.fileId) {
+          if (doc && doc.fileId === event.payload.fileId && !editMode) {
             void reloadFile(event.payload.fileId, true);
           }
         }),
@@ -456,6 +520,7 @@
       if (fontSaveTimer) clearTimeout(fontSaveTimer);
       if (copiedTimer) clearTimeout(copiedTimer);
       if (paletteTimer) clearTimeout(paletteTimer);
+      if (editorPreviewTimer) clearTimeout(editorPreviewTimer);
       for (const unlisten of unlisteners) unlisten();
     };
   });
@@ -643,6 +708,559 @@
     return Math.min(MAX_BG_OPACITY, Math.max(MIN_BG_OPACITY, Math.round(val)));
   }
 
+  function applyCornerRadius(radius: number): void {
+    if (typeof document === "undefined") return;
+    const safe = Number.isFinite(radius) ? Math.max(0, Math.round(radius)) : 0;
+    document.documentElement.style.setProperty(
+      "--window-corner-radius",
+      `${safe}px`,
+    );
+  }
+
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  async function refreshHistoryStatus(): Promise<void> {
+    try {
+      historyStatus = await invoke<HistoryStatus>("get_history_status");
+    } catch {
+      // Keep previous status if background refresh fails.
+    }
+  }
+
+  async function toggleHistoryEnabled(enabled: boolean): Promise<void> {
+    if (historyBusy) return;
+    historyBusy = true;
+    try {
+      historyStatus = await invoke<HistoryStatus>("set_history_enabled", {
+        enabled,
+      });
+      if (compareOpen && compareFileId !== null) {
+        await refreshCompareHistory(compareFileId, compareSelectedIds);
+      }
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      historyBusy = false;
+    }
+  }
+
+  async function openDeleteAllHistoryConfirm(): Promise<void> {
+    confirmDeleteAllHistory = true;
+    await tick();
+    deleteAllCancelBtnEl?.focus();
+  }
+
+  async function confirmAndDeleteAllHistory(): Promise<void> {
+    if (historyBusy) return;
+    historyBusy = true;
+    confirmDeleteAllHistory = false;
+    try {
+      historyStatus = await invoke<HistoryStatus>("delete_all_history");
+      if (compareOpen && compareFileId !== null) {
+        await refreshCompareHistory(compareFileId, []);
+      }
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      historyBusy = false;
+    }
+  }
+
+  function openSettingsModal(): void {
+    textPopoverOpen = false;
+    paletteOpen = false;
+    settingsOpen = true;
+    confirmDeleteAllHistory = false;
+    void refreshHistoryStatus();
+  }
+
+  function guardUnsavedChanges(action: () => void): void {
+    if (editMode && editorDirty) {
+      pendingDiscardAction = action;
+      void tick().then(() => discardCancelBtnEl?.focus());
+      return;
+    }
+    action();
+  }
+
+  function closeEditorNow(): void {
+    if (editorPreviewTimer) {
+      clearTimeout(editorPreviewTimer);
+      editorPreviewTimer = null;
+    }
+    const shouldRefreshView = editorSavedSinceOpen;
+    editMode = false;
+    editorFileId = null;
+    editorFileName = "";
+    editorSource = null;
+    editorCurrentText = "";
+    editorDirty = false;
+    editorSaving = false;
+    editorConflict = null;
+    editorSaveError = null;
+    editorNotice = null;
+    editorPreviewDoc = null;
+    editorSavedSinceOpen = false;
+    if (shouldRefreshView && doc && doc.mode === "markdown") {
+      void rerenderForTheme();
+    } else if (doc && doc.mode === "markdown") {
+      void rerenderForTheme();
+    }
+  }
+
+  function requestCloseEditor(): void {
+    guardUnsavedChanges(closeEditorNow);
+  }
+
+  async function openEditorMode(): Promise<void> {
+    const fileId = activeIndexedFileId;
+    if (fileId === null) {
+      errorMsg =
+        "Editing is available for indexed project files. Add this folder first.";
+      return;
+    }
+    if (editMode && editorFileId === fileId) return;
+    errorMsg = null;
+    editorSaveError = null;
+    editorNotice = null;
+    editorConflict = null;
+    try {
+      const [src] = await Promise.all([
+        invoke<EditableSource>("get_file_source", { fileId }),
+        refreshHistoryStatus(),
+      ]);
+      editorFileId = fileId;
+      editorFileName = doc?.fileName ?? activeFileMeta?.relPath ?? "document.md";
+      editorSource = src;
+      editorCurrentText = src.content;
+      editorDirty = false;
+      editorSavedSinceOpen = false;
+      editMode = true;
+      textPopoverOpen = false;
+      findOpen = false;
+      if (editorShowPreview) {
+        await runEditorPreviewRender(src.content);
+      }
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function toggleEditMode(): Promise<void> {
+    if (editMode) {
+      requestCloseEditor();
+    } else {
+      await openEditorMode();
+    }
+  }
+
+  function scheduleEditorPreview(content: string): void {
+    if (!editorShowPreview) return;
+    if (editorPreviewTimer) clearTimeout(editorPreviewTimer);
+    editorPreviewTimer = setTimeout(() => {
+      editorPreviewTimer = null;
+      void runEditorPreviewRender(content);
+    }, 150);
+  }
+
+  async function runEditorPreviewRender(content: string): Promise<void> {
+    const seq = ++editorPreviewSeq;
+    try {
+      const rendered = await invoke<RenderedDocument>("render_preview_markdown", {
+        content,
+      });
+      if (seq !== editorPreviewSeq || !editMode || !editorShowPreview) return;
+      editorPreviewDoc = rendered;
+      await tick();
+      if (seq !== editorPreviewSeq || !editorWrapperEl) return;
+      const container = editorWrapperEl.querySelector<HTMLElement>(
+        ".editor-preview-doc",
+      );
+      if (!container) return;
+      const isStale = () => seq !== editorPreviewSeq || !editMode;
+      const tasks: Promise<void>[] = [];
+      if (rendered.localImages.length > 0 && doc) {
+        tasks.push(hydratePreviewImages(container, rendered, doc, isStale));
+      }
+      if (rendered.hasCodeBlocks) {
+        tasks.push(
+          import("$lib/highlight")
+            .then(({ highlightCodeBlocks }) => {
+              if (!isStale()) highlightCodeBlocks(container);
+            })
+            .catch(() => {}),
+        );
+      }
+      await Promise.all(tasks);
+    } catch {
+      // Leave previous preview visible on transient errors.
+    }
+  }
+
+  async function hydratePreviewImages(
+    container: HTMLElement,
+    preview: RenderedDocument,
+    currentDoc: RenderedDocument,
+    isStale: () => boolean,
+  ): Promise<void> {
+    const byRelPath = new Map(
+      currentDoc.localImages.map((img) => [img.relPath, img.id]),
+    );
+    const previewById = new Map(
+      preview.localImages.map((img) => [img.id, img.relPath]),
+    );
+    const slots = container.querySelectorAll<HTMLElement>(
+      "span.local-image-slot[data-local-image]",
+    );
+    let totalDecodedBytes = 0;
+    for (const slot of slots) {
+      if (isStale()) return;
+      const rawId = slot.dataset.localImage;
+      if (!rawId) continue;
+      const previewImgId = Number.parseInt(rawId, 10);
+      if (!Number.isInteger(previewImgId) || previewImgId < 0) continue;
+      const alt = slot.textContent ?? "";
+      const relPath = previewById.get(previewImgId);
+      const matchedId = relPath ? byRelPath.get(relPath) : undefined;
+      if (matchedId === undefined) {
+        slot.className = "local-image-missing";
+        slot.textContent = alt
+          ? `[save to preview local image: ${alt}]`
+          : "[save to preview local image]";
+        continue;
+      }
+      if (totalDecodedBytes >= MAX_TOTAL_IMAGE_BYTES) {
+        slot.className = "local-image-missing";
+        slot.textContent = alt
+          ? `[image skipped (document limit): ${alt}]`
+          : "[image skipped (document limit)]";
+        continue;
+      }
+      try {
+        const dataUri = await invoke<string>("read_local_image", {
+          fileId: currentDoc.fileId,
+          imageId: matchedId,
+        });
+        if (isStale()) return;
+        if (!SAFE_DATA_URI.test(dataUri)) continue;
+        totalDecodedBytes += Math.floor((dataUri.length * 3) / 4);
+        if (totalDecodedBytes > MAX_TOTAL_IMAGE_BYTES) continue;
+        const img = document.createElement("img");
+        img.className = "doc-image";
+        img.src = dataUri;
+        img.alt = alt;
+        img.loading = "lazy";
+        slot.replaceWith(img);
+      } catch {
+        if (isStale()) return;
+        slot.className = "local-image-missing";
+        slot.textContent = alt
+          ? `[image unavailable: ${alt}]`
+          : "[image unavailable]";
+      }
+    }
+  }
+
+  function handleEditorPreviewClick(event: MouseEvent): void {
+    const target = event.target as HTMLElement | null;
+    if (!target?.closest(".editor-preview-doc a")) return;
+    void handleDocumentClick(event);
+  }
+
+  async function handleEditorSave(
+    content: string,
+    expectedHash: string,
+  ): Promise<void> {
+    if (!editorSource || editorFileId === null || editorSaving) return;
+    const fileId = editorFileId;
+    const src = editorSource;
+    editorSaving = true;
+    editorSaveError = null;
+    editorNotice = null;
+    try {
+      const resp = await invoke<SaveFileResponse>("save_file", {
+        fileId,
+        content,
+        expectedHash,
+        lineEnding: src.lineEnding,
+        trailingNewline: src.trailingNewline,
+      });
+      if (editorFileId !== fileId) return;
+      if (resp.status === "conflict") {
+        editorConflict = {
+          diskHash: resp.diskHash,
+          diskContent: resp.diskContent,
+        };
+        return;
+      }
+      editorConflict = null;
+      editorSource = {
+        ...src,
+        content,
+        hash: resp.newHash,
+        byteLen: resp.byteLen,
+      };
+      editorDirty = false;
+      editorSavedSinceOpen = true;
+      if (!resp.backupStored) {
+        editorNotice =
+          "Saved without a backup copy because version history is off or unavailable.";
+      }
+      if (doc && activeIndexedFileId === fileId) {
+        await reloadFile(doc.fileId, true);
+      }
+      await Promise.all([refreshLists(), refreshHistoryStatus()]);
+    } catch (err) {
+      editorSaveError = String(err);
+    } finally {
+      editorSaving = false;
+    }
+  }
+
+  async function handleEditorTakeTheirs(): Promise<void> {
+    if (editorFileId === null) return;
+    editorSaveError = null;
+    editorConflict = null;
+    editorNotice = null;
+    try {
+      const src = await invoke<EditableSource>("get_file_source", {
+        fileId: editorFileId,
+      });
+      editorSource = src;
+      editorCurrentText = src.content;
+      editorDirty = false;
+      if (editorShowPreview) {
+        await runEditorPreviewRender(src.content);
+      }
+    } catch (err) {
+      editorSaveError = String(err);
+    }
+  }
+
+  function handleEditorTogglePreview(): void {
+    editorShowPreview = !editorShowPreview;
+    if (editorShowPreview && editorSource) {
+      void runEditorPreviewRender(editorCurrentText || editorSource.content);
+    }
+  }
+
+  function defaultCompareSelection(hist: FileHistoryPayload): number[] {
+    const sorted = [...hist.versions].sort(
+      (a, b) =>
+        a.versionNumber - b.versionNumber ||
+        a.createdAt - b.createdAt ||
+        a.id - b.id,
+    );
+    if (sorted.length >= 2) {
+      return [sorted[sorted.length - 2].id, sorted[sorted.length - 1].id];
+    }
+    if (sorted.length === 1) {
+      return [sorted[0].id];
+    }
+    return [];
+  }
+
+  async function openCompareView(targetFileId?: number): Promise<void> {
+    const fileId = targetFileId ?? activeIndexedFileId;
+    if (fileId === null) {
+      errorMsg =
+        "Version history is available for indexed project files. Add this folder first.";
+      return;
+    }
+    textPopoverOpen = false;
+    settingsOpen = false;
+    paletteOpen = false;
+    compareFileId = fileId;
+    compareFileName = doc?.fileName ?? activeFileMeta?.relPath ?? "document.md";
+    compareBanner = null;
+    compareRestoredSinceOpen = false;
+    compareOpen = true;
+    await refreshCompareHistory(fileId);
+  }
+
+  async function refreshCompareHistory(
+    fileId: number,
+    preferredIds?: number[],
+  ): Promise<void> {
+    const seq = ++compareSeq;
+    compareLoading = true;
+    try {
+      const hist = await invoke<FileHistoryPayload>("list_file_versions", {
+        fileId,
+      });
+      if (seq !== compareSeq || compareFileId !== fileId) return;
+      compareHistory = hist;
+      const validIds = new Set(hist.versions.map((v) => v.id));
+      let nextIds =
+        preferredIds !== undefined
+          ? preferredIds.filter((id) => validIds.has(id))
+          : defaultCompareSelection(hist);
+      if (preferredIds === undefined || (nextIds.length === 0 && preferredIds.length > 0)) {
+        nextIds = defaultCompareSelection(hist);
+      }
+      compareSelectedIds = nextIds;
+      if (nextIds.length === 0) {
+        comparePayload = null;
+        return;
+      }
+      const payload = await invoke<ComparePayload>("get_compare_cards", {
+        fileId,
+        versionIds: nextIds,
+        chunkOffset: 0,
+        chunkLimit: COMPARE_CHUNK_LIMIT,
+      });
+      if (seq !== compareSeq || compareFileId !== fileId) return;
+      comparePayload = payload;
+    } catch (err) {
+      if (seq === compareSeq) {
+        compareBanner = String(err);
+      }
+    } finally {
+      if (seq === compareSeq) compareLoading = false;
+    }
+  }
+
+  async function selectCompareVersions(versionIds: number[]): Promise<void> {
+    if (compareFileId === null) return;
+    const fileId = compareFileId;
+    const seq = ++compareSeq;
+    compareSelectedIds = versionIds;
+    compareBanner = null;
+    if (versionIds.length === 0) {
+      comparePayload = null;
+      return;
+    }
+    compareLoading = true;
+    try {
+      const payload = await invoke<ComparePayload>("get_compare_cards", {
+        fileId,
+        versionIds,
+        chunkOffset: 0,
+        chunkLimit: COMPARE_CHUNK_LIMIT,
+      });
+      if (seq !== compareSeq || compareFileId !== fileId) return;
+      comparePayload = payload;
+    } catch (err) {
+      if (seq === compareSeq) compareBanner = String(err);
+    } finally {
+      if (seq === compareSeq) compareLoading = false;
+    }
+  }
+
+  async function loadMoreCompareRows(
+    versionId: number,
+    nextOffset: number,
+  ): Promise<void> {
+    if (compareFileId === null || !comparePayload || compareSelectedIds.length === 0) {
+      return;
+    }
+    const fileId = compareFileId;
+    const activeSelection = [...compareSelectedIds];
+    try {
+      const chunk = await invoke<ComparePayload>("get_compare_cards", {
+        fileId,
+        versionIds: activeSelection,
+        chunkOffset: nextOffset,
+        chunkLimit: COMPARE_CHUNK_LIMIT,
+      });
+      if (compareFileId !== fileId || !comparePayload) return;
+      const fetchedCard = chunk.cards.find((c) => c.version.id === versionId);
+      if (!fetchedCard) return;
+      comparePayload = {
+        ...comparePayload,
+        cards: comparePayload.cards.map((card) =>
+          card.version.id === versionId
+            ? {
+                ...card,
+                loadedOffset: 0,
+                rows: [...card.rows, ...fetchedCard.rows],
+                hasMore: fetchedCard.hasMore,
+              }
+            : card,
+        ),
+      };
+    } catch (err) {
+      compareBanner = String(err);
+    }
+  }
+
+  async function handleCompareRestore(
+    versionId: number,
+    expectedHash: string | null,
+    confirmRecreate = false,
+  ): Promise<void> {
+    if (compareFileId === null) return;
+    const fileId = compareFileId;
+    compareBanner = null;
+    try {
+      const res = await invoke<RestoreResult>("restore_version", {
+        fileId,
+        versionId,
+        expectedHash,
+        confirmRecreate,
+      });
+      if (res.status === "needsConfirmRecreate") {
+        pendingRecreateRestore = { versionId, expectedHash };
+        await tick();
+        recreateCancelBtnEl?.focus();
+        return;
+      }
+      if (res.status === "conflict") {
+        compareBanner =
+          "The file changed on disk before Restore finished. Refreshed history — review the latest version and try again.";
+        await refreshCompareHistory(fileId, compareSelectedIds);
+        return;
+      }
+      compareRestoredSinceOpen = true;
+      compareBanner = res.backupStored
+        ? "Restored selected version."
+        : "Restored without a backup copy because version history is off or unavailable.";
+      await Promise.all([
+        refreshCompareHistory(fileId, compareSelectedIds),
+        refreshLists(),
+        refreshHistoryStatus(),
+      ]);
+      if (doc && activeIndexedFileId === fileId) {
+        await reloadFile(doc.fileId, true);
+      }
+      if (editMode && editorFileId === fileId && !editorDirty) {
+        await handleEditorTakeTheirs();
+      }
+    } catch (err) {
+      compareBanner = String(err);
+    }
+  }
+
+  async function handleDeleteFileHistory(): Promise<void> {
+    if (compareFileId === null) return;
+    const fileId = compareFileId;
+    compareBanner = null;
+    try {
+      historyStatus = await invoke<HistoryStatus>("delete_file_history", {
+        fileId,
+      });
+      comparePayload = null;
+      compareSelectedIds = [];
+      await refreshCompareHistory(fileId, []);
+    } catch (err) {
+      compareBanner = String(err);
+    }
+  }
+
+  function closeCompareView(): void {
+    compareOpen = false;
+    pendingRecreateRestore = null;
+    compareBanner = null;
+    if (compareRestoredSinceOpen && !editMode && doc && doc.mode === "markdown") {
+      compareRestoredSinceOpen = false;
+      void rerenderForTheme();
+    }
+  }
+
   async function syncWindowAppearance(): Promise<void> {
     try {
       const caps = await invoke<AppearanceCapabilities>("set_window_appearance", {
@@ -651,6 +1269,7 @@
       });
       blurAvailable = caps.blurAvailable;
       reduceTransparency = caps.reduceTransparency;
+      applyCornerRadius(caps.cornerRadius);
     } catch {
       // Keep CSS appearance responsive even outside native macOS runtime.
     }
@@ -729,12 +1348,21 @@
   }
 
   async function runRemoveDemo(): Promise<void> {
+    guardUnsavedChanges(() => {
+      void executeRemoveDemo();
+    });
+  }
+
+  async function executeRemoveDemo(): Promise<void> {
     if (demoBusy) return;
     demoBusy = true;
     errorMsg = null;
     try {
       const oldPid = demoState.projectId;
       const oldFid = demoState.fileId;
+      if (oldFid !== null && editMode && editorFileId === oldFid) {
+        closeEditorNow();
+      }
       await invoke("remove_demo");
       demoState = { exists: false, edited: false, projectId: null, fileId: null };
       if (oldPid !== null && viewMode === oldPid) {
@@ -1319,6 +1947,22 @@
         },
       },
     ];
+    if (activeIndexedFileId !== null) {
+      base.unshift(
+        {
+          id: "act-history",
+          label: "Version history",
+          hint: "",
+          run: () => void openCompareView(),
+        },
+        {
+          id: "act-edit-source",
+          label: editMode ? "Close source editor" : "Edit source",
+          hint: "⌘E",
+          run: () => void toggleEditMode(),
+        },
+      );
+    }
     if (activeDiff && activeDiff.hunkCount > 0) {
       base.unshift({
         id: "act-diff",
@@ -1457,6 +2101,25 @@
     fallbackMeta?: { projectName: string; relPath: string },
     forceDiff = false,
   ): Promise<void> {
+    if (editMode && editorDirty && fileId !== editorFileId) {
+      guardUnsavedChanges(() => {
+        closeEditorNow();
+        void executeOpenIndexedFile(fileId, index, fallbackMeta, forceDiff);
+      });
+      return;
+    }
+    if (editMode && fileId !== editorFileId) {
+      closeEditorNow();
+    }
+    await executeOpenIndexedFile(fileId, index, fallbackMeta, forceDiff);
+  }
+
+  async function executeOpenIndexedFile(
+    fileId: number,
+    index?: number,
+    fallbackMeta?: { projectName: string; relPath: string },
+    forceDiff = false,
+  ): Promise<void> {
     if (typeof index === "number") selectedIndex = index;
     const row = visibleFiles.find((f) => f.id === fileId) ?? null;
     const seq = ++openSeq;
@@ -1498,6 +2161,18 @@
   }
 
   async function openBySessionFileId(fileId: number): Promise<void> {
+    if (editMode && editorDirty) {
+      guardUnsavedChanges(() => {
+        closeEditorNow();
+        void executeOpenBySessionFileId(fileId);
+      });
+      return;
+    }
+    if (editMode) closeEditorNow();
+    await executeOpenBySessionFileId(fileId);
+  }
+
+  async function executeOpenBySessionFileId(fileId: number): Promise<void> {
     const seq = ++openSeq;
     loading = true;
     errorMsg = null;
@@ -1570,7 +2245,19 @@
   }
 
   async function openFile(): Promise<void> {
+    if (editMode && editorDirty) {
+      guardUnsavedChanges(() => {
+        closeEditorNow();
+        void executeOpenFile();
+      });
+      return;
+    }
+    await executeOpenFile();
+  }
+
+  async function executeOpenFile(): Promise<void> {
     if (loading) return;
+    if (editMode) closeEditorNow();
     const seq = ++openSeq;
     loading = true;
     errorMsg = null;
@@ -1703,6 +2390,31 @@
   }
 
   function handleKeydown(event: KeyboardEvent): void {
+    if (pendingRecreateRestore !== null) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        pendingRecreateRestore = null;
+      }
+      return;
+    }
+    if (pendingDiscardAction !== null) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        pendingDiscardAction = null;
+      }
+      return;
+    }
+    if (confirmDeleteAllHistory) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        confirmDeleteAllHistory = false;
+      }
+      return;
+    }
+    if (compareOpen) {
+      return;
+    }
+
     if (event.key === "Escape") {
       if (pendingUrl !== null) {
         event.preventDefault();
@@ -1729,6 +2441,11 @@
         settingsOpen = false;
         return;
       }
+      if (editMode) {
+        event.preventDefault();
+        requestCloseEditor();
+        return;
+      }
       if (commentDraft !== null) {
         event.preventDefault();
         commentDraft = null;
@@ -1745,9 +2462,18 @@
       const key = event.key;
       if (key === ",") {
         event.preventDefault();
-        textPopoverOpen = false;
-        paletteOpen = false;
-        settingsOpen = !settingsOpen;
+        if (settingsOpen) {
+          settingsOpen = false;
+        } else {
+          openSettingsModal();
+        }
+        return;
+      }
+      if (key.toLowerCase() === "e" && !event.shiftKey && !event.altKey) {
+        if (activeIndexedFileId !== null) {
+          event.preventDefault();
+          void toggleEditMode();
+        }
         return;
       }
       if (key.toLowerCase() === "k" && !event.shiftKey) {
@@ -1759,7 +2485,7 @@
         }
         return;
       }
-      if (key.toLowerCase() === "f" && !event.shiftKey && doc) {
+      if (key.toLowerCase() === "f" && !event.shiftKey && doc && !editMode) {
         event.preventDefault();
         findOpen = true;
         void tick().then(() => {
@@ -1793,7 +2519,7 @@
         void openFile();
         return;
       }
-      if (key.toLowerCase() === "r" && !event.shiftKey && doc) {
+      if (key.toLowerCase() === "r" && !event.shiftKey && doc && !editMode) {
         event.preventDefault();
         void reloadFile(doc.fileId, true);
         return;
@@ -1802,6 +2528,7 @@
     }
 
     if (
+      editMode ||
       guideOpen ||
       paletteOpen ||
       settingsOpen ||
@@ -1888,7 +2615,7 @@
 />
 
 <div
-  class={["workspace", { resizing: resizingCol !== null }]}
+  class={["workspace", { resizing: resizingCol !== null, hidden: compareOpen }]}
   style={`--bg-alpha: ${bgOpacity}%;`}
 >
   {#if sidebarOpen}
@@ -2142,6 +2869,27 @@
           {#if activeIndexedFileId !== null}
             <button
               type="button"
+              class={["icon-btn", { "icon-btn-active": editMode }]}
+              onclick={() => void toggleEditMode()}
+              aria-label="Edit (Cmd+E)"
+              aria-pressed={editMode}
+              data-tooltip
+            >
+              <Pencil size={16} strokeWidth={1.75} />
+            </button>
+
+            <button
+              type="button"
+              class={["icon-btn", { "icon-btn-active": compareOpen }]}
+              onclick={() => void openCompareView()}
+              aria-label="History"
+              data-tooltip
+            >
+              <History size={16} strokeWidth={1.75} />
+            </button>
+
+            <button
+              type="button"
               class="icon-btn"
               onclick={openCommentComposer}
               aria-label="Add comment"
@@ -2252,10 +3000,7 @@
           <button
             type="button"
             class="icon-btn"
-            onclick={() => {
-              textPopoverOpen = false;
-              settingsOpen = true;
-            }}
+            onclick={openSettingsModal}
             aria-label="Settings"
             data-tooltip
           >
@@ -2265,6 +3010,59 @@
       </div>
     </header>
 
+    {#if editMode && editorSource && editorFileId !== null}
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="editor-host-wrap"
+        style={`--doc-font-size: ${fontSize}px; --doc-font-family: ${docFontStack}; --doc-max-width: ${lineWidth}ch;`}
+        bind:this={editorWrapperEl}
+        onclick={handleEditorPreviewClick}
+      >
+        {#if editorNotice}
+          <div class="editor-notice-strip" role="status">
+            <span>{editorNotice}</span>
+            <button
+              type="button"
+              class="btn"
+              onclick={() => (editorNotice = null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        {/if}
+        {#key editorFileId}
+          <EditorPane
+            fileName={editorFileName}
+            source={editorSource}
+            saving={editorSaving}
+            historyBackupAvailable={historyStatus.enabled && historyStatus.healthy}
+            conflict={editorConflict}
+            saveError={editorSaveError}
+            previewDoc={editorPreviewDoc}
+            showPreview={editorShowPreview}
+            onDirtyChange={(d) => {
+              editorDirty = d;
+            }}
+            onContentChange={(text) => {
+              editorCurrentText = text;
+              scheduleEditorPreview(text);
+            }}
+            onSave={(content, expectedHash) => {
+              void handleEditorSave(content, expectedHash);
+            }}
+            onTakeTheirs={() => {
+              void handleEditorTakeTheirs();
+            }}
+            onCompareConflict={() => {
+              void openCompareView(editorFileId ?? undefined);
+            }}
+            onTogglePreview={handleEditorTogglePreview}
+            onClose={requestCloseEditor}
+          />
+        {/key}
+      </div>
+    {:else}
     <div class="reader-scroll" bind:this={readerPaneEl}>
       {#if findOpen && doc}
         <div class="find-bar" role="search" aria-label="Find in document">
@@ -2737,8 +3535,158 @@
         </section>
       {/if}
     </div>
+    {/if}
   </main>
 </div>
+
+{#if compareOpen}
+  <div class="compare-shell">
+    <header class="compare-topbar" data-tauri-drag-region>
+      <div class="compare-topbar-title" data-tauri-drag-region>
+        <History size={16} strokeWidth={1.75} />
+        <span class="reader-filename">{compareFileName}</span>
+        <span class="reader-path">Version history</span>
+      </div>
+      <div class="reader-actions">
+        <button
+          type="button"
+          class="btn"
+          onclick={closeCompareView}
+        >
+          Back
+        </button>
+      </div>
+    </header>
+
+    {#if compareBanner}
+      <div class="compare-banner-strip" role="status">
+        <span>{compareBanner}</span>
+        <button
+          type="button"
+          class="btn"
+          onclick={() => (compareBanner = null)}
+        >
+          Dismiss
+        </button>
+      </div>
+    {/if}
+
+    <div class="compare-body-wrap">
+      <CompareView
+        fileName={compareFileName}
+        fileMissing={compareHistory?.fileMissing ?? false}
+        likelyRenamed={compareHistory?.likelyRenamed ?? false}
+        historyHealthy={compareHistory?.historyHealthy ?? historyStatus.healthy}
+        historyEnabled={compareHistory?.historyEnabled ?? historyStatus.enabled}
+        historyError={compareHistory?.errorMessage ?? historyStatus.errorMessage}
+        versions={compareHistory?.versions ?? []}
+        payload={comparePayload}
+        loading={compareLoading}
+        onSelectVersions={(ids) => {
+          void selectCompareVersions(ids);
+        }}
+        onLoadMore={(versionId, nextOffset) => {
+          void loadMoreCompareRows(versionId, nextOffset);
+        }}
+        onRestore={(versionId, expectedHash) => {
+          void handleCompareRestore(versionId, expectedHash, false);
+        }}
+        onDeleteFileHistory={() => {
+          void handleDeleteFileHistory();
+        }}
+        onClose={closeCompareView}
+      />
+    </div>
+  </div>
+{/if}
+
+{#if pendingDiscardAction !== null}
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) pendingDiscardAction = null;
+    }}
+  >
+    <div
+      class="link-dialog"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="unsaved-dialog-title"
+    >
+      <h2 id="unsaved-dialog-title" class="sheet-title">Unsaved changes</h2>
+      <p class="dialog-copy">
+        Your edits to {editorFileName} have not been saved yet.
+      </p>
+      <div class="dialog-actions">
+        <button
+          type="button"
+          class="btn"
+          bind:this={discardCancelBtnEl}
+          onclick={() => (pendingDiscardAction = null)}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="btn btn-danger"
+          onclick={() => {
+            const action = pendingDiscardAction;
+            pendingDiscardAction = null;
+            action?.();
+          }}
+        >
+          Discard
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if pendingRecreateRestore !== null}
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) pendingRecreateRestore = null;
+    }}
+  >
+    <div
+      class="link-dialog"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="recreate-dialog-title"
+    >
+      <h2 id="recreate-dialog-title" class="sheet-title">Recreate deleted file?</h2>
+      <p class="dialog-copy">
+        {compareFileName} no longer exists on disk. Restoring will recreate it from this version.
+      </p>
+      <div class="dialog-actions">
+        <button
+          type="button"
+          class="btn"
+          bind:this={recreateCancelBtnEl}
+          onclick={() => (pendingRecreateRestore = null)}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="btn"
+          onclick={() => {
+            const target = pendingRecreateRestore;
+            pendingRecreateRestore = null;
+            if (target) {
+              void handleCompareRestore(target.versionId, target.expectedHash, true);
+            }
+          }}
+        >
+          Recreate file
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 {#if dragActive}
   <div class="drop-overlay" aria-live="polite">
@@ -3126,6 +4074,60 @@
         </section>
 
         <section class="settings-section">
+          <h3 class="settings-heading">History</h3>
+
+          {#if !historyStatus.healthy}
+            <div class="history-alert" role="alert">
+              <TriangleAlert size={16} strokeWidth={1.75} />
+              <span>
+                {historyStatus.errorMessage ??
+                  "Version history is paused because its database could not be opened. Reading and editing still work."}
+              </span>
+            </div>
+          {/if}
+
+          <div class="settings-row">
+            <span>Keep version history</span>
+            <div class="segmented" role="group" aria-label="Keep version history">
+              <button
+                type="button"
+                class={["seg-opt", { active: historyStatus.enabled }]}
+                disabled={historyBusy || !historyStatus.healthy}
+                onclick={() => void toggleHistoryEnabled(true)}
+              >
+                On
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: !historyStatus.enabled }]}
+                disabled={historyBusy || !historyStatus.healthy}
+                onclick={() => void toggleHistoryEnabled(false)}
+              >
+                Off
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <span class="muted-text">
+              {historyStatus.totalVersions} versions · {formatBytes(historyStatus.totalBytes)} compressed
+            </span>
+            <button
+              type="button"
+              class="btn btn-danger"
+              disabled={historyBusy || !historyStatus.healthy || historyStatus.totalVersions === 0}
+              onclick={() => void openDeleteAllHistoryConfirm()}
+            >
+              Delete all history
+            </button>
+          </div>
+
+          <p class="muted-text">
+            Changes made while the app is closed appear as one version at next launch.
+          </p>
+        </section>
+
+        <section class="settings-section">
           <h3 class="settings-heading">Editor</h3>
           <div class="settings-row">
             <span>Open in editor</span>
@@ -3142,6 +4144,48 @@
             </select>
           </div>
         </section>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if confirmDeleteAllHistory}
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) confirmDeleteAllHistory = false;
+    }}
+  >
+    <div
+      class="link-dialog"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="delete-all-history-title"
+    >
+      <h2 id="delete-all-history-title" class="sheet-title">
+        Delete all version history?
+      </h2>
+      <p class="dialog-copy">
+        This permanently removes every saved version across all folders. Old versions may contain text you later removed, including secrets, so clearing removes those copies too. Your current files on disk are not touched.
+      </p>
+      <div class="dialog-actions">
+        <button
+          type="button"
+          class="btn"
+          bind:this={deleteAllCancelBtnEl}
+          onclick={() => (confirmDeleteAllHistory = false)}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="btn btn-danger"
+          disabled={historyBusy}
+          onclick={() => void confirmAndDeleteAllHistory()}
+        >
+          Delete all history
+        </button>
       </div>
     </div>
   </div>
@@ -3224,6 +4268,7 @@
     --diff-del: #fbe5e5;
     --diff-add-word: #b9e4be;
     --diff-del-word: #f4bebe;
+    --window-hairline: rgba(0, 0, 0, 0.08);
     --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
     --mono-font: ui-monospace, Menlo, monospace;
     color-scheme: light;
@@ -3242,6 +4287,7 @@
     --diff-del: #44262a;
     --diff-add-word: #2e603c;
     --diff-del-word: #6e333a;
+    --window-hairline: rgba(255, 255, 255, 0.14);
     color-scheme: dark;
   }
 
@@ -3257,6 +4303,9 @@
       --accent: #7ab0ff;
       --diff-add: #1f3a27;
       --diff-del: #44262a;
+      --diff-add-word: #2e603c;
+      --diff-del-word: #6e333a;
+      --window-hairline: rgba(255, 255, 255, 0.14);
       color-scheme: dark;
     }
   }
@@ -3300,6 +4349,97 @@
     width: 100vw;
     display: flex;
     overflow: hidden;
+  }
+
+  .workspace.hidden {
+    display: none;
+  }
+
+  .workspace::after,
+  .compare-shell::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 70;
+    border-radius: var(--window-corner-radius, 0px);
+    box-shadow: inset 0 0 0 0.5px var(--window-hairline);
+  }
+
+  .editor-host-wrap {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .editor-notice-strip,
+  .compare-banner-strip {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 16px;
+    background: var(--list);
+    border-bottom: 1px solid var(--line);
+    color: var(--text);
+    font-size: 13px;
+  }
+
+  .compare-shell {
+    height: 100vh;
+    width: 100vw;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--reader);
+  }
+
+  .compare-topbar {
+    height: 52px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 16px 0 84px;
+    background: var(--sidebar);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .compare-topbar-title {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .compare-body-wrap {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .history-alert {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--diff-del);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--text);
+  }
+
+  .btn-danger:not(:disabled) {
+    background: var(--diff-del);
+    color: var(--text);
   }
 
   .workspace.resizing {

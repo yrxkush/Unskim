@@ -34,4 +34,12 @@ pub use render::{
     Heading, LocalImageRef, MAX_PLAIN_TEXT_BYTES, MAX_RENDER_BYTES, RenderMode, RenderedDocument,
     RenderedMarkdown, render_document_bytes, render_markdown, sanitize_html,
 };
-pub use watcher::{DEFAULT_DEBOUNCE, ProjectFsEvent, ProjectWatcher, SingleFileWatcher};
+pub use watcher::{
+    DEFAULT_DEBOUNCE, EDITOR_TEMP_PREFIX, ProjectFsEvent, ProjectWatcher, SingleFileWatcher,
+    is_editor_temp_path,
+};
+
+/// Returns the lowercase BLAKE3 hex digest for `bytes`.
+pub fn blake3_hex(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}

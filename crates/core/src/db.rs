@@ -1107,6 +1107,43 @@ impl Database {
             .map_err(CoreError::from)
     }
 
+    pub fn is_file_clean(&self, file_id: i64) -> Result<bool, CoreError> {
+        let clean: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT CASE WHEN read_hash IS NOT NULL AND read_hash = current_hash THEN 1 ELSE 0 END
+                 FROM files WHERE id = ?1",
+                params![file_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(clean == Some(1))
+    }
+
+    pub fn list_all_indexed_targets(&self) -> Result<Vec<(IndexedFileTarget, bool)>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.project_id, p.root, f.path, f.rel_path,
+                    CASE WHEN f.read_hash IS NOT NULL AND f.read_hash = f.current_hash THEN 1 ELSE 0 END
+             FROM files f
+             JOIN projects p ON p.id = f.project_id
+             WHERE f.missing = 0",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let target = IndexedFileTarget {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    project_root: PathBuf::from(row.get::<_, String>(2)?),
+                    canonical_path: PathBuf::from(row.get::<_, String>(3)?),
+                    rel_path: row.get(4)?,
+                };
+                let is_clean = row.get::<_, i64>(5)? != 0;
+                Ok((target, is_clean))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn find_file_id_by_path(
         &self,
         project_id: i64,
