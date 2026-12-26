@@ -11,19 +11,29 @@
     items: FileRow[];
     selectedIndex: number;
     activeFileId: number | null;
+    selectedIds?: number[];
+    selectionAnchorIndex?: number | null;
     onSelect: (index: number) => void;
     onOpen: (fileId: number, index: number) => void;
     onOpenDiff?: (fileId: number, index: number) => void;
+    onSelectionChange?: (ids: number[], anchorIndex: number) => void;
+    onRowContextMenu?: (item: FileRow, index: number, event: MouseEvent) => void;
   }
 
   let {
     items,
     selectedIndex,
     activeFileId,
+    selectedIds,
+    selectionAnchorIndex = null,
     onSelect,
     onOpen,
     onOpenDiff,
+    onSelectionChange,
+    onRowContextMenu,
   }: Props = $props();
+
+  let selectedIdSet = $derived(new Set(selectedIds ?? []));
 
   let viewportEl = $state<HTMLDivElement | null>(null);
   let scrollTop = $state(0);
@@ -123,12 +133,60 @@
     const target = event.currentTarget as HTMLDivElement;
     scrollTop = target.scrollTop;
   }
+
+  function isRowSelected(item: FileRow, idx: number): boolean {
+    if (selectedIds !== undefined) {
+      return selectedIdSet.has(item.id);
+    }
+    return idx === selectedIndex || item.id === activeFileId;
+  }
+
+  function handleRowClick(item: FileRow, idx: number, event: MouseEvent): void {
+    if (event.metaKey || event.ctrlKey) {
+      const current = selectedIds ? [...selectedIds] : [];
+      const next = selectedIdSet.has(item.id)
+        ? current.filter((id) => id !== item.id)
+        : [...current, item.id];
+      onSelectionChange?.(next, idx);
+      onSelect(idx);
+      return;
+    }
+    if (event.shiftKey && items.length > 0) {
+      const rawAnchor = selectionAnchorIndex ?? selectedIndex;
+      const anchor = Math.max(0, Math.min(items.length - 1, rawAnchor));
+      const lo = Math.min(anchor, idx);
+      const hi = Math.max(anchor, idx);
+      const rangeIds = items.slice(lo, hi + 1).map((row) => row.id);
+      onSelectionChange?.(rangeIds, anchor);
+      onSelect(idx);
+      return;
+    }
+    onSelectionChange?.([item.id], idx);
+    onSelect(idx);
+    onOpen(item.id, idx);
+  }
+
+  function handleRowContextMenu(
+    item: FileRow,
+    idx: number,
+    event: MouseEvent,
+  ): void {
+    if (!onRowContextMenu) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!selectedIdSet.has(item.id)) {
+      onSelectionChange?.([item.id], idx);
+      onSelect(idx);
+    }
+    onRowContextMenu(item, idx, event);
+  }
 </script>
 
 <div
   class="file-list-viewport"
   role="listbox"
   aria-label="Markdown files"
+  aria-multiselectable={onSelectionChange !== undefined ? true : undefined}
   tabindex="-1"
   bind:this={viewportEl}
   onscroll={handleScroll}
@@ -146,26 +204,20 @@
       {#each visibleSlice as item, offset (item.id)}
         <div
           role="option"
-          aria-selected={startIndex + offset === selectedIndex}
+          aria-selected={isRowSelected(item, startIndex + offset)}
           tabindex="-1"
           class={[
             "file-row",
-            {
-              selected:
-                startIndex + offset === selectedIndex ||
-                item.id === activeFileId,
-            },
+            { selected: isRowSelected(item, startIndex + offset) },
           ]}
           style:height={`${ROW_HEIGHT}px`}
+          oncontextmenu={(e) =>
+            handleRowContextMenu(item, startIndex + offset, e)}
         >
           <button
             type="button"
             class="file-row-hit"
-            onclick={() => {
-              const idx = startIndex + offset;
-              onSelect(idx);
-              onOpen(item.id, idx);
-            }}
+            onclick={(e) => handleRowClick(item, startIndex + offset, e)}
           >
             <span class="dot-slot">
               {#if item.status === "unread"}
