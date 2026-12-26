@@ -29,6 +29,7 @@
   import X from "@lucide/svelte/icons/x";
   import VirtualList from "$lib/VirtualList.svelte";
   import type {
+    AppearanceCapabilities,
     AppSettings,
     CommentRow,
     CopiedFeedback,
@@ -49,9 +50,17 @@
 
   type ViewMode = "inbox" | "all" | number;
   type ThemePref = "system" | "light" | "dark";
-  type SidebarMaterial = "solid" | "translucent";
+  type SurfaceMode = "solid" | "translucent";
+  type TranslucentArea = "full" | "sidebars" | "document";
   type DocFont = "serif" | "sans";
   type LineWidth = 60 | 72 | 84;
+
+  const MIN_BLUR_RADIUS = 1;
+  const MAX_BLUR_RADIUS = 64;
+  const DEFAULT_BLUR_RADIUS = 20;
+  const MIN_BG_OPACITY = 55;
+  const MAX_BG_OPACITY = 100;
+  const DEFAULT_BG_OPACITY = 80;
 
   const MIN_FONT_SIZE = 13;
   const MAX_FONT_SIZE = 24;
@@ -123,11 +132,33 @@
   let sidebarOpen = $state(true);
   let isNarrow = $state(false);
   let theme = $state<ThemePref>("system");
-  let sidebarMaterial = $state<SidebarMaterial>("solid");
+  let surface = $state<SurfaceMode>("solid");
+  let translucentArea = $state<TranslucentArea>("sidebars");
+  let blurRadius = $state(DEFAULT_BLUR_RADIUS);
+  let bgOpacity = $state(DEFAULT_BG_OPACITY);
+  let blurAvailable = $state(true);
+  let reduceTransparency = $state(false);
   let docFont = $state<DocFont>("serif");
   let lineWidth = $state<LineWidth>(72);
   let fontSize = $state(DEFAULT_FONT_SIZE);
   let editorCommand = $state("default");
+
+  let effectiveSurface = $derived<SurfaceMode>(
+    reduceTransparency ? "solid" : surface,
+  );
+  let sidebarTranslucent = $derived(
+    effectiveSurface === "translucent" &&
+      (translucentArea === "full" || translucentArea === "sidebars"),
+  );
+  let listTranslucent = $derived(
+    effectiveSurface === "translucent" &&
+      (translucentArea === "full" || translucentArea === "sidebars"),
+  );
+  let readerTranslucent = $derived(
+    effectiveSurface === "translucent" &&
+      (translucentArea === "full" || translucentArea === "document"),
+  );
+  let surfaceControlsDisabled = $derived(effectiveSurface === "solid");
 
   let settingsOpen = $state(false);
   let textPopoverOpen = $state(false);
@@ -324,14 +355,18 @@
 
     void (async () => {
       try {
-        const [hasPlans, saved] = await Promise.all([
+        const [hasPlans, saved, caps] = await Promise.all([
           invoke<boolean>("has_claude_plans_folder"),
           invoke<AppSettings>("get_settings"),
+          invoke<AppearanceCapabilities>("get_appearance_capabilities"),
         ]);
         if (disposed) return;
         hasClaudePlans = hasPlans;
         fontSize = clampFontSize(saved.fontSize);
         editorCommand = saved.editorCommand;
+        blurAvailable = caps.blurAvailable;
+        reduceTransparency = caps.reduceTransparency;
+        await syncWindowAppearance();
       } catch {
         // Keep safe defaults if startup metadata load fails.
       }
@@ -405,7 +440,11 @@
       if (!raw) return;
       const parsed = JSON.parse(raw) as Partial<{
         theme: ThemePref;
-        sidebarMaterial: SidebarMaterial;
+        surface: SurfaceMode;
+        sidebarMaterial: SurfaceMode;
+        translucentArea: TranslucentArea;
+        blurRadius: number;
+        bgOpacity: number;
         docFont: DocFont;
         lineWidth: LineWidth;
         sidebarWidth: number;
@@ -418,11 +457,22 @@
       ) {
         theme = parsed.theme;
       }
+      const savedSurface = parsed.surface ?? parsed.sidebarMaterial;
+      if (savedSurface === "solid" || savedSurface === "translucent") {
+        surface = savedSurface;
+      }
       if (
-        parsed.sidebarMaterial === "solid" ||
-        parsed.sidebarMaterial === "translucent"
+        parsed.translucentArea === "full" ||
+        parsed.translucentArea === "sidebars" ||
+        parsed.translucentArea === "document"
       ) {
-        sidebarMaterial = parsed.sidebarMaterial;
+        translucentArea = parsed.translucentArea;
+      }
+      if (typeof parsed.blurRadius === "number") {
+        blurRadius = clampBlurRadius(parsed.blurRadius);
+      }
+      if (typeof parsed.bgOpacity === "number") {
+        bgOpacity = clampBgOpacity(parsed.bgOpacity);
       }
       if (parsed.docFont === "serif" || parsed.docFont === "sans") {
         docFont = parsed.docFont;
@@ -451,7 +501,10 @@
         UI_PREFS_KEY,
         JSON.stringify({
           theme,
-          sidebarMaterial,
+          surface,
+          translucentArea,
+          blurRadius,
+          bgOpacity,
           docFont,
           lineWidth,
           sidebarWidth,
@@ -556,9 +609,60 @@
     if (!isStale()) restoreScroll(savedScroll);
   }
 
-  function setSidebarMaterial(next: SidebarMaterial): void {
-    sidebarMaterial = next;
+  function clampBlurRadius(val: number): number {
+    return Math.min(MAX_BLUR_RADIUS, Math.max(MIN_BLUR_RADIUS, Math.round(val)));
+  }
+
+  function clampBgOpacity(val: number): number {
+    return Math.min(MAX_BG_OPACITY, Math.max(MIN_BG_OPACITY, Math.round(val)));
+  }
+
+  async function syncWindowAppearance(): Promise<void> {
+    try {
+      const caps = await invoke<AppearanceCapabilities>("set_window_appearance", {
+        translucent: surface === "translucent",
+        blurRadius: clampBlurRadius(blurRadius),
+      });
+      blurAvailable = caps.blurAvailable;
+      reduceTransparency = caps.reduceTransparency;
+    } catch {
+      // Keep CSS appearance responsive even outside native macOS runtime.
+    }
+  }
+
+  function setSurface(next: SurfaceMode): void {
+    surface = next;
     saveUiPrefs();
+    void syncWindowAppearance();
+  }
+
+  function setTranslucentArea(next: TranslucentArea): void {
+    translucentArea = next;
+    saveUiPrefs();
+  }
+
+  function setBlurRadius(next: number): void {
+    blurRadius = clampBlurRadius(next);
+    saveUiPrefs();
+    void syncWindowAppearance();
+  }
+
+  function setBgOpacity(next: number): void {
+    bgOpacity = clampBgOpacity(next);
+    saveUiPrefs();
+  }
+
+  function resetAppearance(): void {
+    theme = "system";
+    surface = "solid";
+    translucentArea = "sidebars";
+    blurRadius = DEFAULT_BLUR_RADIUS;
+    bgOpacity = DEFAULT_BG_OPACITY;
+    saveUiPrefs();
+    void syncWindowAppearance();
+    if (doc?.hasMermaid) {
+      void rerenderForTheme();
+    }
   }
 
   function setDocFont(next: DocFont): void {
@@ -1691,10 +1795,13 @@
   }}
 />
 
-<div class={["workspace", { resizing: resizingCol !== null }]}>
+<div
+  class={["workspace", { resizing: resizingCol !== null }]}
+  style={`--bg-alpha: ${bgOpacity}%;`}
+>
   {#if sidebarOpen}
     <aside
-      class={["col-sidebar", { translucent: sidebarMaterial === "translucent" }]}
+      class={["col-sidebar", { translucent: sidebarTranslucent }]}
       style:width={`${sidebarWidth}px`}
       aria-label="Sidebar"
     >
@@ -1808,7 +1915,7 @@
   {/if}
 
   <section
-    class="col-list"
+    class={["col-list", { translucent: listTranslucent }]}
     style:width={`${listWidth}px`}
     aria-label="File list"
   >
@@ -1883,7 +1990,10 @@
     onkeydown={(e) => handleSplitterKeydown("list", e)}
   ></div>
 
-  <main class="col-reader" aria-label="Document reader">
+  <main
+    class={["col-reader", { translucent: readerTranslucent }]}
+    aria-label="Document reader"
+  >
     <header class="top-row reader-top" data-tauri-drag-region>
       <div class="reader-title-group" data-tauri-drag-region>
         {#if doc}
@@ -2637,7 +2747,12 @@
 
       <div class="sheet-body">
         <section class="settings-section">
-          <h3 class="settings-heading">Appearance</h3>
+          <div class="settings-heading-row">
+            <h3 class="settings-heading">Appearance</h3>
+            <button type="button" class="btn" onclick={resetAppearance}>
+              Reset appearance
+            </button>
+          </div>
 
           <div class="settings-row">
             <span>Theme</span>
@@ -2667,12 +2782,13 @@
           </div>
 
           <div class="settings-row">
-            <span>Sidebar</span>
-            <div class="segmented" role="group" aria-label="Sidebar material">
+            <span>Surface</span>
+            <div class="segmented" role="group" aria-label="Surface">
               <button
                 type="button"
-                class={["seg-opt", { active: sidebarMaterial === "solid" }]}
-                onclick={() => setSidebarMaterial("solid")}
+                class={["seg-opt", { active: effectiveSurface === "solid" }]}
+                disabled={reduceTransparency}
+                onclick={() => setSurface("solid")}
               >
                 Solid
               </button>
@@ -2680,12 +2796,91 @@
                 type="button"
                 class={[
                   "seg-opt",
-                  { active: sidebarMaterial === "translucent" },
+                  { active: effectiveSurface === "translucent" },
                 ]}
-                onclick={() => setSidebarMaterial("translucent")}
+                disabled={reduceTransparency}
+                onclick={() => setSurface("translucent")}
               >
                 Translucent
               </button>
+            </div>
+          </div>
+
+          {#if reduceTransparency}
+            <p class="muted-text">
+              Surface is forced to Solid because macOS Reduce transparency is enabled in System Settings.
+            </p>
+          {/if}
+
+          <div class={["settings-row", { disabled: surfaceControlsDisabled }]}>
+            <span>Translucent area</span>
+            <div class="segmented" role="group" aria-label="Translucent area">
+              <button
+                type="button"
+                class={["seg-opt", { active: translucentArea === "full" }]}
+                disabled={surfaceControlsDisabled}
+                onclick={() => setTranslucentArea("full")}
+              >
+                Full app
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: translucentArea === "sidebars" }]}
+                disabled={surfaceControlsDisabled}
+                onclick={() => setTranslucentArea("sidebars")}
+              >
+                Sidebars only
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: translucentArea === "document" }]}
+                disabled={surfaceControlsDisabled}
+                onclick={() => setTranslucentArea("document")}
+              >
+                Document only
+              </button>
+            </div>
+          </div>
+
+          {#if blurAvailable}
+            <div class={["settings-row", { disabled: surfaceControlsDisabled }]}>
+              <label for="blur-slider">Blur</label>
+              <div class="slider-control">
+                <input
+                  id="blur-slider"
+                  type="range"
+                  min={MIN_BLUR_RADIUS}
+                  max={MAX_BLUR_RADIUS}
+                  step="1"
+                  value={blurRadius}
+                  disabled={surfaceControlsDisabled}
+                  oninput={(e) =>
+                    setBlurRadius(
+                      Number((e.currentTarget as HTMLInputElement).value),
+                    )}
+                />
+                <span class="slider-value">{blurRadius}</span>
+              </div>
+            </div>
+          {/if}
+
+          <div class={["settings-row", { disabled: surfaceControlsDisabled }]}>
+            <label for="opacity-slider">Background opacity</label>
+            <div class="slider-control">
+              <input
+                id="opacity-slider"
+                type="range"
+                min={MIN_BG_OPACITY}
+                max={MAX_BG_OPACITY}
+                step="1"
+                value={bgOpacity}
+                disabled={surfaceControlsDisabled}
+                oninput={(e) =>
+                  setBgOpacity(
+                    Number((e.currentTarget as HTMLInputElement).value),
+                  )}
+              />
+              <span class="slider-value">{bgOpacity}%</span>
             </div>
           </div>
         </section>
@@ -3007,10 +3202,10 @@
   }
 
   .col-sidebar.translucent {
-    background: color-mix(in srgb, var(--sidebar) 55%, transparent);
+    background: color-mix(in srgb, var(--sidebar) var(--bg-alpha, 80%), transparent);
   }
 
-  /* Column 2: File list (always opaque) */
+  /* Column 2: File list */
   .col-list {
     flex-shrink: 0;
     display: flex;
@@ -3019,7 +3214,11 @@
     background: var(--list);
   }
 
-  /* Column 3: Reader (always opaque) */
+  .col-list.translucent {
+    background: color-mix(in srgb, var(--list) var(--bg-alpha, 80%), transparent);
+  }
+
+  /* Column 3: Reader */
   .col-reader {
     flex: 1;
     min-width: 0;
@@ -3027,6 +3226,10 @@
     display: flex;
     flex-direction: column;
     background: var(--reader);
+  }
+
+  .col-reader.translucent {
+    background: color-mix(in srgb, var(--reader) var(--bg-alpha, 80%), transparent);
   }
 
   /* Single 1px column divider with comfortable drag hit zone */
@@ -3248,6 +3451,8 @@
   .diff-view {
     width: 100%;
     margin: 0 auto;
+    padding: 12px;
+    border-radius: 6px;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -3299,6 +3504,8 @@
     color: var(--muted);
     padding: 0 8px;
     font-family: var(--mono-font);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .diff-split,
@@ -4180,6 +4387,35 @@
     justify-content: space-between;
     gap: 12px;
     min-height: 28px;
+  }
+
+  .settings-row.disabled {
+    color: var(--muted);
+  }
+
+  .slider-control {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .slider-control input[type="range"] {
+    width: 140px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .slider-control input[type="range"]:disabled {
+    cursor: not-allowed;
+  }
+
+  .slider-value {
+    width: 36px;
+    text-align: right;
+    font-family: var(--mono-font);
+    font-size: 12px;
+    color: var(--muted);
+    flex-shrink: 0;
   }
 
   .folder-add-actions {

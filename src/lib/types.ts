@@ -143,6 +143,11 @@ export interface ExternalUrlInfo {
   hasUserinfo: boolean;
 }
 
+export interface AppearanceCapabilities {
+  blurAvailable: boolean;
+  reduceTransparency: boolean;
+}
+
 export interface AppSettings {
   sidebarWidth: number;
   fontSize: number;

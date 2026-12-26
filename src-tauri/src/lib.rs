@@ -1,3 +1,5 @@
+mod window_blur;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -124,6 +126,34 @@ struct LastFileMeta {
 struct CopiedFeedback {
     count: usize,
     text: String,
+}
+
+#[tauri::command]
+fn get_appearance_capabilities() -> window_blur::AppearanceCapabilities {
+    window_blur::get_capabilities()
+}
+
+#[tauri::command]
+async fn set_window_appearance(
+    app: AppHandle,
+    translucent: bool,
+    blur_radius: u32,
+) -> Result<window_blur::AppearanceCapabilities, String> {
+    let (tx, rx) = mpsc::channel();
+    let app_for_main = app.clone();
+    app.run_on_main_thread(move || {
+        let caps = if let Some(window) = app_for_main.get_webview_window("main") {
+            window_blur::apply_window_blur(&window, translucent, blur_radius)
+        } else {
+            window_blur::get_capabilities()
+        };
+        let _ = tx.send(caps);
+    })
+    .map_err(|err| format!("Could not update window appearance: {err}"))?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|err| format!("Could not update window appearance: {err}"))?
+        .map_err(|_| "Could not read window appearance status.".to_string())
 }
 
 #[tauri::command]
@@ -1697,6 +1727,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_appearance_capabilities,
+            set_window_appearance,
             is_dev_mode,
             has_claude_plans_folder,
             take_pending_opens,
