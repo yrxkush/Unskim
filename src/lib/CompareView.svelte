@@ -15,6 +15,7 @@
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import X from "@lucide/svelte/icons/x";
+  import TiledStrip from "$lib/TiledStrip.svelte";
   import type {
     CompareCardData,
     CompareLineCell,
@@ -67,11 +68,8 @@
   const MAX_DRAG_CARD_WIDTH = 1200;
   const MIN_SELECT = 2;
   const MAX_SELECT = 5;
-  const WIDTH_PREFS_KEY = "compare-widths-v1";
 
   let sameWidth = $state(false);
-  let sharedWidth = $state(DEFAULT_CARD_WIDTH);
-  let customWidths = $state<Record<number, number>>({});
   let minimizedIds = $state<number[]>([]);
   let maximizedId = $state<number | null>(null);
   let scrollSync = $state(true);
@@ -90,76 +88,12 @@
   let deleteCancelEl = $state<HTMLButtonElement | null>(null);
   let lastTriggerEl: HTMLElement | null = null;
 
-  let resizeState = $state<{
-    cardId: number;
-    side: "left" | "right";
-    startX: number;
-    startWidth: number;
+  let stripRef = $state<{
+    focusItem: (id: number) => void;
+    getScrollBody: (id: number) => HTMLElement | null;
+    copyWidth: (fromId: number, toId: number) => void;
   } | null>(null);
-
-  let dragState = $state<{
-    cardId: number;
-    pointerId: number;
-  } | null>(null);
-
-  const cardBodyEls = new Map<number, HTMLDivElement>();
-  const cardEls = new Map<number, HTMLElement>();
-  let cardsRowEl = $state<HTMLDivElement | null>(null);
   let lastSyncedPayloadKey = "";
-  let syncSourceId: number | null = null;
-  let syncTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function clampWidth(val: number): number {
-    if (!Number.isFinite(val)) return DEFAULT_CARD_WIDTH;
-    return Math.min(MAX_DRAG_CARD_WIDTH, Math.max(MIN_CARD_WIDTH, Math.round(val)));
-  }
-
-  function loadWidthPrefs(): void {
-    try {
-      const raw = localStorage.getItem(WIDTH_PREFS_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as Partial<{
-        sameWidth: boolean;
-        sharedWidth: number;
-        customWidths: Record<string, number>;
-      }>;
-      if (typeof parsed.sameWidth === "boolean") sameWidth = parsed.sameWidth;
-      if (typeof parsed.sharedWidth === "number") {
-        sharedWidth = clampWidth(parsed.sharedWidth);
-      }
-      if (parsed.customWidths && typeof parsed.customWidths === "object") {
-        const cleaned: Record<number, number> = {};
-        for (const [key, val] of Object.entries(parsed.customWidths)) {
-          const numId = Number(key);
-          if (Number.isInteger(numId) && typeof val === "number") {
-            cleaned[numId] = clampWidth(val);
-          }
-        }
-        customWidths = cleaned;
-      }
-    } catch {
-      // Ignore corrupt persisted widths and keep defaults.
-    }
-  }
-
-  function saveWidthPrefs(): void {
-    try {
-      const serialized: Record<string, number> = {};
-      for (const [key, val] of Object.entries(customWidths)) {
-        serialized[key] = clampWidth(val);
-      }
-      localStorage.setItem(
-        WIDTH_PREFS_KEY,
-        JSON.stringify({
-          sameWidth,
-          sharedWidth: clampWidth(sharedWidth),
-          customWidths: serialized,
-        }),
-      );
-    } catch {
-      // Ignore storage quota errors.
-    }
-  }
 
   function sortChronological(list: VersionMeta[]): VersionMeta[] {
     return [...list].sort(
@@ -264,10 +198,21 @@
     }
   });
 
-  function getCardWidth(versionId: number): number {
-    if (sameWidth) return clampWidth(sharedWidth);
-    return clampWidth(customWidths[versionId] ?? sharedWidth);
-  }
+  let stageEmptyText = $derived.by(() => {
+    if (loading && orderedCards.length === 0) {
+      return "Loading version comparison…";
+    }
+    if (versions.length === 0) {
+      return "No history saved for this file yet.";
+    }
+    if (versions.length === 1) {
+      return "No earlier version yet. Changes made next will appear here.";
+    }
+    if (selectedIds.length === 1) {
+      return "Select 1 more version from the left rail to compare.";
+    }
+    return `Select ${MIN_SELECT} to ${MAX_SELECT} versions from the left rail to compare.`;
+  });
 
   function findStepVersionId(versionId: number, delta: -1 | 1): number | null {
     const curIdx = chronoIndexById.get(versionId);
@@ -295,12 +240,6 @@
 
   let cardViewItems = $derived(
     orderedCards.map((card) => {
-      const isMinimized = minimizedIds.includes(card.version.id);
-      const isMaximized = maximizedId === card.version.id;
-      const isHiddenByMax = maximizedId !== null && !isMaximized;
-      const isActive = activeCardId === card.version.id;
-      const isDragging = dragState?.cardId === card.version.id;
-      const cardWidth = getCardWidth(card.version.id);
       const loadedHunks = getLoadedHunks(card);
       const cardActiveHunk =
         activeHunkByCard[card.version.id] ?? loadedHunks[0] ?? -1;
@@ -312,12 +251,6 @@
       const nextVersionId = findStepVersionId(card.version.id, 1);
       return {
         card,
-        isMinimized,
-        isMaximized,
-        isHiddenByMax,
-        isActive,
-        isDragging,
-        cardWidth,
         cardActiveHunk,
         remainingLines,
         prevVersionId,
@@ -467,9 +400,8 @@
     const targetId = findStepVersionId(cardId, delta);
     if (targetId === null) return;
     const nextOrder = cardOrder.map((id) => (id === cardId ? targetId : id));
-    if (!sameWidth && customWidths[cardId] !== undefined) {
-      customWidths = { ...customWidths, [targetId]: customWidths[cardId] };
-      saveWidthPrefs();
+    if (!sameWidth) {
+      stripRef?.copyWidth(cardId, targetId);
     }
     activeCardId = targetId;
     minimizedIds = minimizedIds.map((id) => (id === cardId ? targetId : id));
@@ -478,35 +410,7 @@
   }
 
   function handleSameWidthChange(event: Event): void {
-    const checked = (event.currentTarget as HTMLInputElement).checked;
-    if (checked) {
-      const targetId = activeCardId ?? orderedCards[0]?.version.id ?? null;
-      const targetWidth =
-        targetId !== null ? getCardWidth(targetId) : sharedWidth;
-      sharedWidth = clampWidth(targetWidth);
-      customWidths = {};
-      sameWidth = true;
-    } else {
-      const next: Record<number, number> = { ...customWidths };
-      for (const card of orderedCards) {
-        next[card.version.id] = clampWidth(sharedWidth);
-      }
-      customWidths = next;
-      sameWidth = false;
-    }
-    saveWidthPrefs();
-  }
-
-  function resetCardWidth(cardId: number): void {
-    if (sameWidth) {
-      sharedWidth = DEFAULT_CARD_WIDTH;
-      customWidths = {};
-    } else {
-      const next = { ...customWidths };
-      delete next[cardId];
-      customWidths = next;
-    }
-    saveWidthPrefs();
+    sameWidth = (event.currentTarget as HTMLInputElement).checked;
   }
 
   function toggleMinimise(versionId: number): void {
@@ -555,223 +459,10 @@
     }
   }
 
-  function startDragReorder(cardId: number, event: PointerEvent): void {
-    if (event.button !== 0 || maximizedId !== null || orderedCards.length < 2) {
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    const handle = event.currentTarget as HTMLElement;
-    handle.setPointerCapture(event.pointerId);
-    activeCardId = cardId;
-    dragState = { cardId, pointerId: event.pointerId };
-  }
-
-  function moveDragReorder(event: PointerEvent): void {
-    if (!dragState || event.pointerId !== dragState.pointerId) return;
-    const draggingId = dragState.cardId;
-    const pointerX = event.clientX;
-    const currentIdx = cardOrder.indexOf(draggingId);
-    if (currentIdx === -1) return;
-
-    let targetIdx = currentIdx;
-    for (let i = 0; i < cardOrder.length; i++) {
-      const id = cardOrder[i];
-      if (id === draggingId) continue;
-      const el = cardEls.get(id);
-      if (!el) continue;
-      const rect = el.getBoundingClientRect();
-      const midX = rect.left + rect.width / 2;
-      if (i < currentIdx && pointerX < midX) {
-        targetIdx = i;
-        break;
-      }
-      if (i > currentIdx && pointerX > midX) {
-        targetIdx = i;
-      }
-    }
-
-    if (targetIdx !== currentIdx) {
-      const next = [...cardOrder];
-      const [moved] = next.splice(currentIdx, 1);
-      next.splice(targetIdx, 0, moved);
-      cardOrder = next;
-      selectedIds = next;
-      onReorderVersions?.(next);
-    }
-  }
-
-  function endDragReorder(event: PointerEvent): void {
-    if (!dragState || event.pointerId !== dragState.pointerId) return;
-    const handle = event.currentTarget as HTMLElement;
-    if (handle.hasPointerCapture(event.pointerId)) {
-      handle.releasePointerCapture(event.pointerId);
-    }
-    dragState = null;
-  }
-
-  function handleGripKeydown(cardId: number, event: KeyboardEvent): void {
-    if (!event.altKey || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) {
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    const curIdx = cardOrder.indexOf(cardId);
-    const nextIdx =
-      event.key === "ArrowLeft"
-        ? Math.max(0, curIdx - 1)
-        : Math.min(cardOrder.length - 1, curIdx + 1);
-    if (curIdx === -1 || nextIdx === curIdx) return;
-    const next = [...cardOrder];
-    const [moved] = next.splice(curIdx, 1);
-    next.splice(nextIdx, 0, moved);
-    cardOrder = next;
-    selectedIds = next;
-    onReorderVersions?.(next);
-  }
-
-  function startResize(
-    cardId: number,
-    side: "left" | "right",
-    event: PointerEvent,
-  ): void {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const handle = event.currentTarget as HTMLElement;
-    handle.setPointerCapture(event.pointerId);
-    activeCardId = cardId;
-    resizeState = {
-      cardId,
-      side,
-      startX: event.clientX,
-      startWidth: getCardWidth(cardId),
-    };
-  }
-
-  function moveResize(event: PointerEvent): void {
-    if (!resizeState) return;
-    const rawDelta = event.clientX - resizeState.startX;
-    const delta = resizeState.side === "right" ? rawDelta : -rawDelta;
-    const clamped = clampWidth(resizeState.startWidth + delta);
-    if (sameWidth) {
-      sharedWidth = clamped;
-      customWidths = {};
-    } else {
-      customWidths = { ...customWidths, [resizeState.cardId]: clamped };
-    }
-  }
-
-  function endResize(event: PointerEvent): void {
-    if (!resizeState) return;
-    const handle = event.currentTarget as HTMLElement;
-    if (handle.hasPointerCapture(event.pointerId)) {
-      handle.releasePointerCapture(event.pointerId);
-    }
-    resizeState = null;
-    saveWidthPrefs();
-  }
-
-  function handleResizeKeydown(
-    cardId: number,
-    side: "left" | "right",
-    event: KeyboardEvent,
-  ): void {
-    if (event.key === "Enter" || event.key === "Home") {
-      event.preventDefault();
-      event.stopPropagation();
-      resetCardWidth(cardId);
-      return;
-    }
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-    event.preventDefault();
-    event.stopPropagation();
-    const step = event.shiftKey ? 40 : 16;
-    const dir =
-      side === "right"
-        ? event.key === "ArrowRight"
-          ? 1
-          : -1
-        : event.key === "ArrowLeft"
-          ? 1
-          : -1;
-    const next = clampWidth(getCardWidth(cardId) + dir * step);
-    if (sameWidth) {
-      sharedWidth = next;
-      customWidths = {};
-    } else {
-      customWidths = { ...customWidths, [cardId]: next };
-    }
-    saveWidthPrefs();
-  }
-
-  function attachCardBody(versionId: number) {
-    return (node: HTMLDivElement) => {
-      cardBodyEls.set(versionId, node);
-      const onIntent = () => handleCardUserScrollIntent(versionId);
-      node.addEventListener("wheel", onIntent, { passive: true });
-      node.addEventListener("pointerdown", onIntent, { passive: true });
-      node.addEventListener("touchstart", onIntent, { passive: true });
-      return () => {
-        node.removeEventListener("wheel", onIntent);
-        node.removeEventListener("pointerdown", onIntent);
-        node.removeEventListener("touchstart", onIntent);
-        if (cardBodyEls.get(versionId) === node) {
-          cardBodyEls.delete(versionId);
-        }
-      };
-    };
-  }
-
-  function attachCardEl(versionId: number) {
-    return (node: HTMLElement) => {
-      cardEls.set(versionId, node);
-      return () => {
-        if (cardEls.get(versionId) === node) {
-          cardEls.delete(versionId);
-        }
-      };
-    };
-  }
-
-  function releaseSyncSourceSoon(): void {
-    if (syncTimer !== null) clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => {
-      syncSourceId = null;
-      syncTimer = null;
-    }, 60);
-  }
-
-  function handleCardUserScrollIntent(versionId: number): void {
-    if (syncSourceId !== null && syncSourceId !== versionId) {
-      if (syncTimer !== null) {
-        clearTimeout(syncTimer);
-        syncTimer = null;
-      }
-      syncSourceId = null;
-    }
-  }
-
-  function handleCardScroll(versionId: number, event: Event): void {
-    if (!scrollSync) return;
-    if (syncSourceId !== null && syncSourceId !== versionId) return;
-
-    const sourceEl = event.currentTarget as HTMLDivElement;
-    syncSourceId = versionId;
-    const targetTop = sourceEl.scrollTop;
-
-    for (const [otherId, otherEl] of cardBodyEls.entries()) {
-      if (otherId === versionId) continue;
-      if (minimizedIds.includes(otherId)) continue;
-      if (maximizedId !== null && maximizedId !== otherId) continue;
-      const maxTop = Math.max(0, otherEl.scrollHeight - otherEl.clientHeight);
-      const clampedTop = Math.min(targetTop, maxTop);
-      if (Math.abs(otherEl.scrollTop - clampedTop) > 1) {
-        otherEl.scrollTop = clampedTop;
-      }
-    }
-
-    releaseSyncSourceSoon();
+  function handleReorder(nextIds: number[]): void {
+    cardOrder = nextIds;
+    selectedIds = nextIds;
+    onReorderVersions?.(nextIds);
   }
 
   function prefersReducedMotion(): boolean {
@@ -800,7 +491,7 @@
     const nextHunk = loadedHunks[nextPos];
     activeHunkByCard = { ...activeHunkByCard, [card.version.id]: nextHunk };
 
-    const bodyEl = cardBodyEls.get(card.version.id);
+    const bodyEl = stripRef?.getScrollBody(card.version.id) ?? null;
     if (!bodyEl) return;
     const targetEl = bodyEl.querySelector<HTMLElement>(`[data-hunk="${nextHunk}"]`);
     if (!targetEl) return;
@@ -826,14 +517,7 @@
         : Math.min(ids.length - 1, Math.max(0, currentIdx + delta));
     const nextId = ids[nextIdx];
     activeCardId = nextId;
-    const el = cardEls.get(nextId);
-    if (el) {
-      el.scrollIntoView({
-        inline: "nearest",
-        block: "nearest",
-        behavior: prefersReducedMotion() ? "auto" : "smooth",
-      });
-    }
+    stripRef?.focusItem(nextId);
   }
 
   function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
@@ -997,23 +681,14 @@
   }
 
   onMount(() => {
-    loadWidthPrefs();
     document.addEventListener("keydown", handleWindowKeydown, true);
     return () => {
       document.removeEventListener("keydown", handleWindowKeydown, true);
-      if (syncTimer !== null) {
-        clearTimeout(syncTimer);
-        syncTimer = null;
-      }
     };
   });
 </script>
 
-<div
-  class={["compare-root", resizeState !== null && "is-resizing", dragState !== null && "is-dragging"]}
-  role="region"
-  aria-label="Compare versions"
->
+<div class="compare-root" role="region" aria-label="Compare versions">
   <!-- Single 52px top bar: Same width, Scroll sync, change arrows, Back -->
   <header class="compare-topbar" data-tauri-drag-region>
     <div class="topbar-controls">
@@ -1223,276 +898,214 @@
     </aside>
 
     <!-- Full-height horizontally scrolling tiled card strip -->
-    <div class="cards-stage">
-      {#if loading && orderedCards.length === 0}
-        <div class="stage-empty">
-          <p class="stage-empty-text">Loading version comparison…</p>
-        </div>
-      {:else if orderedCards.length === 0}
-        <div class="stage-empty">
-          <p class="stage-empty-text">
-            {#if versions.length === 0}
-              No history saved for this file yet.
-            {:else if versions.length === 1}
-              No earlier version yet. Changes made next will appear here.
-            {:else if selectedIds.length === 1}
-              Select 1 more version from the left rail to compare.
-            {:else}
-              Select {MIN_SELECT} to {MAX_SELECT} versions from the left rail to compare.
-            {/if}
-          </p>
-        </div>
-      {:else}
-        <div
-          class={["cards-row", maximizedId !== null && "cards-row-max"]}
-          bind:this={cardsRowEl}
-        >
-          {#each cardViewItems as view (view.card.version.id)}
-            {#if view.isMinimized && !view.isHiddenByMax}
+    <TiledStrip
+      bind:this={stripRef}
+      items={cardViewItems}
+      getId={(view) => view.card.version.id}
+      storageKey="compare-widths-v1"
+      singleFill={false}
+      {sameWidth}
+      onSameWidthChange={(next) => (sameWidth = next)}
+      activeId={activeCardId}
+      onFocusItem={(id) => (activeCardId = id)}
+      {minimizedIds}
+      onToggleMinimize={toggleMinimise}
+      {maximizedId}
+      {scrollSync}
+      minWidth={MIN_CARD_WIDTH}
+      defaultWidth={DEFAULT_CARD_WIDTH}
+      maxWidth={MAX_DRAG_CARD_WIDTH}
+      emptyText={stageEmptyText}
+      getAccent={(view) => `var(--slot-${view.card.colorSlot})`}
+      getMinimizedLabel={(view) => `Expand v${view.card.version.versionNumber}`}
+      ariaLabel="Version comparison cards"
+      onReorder={handleReorder}
+    >
+      {#snippet minimizedContent({ item: view })}
+        <span
+          class="version-dot"
+          style:background={`var(--slot-${view.card.colorSlot})`}
+          aria-hidden="true"
+        ></span>
+        <span class="minimized-label">v{view.card.version.versionNumber}</span>
+      {/snippet}
+
+      {#snippet header({
+        item: view,
+        isActive,
+        isMaximized,
+        canReorder,
+        startDragReorder,
+        moveDragReorder,
+        endDragReorder,
+        handleGripKeydown,
+      })}
+        <header class={["card-header", isActive && "is-active"]}>
+          <div class="card-toolbar-row">
+            <button
+              type="button"
+              class="icon-btn icon-btn-sm drag-grip"
+              aria-label={`Reorder v${view.card.version.versionNumber} (drag or Alt+Arrow)`}
+              data-tooltip
+              disabled={!canReorder}
+              onpointerdown={startDragReorder}
+              onpointermove={moveDragReorder}
+              onpointerup={endDragReorder}
+              onpointercancel={endDragReorder}
+              onkeydown={handleGripKeydown}
+            >
+              <GripVertical size={14} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              class="icon-btn icon-btn-sm"
+              aria-label={`Previous version for v${view.card.version.versionNumber}`}
+              data-tooltip
+              disabled={loading || view.prevVersionId === null}
+              onclick={() => stepCardVersion(view.card.version.id, -1)}
+            >
+              <ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              class="icon-btn icon-btn-sm"
+              aria-label={`Next version for v${view.card.version.versionNumber}`}
+              data-tooltip
+              disabled={loading || view.nextVersionId === null}
+              onclick={() => stepCardVersion(view.card.version.id, 1)}
+            >
+              <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+
+            <div class="card-title-group">
+              <span
+                class="version-dot"
+                style:background={`var(--slot-${view.card.colorSlot})`}
+                aria-hidden="true"
+              ></span>
+              <span class="card-summary truncate">
+                v{view.card.version.versionNumber} · {formatExactTimestamp(view.card.version.createdAt)} · {view.card.version.source}
+              </span>
+            </div>
+          </div>
+
+          <div class="card-toolbar-sub">
+            <div class="card-stats">
+              {#if view.card.baseVersionId !== null}
+                <span class="version-delta">
+                  <span class="delta-add">+{view.card.addedLines}</span>
+                  <span class="delta-del">-{view.card.removedLines}</span>
+                </span>
+              {:else}
+                <span class="card-base-label">Baseline</span>
+              {/if}
+            </div>
+
+            <div class="card-window-actions">
               <button
                 type="button"
-                class="card-minimized"
-                style:--card-accent={`var(--slot-${view.card.colorSlot})`}
-                aria-label={`Expand v${view.card.version.versionNumber}`}
+                class="btn btn-restore"
+                disabled={loading || (view.card.version.isCurrent && !fileMissing)}
+                aria-label={view.card.version.isCurrent && !fileMissing
+                  ? `v${view.card.version.versionNumber} is already on disk`
+                  : `Restore v${view.card.version.versionNumber}`}
+                data-tooltip
+                onclick={(e) => void openRestoreModal(view.card.version, e)}
+              >
+                <RotateCcw size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>{view.card.version.isCurrent && !fileMissing ? "Current" : "Restore"}</span>
+              </button>
+
+              <button
+                type="button"
+                class="icon-btn icon-btn-sm"
+                aria-label={`Minimise v${view.card.version.versionNumber}`}
                 data-tooltip
                 onclick={() => toggleMinimise(view.card.version.id)}
               >
-                <span
-                  class="version-dot"
-                  style:background={`var(--slot-${view.card.colorSlot})`}
-                  aria-hidden="true"
-                ></span>
-                <span class="minimized-label">v{view.card.version.versionNumber}</span>
+                <Minus size={14} strokeWidth={1.75} aria-hidden="true" />
               </button>
-            {:else}
-              <article
-                class={[
-                  "version-card",
-                  view.isActive && "card-active",
-                  view.isMaximized && "card-maximized",
-                  view.isHiddenByMax && "card-hidden",
-                  view.isDragging && "card-dragging",
-                ]}
-                data-active={view.isActive ? "true" : "false"}
-                style:--card-accent={`var(--slot-${view.card.colorSlot})`}
-                style:width={view.isMaximized ? undefined : `${view.cardWidth}px`}
-                {@attach attachCardEl(view.card.version.id)}
-                onpointerdown={() => (activeCardId = view.card.version.id)}
+
+              <button
+                type="button"
+                class="icon-btn icon-btn-sm"
+                aria-label={isMaximized
+                  ? `Restore v${view.card.version.versionNumber} size`
+                  : `Maximise v${view.card.version.versionNumber}`}
+                data-tooltip
+                onclick={() => toggleMaximise(view.card.version.id)}
               >
-                <header class="card-header">
-                  <div class="card-toolbar-row">
-                    <button
-                      type="button"
-                      class="icon-btn icon-btn-sm drag-grip"
-                      aria-label={`Reorder v${view.card.version.versionNumber} (drag or Alt+Arrow)`}
-                      data-tooltip
-                      disabled={maximizedId !== null || orderedCards.length < 2}
-                      onpointerdown={(e) => startDragReorder(view.card.version.id, e)}
-                      onpointermove={moveDragReorder}
-                      onpointerup={endDragReorder}
-                      onpointercancel={endDragReorder}
-                      onkeydown={(e) => handleGripKeydown(view.card.version.id, e)}
-                    >
-                      <GripVertical size={14} strokeWidth={1.75} aria-hidden="true" />
-                    </button>
-
-                    <button
-                      type="button"
-                      class="icon-btn icon-btn-sm"
-                      aria-label={`Previous version for v${view.card.version.versionNumber}`}
-                      data-tooltip
-                      disabled={loading || view.prevVersionId === null}
-                      onclick={() => stepCardVersion(view.card.version.id, -1)}
-                    >
-                      <ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />
-                    </button>
-
-                    <button
-                      type="button"
-                      class="icon-btn icon-btn-sm"
-                      aria-label={`Next version for v${view.card.version.versionNumber}`}
-                      data-tooltip
-                      disabled={loading || view.nextVersionId === null}
-                      onclick={() => stepCardVersion(view.card.version.id, 1)}
-                    >
-                      <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
-                    </button>
-
-                    <div class="card-title-group">
-                      <span
-                        class="version-dot"
-                        style:background={`var(--slot-${view.card.colorSlot})`}
-                        aria-hidden="true"
-                      ></span>
-                      <span class="card-summary truncate">
-                        v{view.card.version.versionNumber} · {formatExactTimestamp(view.card.version.createdAt)} · {view.card.version.source}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div class="card-toolbar-sub">
-                    <div class="card-stats">
-                      {#if view.card.baseVersionId !== null}
-                        <span class="version-delta">
-                          <span class="delta-add">+{view.card.addedLines}</span>
-                          <span class="delta-del">-{view.card.removedLines}</span>
-                        </span>
-                      {:else}
-                        <span class="card-base-label">Baseline</span>
-                      {/if}
-                    </div>
-
-                    <div class="card-window-actions">
-                      <button
-                        type="button"
-                        class="btn btn-restore"
-                        disabled={loading || (view.card.version.isCurrent && !fileMissing)}
-                        aria-label={view.card.version.isCurrent && !fileMissing
-                          ? `v${view.card.version.versionNumber} is already on disk`
-                          : `Restore v${view.card.version.versionNumber}`}
-                        data-tooltip
-                        onclick={(e) => void openRestoreModal(view.card.version, e)}
-                      >
-                        <RotateCcw size={13} strokeWidth={1.75} aria-hidden="true" />
-                        <span>{view.card.version.isCurrent && !fileMissing ? "Current" : "Restore"}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        class="icon-btn icon-btn-sm"
-                        aria-label={`Minimise v${view.card.version.versionNumber}`}
-                        data-tooltip
-                        onclick={() => toggleMinimise(view.card.version.id)}
-                      >
-                        <Minus size={14} strokeWidth={1.75} aria-hidden="true" />
-                      </button>
-
-                      <button
-                        type="button"
-                        class="icon-btn icon-btn-sm"
-                        aria-label={view.isMaximized
-                          ? `Restore v${view.card.version.versionNumber} size`
-                          : `Maximise v${view.card.version.versionNumber}`}
-                        data-tooltip
-                        onclick={() => toggleMaximise(view.card.version.id)}
-                      >
-                        {#if view.isMaximized}
-                          <Minimize2 size={14} strokeWidth={1.75} aria-hidden="true" />
-                        {:else}
-                          <Maximize2 size={14} strokeWidth={1.75} aria-hidden="true" />
-                        {/if}
-                      </button>
-
-                      <button
-                        type="button"
-                        class="icon-btn icon-btn-sm"
-                        aria-label={`Close v${view.card.version.versionNumber}`}
-                        data-tooltip
-                        onclick={() => closeCard(view.card.version.id)}
-                      >
-                        <X size={14} strokeWidth={1.75} aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
-                </header>
-
-                <div
-                  class="card-body"
-                  {@attach attachCardBody(view.card.version.id)}
-                  onscroll={(e) => handleCardScroll(view.card.version.id, e)}
-                >
-                  {#each view.card.rows as row, rowIdx (`${view.card.version.id}-${view.card.loadedOffset + rowIdx}`)}
-                    <div
-                      class={rowClass(row, view.isActive, view.cardActiveHunk)}
-                      data-hunk={row.hunkIndex !== null ? String(row.hunkIndex) : undefined}
-                    >
-                      <span class="gutter-dot-slot">
-                        {#if getDotColor(row.introducedByVersionId)}
-                          <span
-                            class="gutter-dot"
-                            style:background={getDotColor(row.introducedByVersionId)}
-                            aria-label={getDotLabel(row.introducedByVersionId)}
-                            data-tooltip
-                          ></span>
-                        {/if}
-                      </span>
-                      <span class="diff-lineno">{row.lineNo ?? ""}</span>
-                      <span class="diff-sign">{rowSign(row)}</span>
-                      <span class="diff-text">{#if row.spans.length > 0}{#each row.spans as span}<span class={spanClass(row.kind, span.changed)}>{span.text}</span>{/each}{:else}{row.text}{/if}</span>
-                    </div>
-                  {/each}
-
-                  {#if view.card.hasMore}
-                    <div class="card-load-more">
-                      <span class="load-more-meta">
-                        Showing {view.card.loadedOffset + view.card.rows.length} of {view.card.totalRows} lines
-                      </span>
-                      <button
-                        type="button"
-                        class="btn btn-compact"
-                        disabled={loading}
-                        onclick={() =>
-                          onLoadMore(
-                            view.card.version.id,
-                            view.card.loadedOffset + view.card.rows.length,
-                          )}
-                      >
-                        Load more lines ({view.remainingLines} left)
-                      </button>
-                    </div>
-                  {/if}
-                </div>
-
-                {#if !view.isMaximized}
-                  <div
-                    class={[
-                      "resize-handle resize-handle-left",
-                      resizeState?.cardId === view.card.version.id &&
-                        resizeState.side === "left" &&
-                        "active",
-                    ]}
-                    role="slider"
-                    aria-orientation="vertical"
-                    aria-label={`Resize v${view.card.version.versionNumber} left edge`}
-                    aria-valuenow={view.cardWidth}
-                    aria-valuemin={MIN_CARD_WIDTH}
-                    aria-valuemax={MAX_DRAG_CARD_WIDTH}
-                    tabindex="0"
-                    onpointerdown={(e) => startResize(view.card.version.id, "left", e)}
-                    onpointermove={moveResize}
-                    onpointerup={endResize}
-                    onpointercancel={endResize}
-                    ondblclick={() => resetCardWidth(view.card.version.id)}
-                    onkeydown={(e) => handleResizeKeydown(view.card.version.id, "left", e)}
-                  ></div>
-                  <div
-                    class={[
-                      "resize-handle resize-handle-right",
-                      resizeState?.cardId === view.card.version.id &&
-                        resizeState.side === "right" &&
-                        "active",
-                    ]}
-                    role="slider"
-                    aria-orientation="vertical"
-                    aria-label={`Resize v${view.card.version.versionNumber} right edge`}
-                    aria-valuenow={view.cardWidth}
-                    aria-valuemin={MIN_CARD_WIDTH}
-                    aria-valuemax={MAX_DRAG_CARD_WIDTH}
-                    tabindex="0"
-                    onpointerdown={(e) => startResize(view.card.version.id, "right", e)}
-                    onpointermove={moveResize}
-                    onpointerup={endResize}
-                    onpointercancel={endResize}
-                    ondblclick={() => resetCardWidth(view.card.version.id)}
-                    onkeydown={(e) => handleResizeKeydown(view.card.version.id, "right", e)}
-                  ></div>
+                {#if isMaximized}
+                  <Minimize2 size={14} strokeWidth={1.75} aria-hidden="true" />
+                {:else}
+                  <Maximize2 size={14} strokeWidth={1.75} aria-hidden="true" />
                 {/if}
-              </article>
-            {/if}
+              </button>
+
+              <button
+                type="button"
+                class="icon-btn icon-btn-sm"
+                aria-label={`Close v${view.card.version.versionNumber}`}
+                data-tooltip
+                onclick={() => closeCard(view.card.version.id)}
+              >
+                <X size={14} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </header>
+      {/snippet}
+
+      {#snippet body({ item: view, isActive, attachScrollBody })}
+        <div
+          class="card-body"
+          {@attach attachScrollBody(view.card.version.id)}
+        >
+          {#each view.card.rows as row, rowIdx (`${view.card.version.id}-${view.card.loadedOffset + rowIdx}`)}
+            <div
+              class={rowClass(row, isActive, view.cardActiveHunk)}
+              data-hunk={row.hunkIndex !== null ? String(row.hunkIndex) : undefined}
+            >
+              <span class="gutter-dot-slot">
+                {#if getDotColor(row.introducedByVersionId)}
+                  <span
+                    class="gutter-dot"
+                    style:background={getDotColor(row.introducedByVersionId)}
+                    aria-label={getDotLabel(row.introducedByVersionId)}
+                    data-tooltip
+                  ></span>
+                {/if}
+              </span>
+              <span class="diff-lineno">{row.lineNo ?? ""}</span>
+              <span class="diff-sign">{rowSign(row)}</span>
+              <span class="diff-text">{#if row.spans.length > 0}{#each row.spans as span}<span class={spanClass(row.kind, span.changed)}>{span.text}</span>{/each}{:else}{row.text}{/if}</span>
+            </div>
           {/each}
+
+          {#if view.card.hasMore}
+            <div class="card-load-more">
+              <span class="load-more-meta">
+                Showing {view.card.loadedOffset + view.card.rows.length} of {view.card.totalRows} lines
+              </span>
+              <button
+                type="button"
+                class="btn btn-compact"
+                disabled={loading}
+                onclick={() =>
+                  onLoadMore(
+                    view.card.version.id,
+                    view.card.loadedOffset + view.card.rows.length,
+                  )}
+              >
+                Load more lines ({view.remainingLines} left)
+              </button>
+            </div>
+          {/if}
         </div>
-      {/if}
-    </div>
+      {/snippet}
+    </TiledStrip>
   </div>
 
   <!-- Restore confirm modal -->
@@ -1636,16 +1249,6 @@
     color: var(--text);
     font-family: var(--ui-font);
     font-size: 13px;
-  }
-
-  .compare-root.is-resizing {
-    cursor: col-resize;
-    user-select: none;
-  }
-
-  .compare-root.is-dragging {
-    cursor: grabbing;
-    user-select: none;
   }
 
   :global(html[data-theme="dark"]) .compare-root {
@@ -2152,109 +1755,9 @@
     opacity: 0.9;
   }
 
-  /* Tiled full-height horizontal card strip */
-  .cards-stage {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    overflow-x: auto;
-    overflow-y: hidden;
-    padding: 8px;
-    background: var(--sidebar);
-    -webkit-overflow-scrolling: touch;
-    overscroll-behavior-x: contain;
-  }
-
-  .stage-empty {
-    height: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 8px;
-    background: var(--reader);
-    border: 1px solid var(--line);
-  }
-
-  .stage-empty-text {
-    margin: 0;
-    font-size: 13px;
-    color: var(--muted);
-  }
-
-  .cards-row {
-    display: flex;
-    align-items: stretch;
-    gap: 8px;
-    height: 100%;
-    min-width: min-content;
-  }
-
-  .cards-row-max {
-    min-width: 0;
-    width: 100%;
-  }
-
-  .card-minimized {
-    appearance: none;
-    width: 36px;
-    height: 100%;
-    flex-shrink: 0;
-    padding: 12px 4px;
-    border-radius: 8px;
-    border: 1px solid var(--line);
-    border-top: 3px solid var(--card-accent);
-    background: var(--reader);
-    color: var(--text);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 12px;
-    cursor: pointer;
-    font-family: var(--mono-font);
-    font-size: 12px;
-    font-weight: 600;
-  }
-
-  .card-minimized:hover {
-    background: var(--list);
-  }
-
   .minimized-label {
     writing-mode: vertical-rl;
     transform: rotate(180deg);
-  }
-
-  .version-card {
-    position: relative;
-    min-width: 320px;
-    height: 100%;
-    flex-shrink: 0;
-    display: flex;
-    flex-direction: column;
-    border-radius: 8px;
-    border: 1px solid var(--line);
-    border-top: 3px solid var(--card-accent);
-    background: var(--reader);
-    overflow: hidden;
-  }
-
-  .version-card.card-active {
-    border-color: var(--card-accent);
-  }
-
-  .version-card.card-dragging {
-    opacity: 0.72;
-  }
-
-  .version-card.card-maximized {
-    flex: 1;
-    width: auto;
-    min-width: 0;
-    height: 100%;
-  }
-
-  .version-card.card-hidden {
-    display: none;
   }
 
   .card-header {
@@ -2267,7 +1770,7 @@
     flex-shrink: 0;
   }
 
-  .card-active .card-header {
+  .card-header.is-active {
     background: color-mix(in srgb, var(--card-accent) 11%, var(--list));
   }
 
@@ -2428,54 +1931,6 @@
   .load-more-meta {
     font-size: 12px;
     color: var(--muted);
-  }
-
-  /* Edge resize handles with col-resize cursor and thin highlight */
-  .resize-handle {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    width: 8px;
-    cursor: col-resize;
-    background: transparent;
-    touch-action: none;
-    z-index: 4;
-  }
-
-  .resize-handle-left {
-    left: 0;
-  }
-
-  .resize-handle-right {
-    right: 0;
-  }
-
-  .resize-handle::after {
-    content: "";
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    width: 2px;
-    background: transparent;
-    transition: background-color 120ms ease;
-  }
-
-  .resize-handle-left::after {
-    left: 0;
-  }
-
-  .resize-handle-right::after {
-    right: 0;
-  }
-
-  .resize-handle:hover::after,
-  .resize-handle.active::after,
-  .resize-handle:focus-visible::after {
-    background: var(--accent);
-  }
-
-  .resize-handle:focus-visible {
-    outline: none;
   }
 
   /* Confirm modals (10px radius) */
