@@ -1,0 +1,534 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+
+use ammonia::{Builder, UrlRelative};
+use comrak::nodes::{AstNode, NodeValue};
+use comrak::{Arena, Options, format_html, parse_document};
+use serde::{Deserialize, Serialize};
+
+use crate::CoreError;
+use crate::images::validate_relative_image_path;
+
+/// Files strictly larger than 2 MB open as plain text instead of invoking the Markdown parser.
+pub const MAX_RENDER_BYTES: usize = 2 * 1024 * 1024;
+
+/// Hard read cap for plain-text fallback (4 MB) so enormous files cannot exhaust memory.
+pub const MAX_PLAIN_TEXT_BYTES: u64 = 4 * 1024 * 1024;
+
+const ALLOWED_CODE_CLASSES: &[&str] = &[
+    "language-bash",
+    "language-c",
+    "language-cpp",
+    "language-csharp",
+    "language-css",
+    "language-diff",
+    "language-dockerfile",
+    "language-go",
+    "language-graphql",
+    "language-html",
+    "language-ini",
+    "language-java",
+    "language-javascript",
+    "language-js",
+    "language-json",
+    "language-jsx",
+    "language-kotlin",
+    "language-lua",
+    "language-makefile",
+    "language-markdown",
+    "language-md",
+    "language-mermaid",
+    "language-objc",
+    "language-objectivec",
+    "language-perl",
+    "language-php",
+    "language-plaintext",
+    "language-powershell",
+    "language-py",
+    "language-python",
+    "language-rb",
+    "language-rs",
+    "language-ruby",
+    "language-rust",
+    "language-scala",
+    "language-scss",
+    "language-sh",
+    "language-shell",
+    "language-sql",
+    "language-svelte",
+    "language-swift",
+    "language-text",
+    "language-toml",
+    "language-ts",
+    "language-tsx",
+    "language-txt",
+    "language-typescript",
+    "language-xml",
+    "language-yaml",
+    "language-yml",
+    "language-zig",
+    "language-zsh",
+];
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RenderMode {
+    Markdown,
+    PlainText,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Heading {
+    pub level: u8,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalImageRef {
+    pub id: usize,
+    pub rel_path: String,
+    pub alt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderedMarkdown {
+    pub html: String,
+    pub headings: Vec<Heading>,
+    pub has_code_blocks: bool,
+    pub has_mermaid: bool,
+    pub local_images: Vec<LocalImageRef>,
+    pub blocked_remote_images: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderedDocument {
+    pub file_id: u64,
+    pub file_name: String,
+    pub mode: RenderMode,
+    pub html: String,
+    pub plain_text: String,
+    pub byte_len: u64,
+    pub truncated: bool,
+    pub headings: Vec<Heading>,
+    pub has_code_blocks: bool,
+    pub has_mermaid: bool,
+    pub local_images: Vec<LocalImageRef>,
+    pub blocked_remote_images: usize,
+}
+
+/// Decides between Markdown rendering and plain-text fallback based on `MAX_RENDER_BYTES`.
+pub fn render_document_bytes(
+    file_id: u64,
+    file_name: String,
+    bytes: &[u8],
+    total_byte_len: u64,
+    truncated: bool,
+) -> RenderedDocument {
+    if total_byte_len > (MAX_RENDER_BYTES as u64) || bytes.len() > MAX_RENDER_BYTES {
+        return RenderedDocument {
+            file_id,
+            file_name,
+            mode: RenderMode::PlainText,
+            html: String::new(),
+            plain_text: String::from_utf8_lossy(bytes).into_owned(),
+            byte_len: total_byte_len,
+            truncated,
+            headings: Vec::new(),
+            has_code_blocks: false,
+            has_mermaid: false,
+            local_images: Vec::new(),
+            blocked_remote_images: 0,
+        };
+    }
+
+    let text = String::from_utf8_lossy(bytes);
+    let rendered = render_markdown(&text);
+    RenderedDocument {
+        file_id,
+        file_name,
+        mode: RenderMode::Markdown,
+        html: rendered.html,
+        plain_text: String::new(),
+        byte_len: total_byte_len,
+        truncated: false,
+        headings: rendered.headings,
+        has_code_blocks: rendered.has_code_blocks,
+        has_mermaid: rendered.has_mermaid,
+        local_images: rendered.local_images,
+        blocked_remote_images: rendered.blocked_remote_images,
+    }
+}
+
+/// Parses GFM Markdown with `comrak` (`unsafe = false`), neutralizes unsafe/remote/traversal
+/// images in the AST, and sanitizes all HTML through `ammonia` with a strict allowlist.
+pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
+    let mut options = Options::default();
+    options.extension.strikethrough = true;
+    options.extension.table = true;
+    options.extension.autolink = true;
+    options.extension.tasklist = true;
+    options.extension.footnotes = true;
+    options.render.r#unsafe = false;
+    options.render.escape = false;
+
+    let arena = Arena::new();
+    let root = parse_document(&arena, markdown, &options);
+
+    let nonce = make_render_nonce();
+    let mut headings = Vec::new();
+    let mut has_code_blocks = false;
+    let mut has_mermaid = false;
+    let mut local_images = Vec::new();
+    let mut blocked_remote_images = 0usize;
+    let mut pending_slots: Vec<(String, usize, String)> = Vec::new();
+
+    rewrite_and_inspect_ast(
+        root,
+        &nonce,
+        &mut headings,
+        &mut has_code_blocks,
+        &mut has_mermaid,
+        &mut local_images,
+        &mut blocked_remote_images,
+        &mut pending_slots,
+    );
+
+    let mut raw_html = String::new();
+    // Formatting into an in-memory String cannot fail.
+    let _ = format_html(root, &options, &mut raw_html);
+
+    let mut sanitized = sanitize_html(&raw_html);
+
+    // Replace only fresh unguessable placeholders generated during this render with inert
+    // <span> slots (never <img> tags) containing HTML-escaped alt text and integer IDs.
+    for (token, id, alt) in pending_slots {
+        let slot = format!(
+            "<span class=\"local-image-slot\" data-local-image=\"{id}\">{}</span>",
+            escape_html(&alt)
+        );
+        sanitized = sanitized.replace(&token, &slot);
+    }
+
+    RenderedMarkdown {
+        html: sanitized,
+        headings,
+        has_code_blocks,
+        has_mermaid,
+        local_images,
+        blocked_remote_images,
+    }
+}
+
+/// Sanitizes arbitrary HTML using the app's strict `ammonia` allowlist.
+/// - Disallows `<img>`, `<script>`, `<iframe>`, `<object>`, `<embed>`, `<svg>`, `<style>`, `<form>`.
+/// - Strips script/style/SVG inner content completely via `clean_content_tags`.
+/// - Allows only `http`, `https`, and `mailto` URL schemes on links; denies relative/protocol-relative URLs.
+/// - Forces `rel="noopener noreferrer"` on links.
+/// - Allows only an explicit allowlist of `language-*` classes on `<code>`.
+/// - Forces any `<input>` to be a disabled checkbox (for GFM task lists).
+pub fn sanitize_html(raw_html: &str) -> String {
+    let mut builder = Builder::default();
+
+    let allowed_schemes: HashSet<&str> = ["http", "https", "mailto"].into_iter().collect();
+    let stripped_content_tags: HashSet<&str> = [
+        "script", "style", "iframe", "object", "embed", "svg", "math", "noscript", "template",
+        "textarea", "title",
+    ]
+    .into_iter()
+    .collect();
+
+    builder
+        .rm_tags(&[
+            "img", "form", "button", "select", "option", "video", "audio",
+        ])
+        .clean_content_tags(stripped_content_tags)
+        .url_schemes(allowed_schemes)
+        .url_relative(UrlRelative::Deny)
+        .link_rel(Some("noopener noreferrer"))
+        .add_allowed_classes("code", ALLOWED_CODE_CLASSES)
+        .add_tags(&["input"])
+        .add_tag_attributes("input", &["checked"])
+        .set_tag_attribute_value("input", "type", "checkbox")
+        .set_tag_attribute_value("input", "disabled", "");
+
+    builder.clean(raw_html).to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_and_inspect_ast<'a>(
+    root: &'a AstNode<'a>,
+    nonce: &str,
+    headings: &mut Vec<Heading>,
+    has_code_blocks: &mut bool,
+    has_mermaid: &mut bool,
+    local_images: &mut Vec<LocalImageRef>,
+    blocked_remote_images: &mut usize,
+    pending_slots: &mut Vec<(String, usize, String)>,
+) {
+    let nodes: Vec<&'a AstNode<'a>> = root.descendants().collect();
+    for node in nodes {
+        let mut data = node.data.borrow_mut();
+        match &mut data.value {
+            NodeValue::Heading(heading) => {
+                let level = heading.level;
+                drop(data);
+                let text = collect_plain_text(node);
+                headings.push(Heading { level, text });
+            }
+            NodeValue::CodeBlock(cb) => {
+                let lang = cb
+                    .info
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if lang == "mermaid" {
+                    *has_mermaid = true;
+                } else {
+                    *has_code_blocks = true;
+                }
+            }
+            NodeValue::Image(link) => {
+                let raw_url = link.url.trim().to_string();
+                drop(data);
+
+                let alt = collect_plain_text(node);
+                for child in node.children().collect::<Vec<_>>() {
+                    child.detach();
+                }
+
+                let replacement = if is_remote_url(&raw_url) {
+                    *blocked_remote_images += 1;
+                    if alt.is_empty() {
+                        "[remote image blocked]".to_string()
+                    } else {
+                        format!("[remote image blocked: {alt}]")
+                    }
+                } else if has_url_scheme(&raw_url) {
+                    "[blocked image]".to_string()
+                } else {
+                    match validate_relative_image_path(&raw_url) {
+                        Ok((clean_rel, _mime)) => {
+                            let id = local_images.len();
+                            let rel_path = clean_rel.to_string_lossy().into_owned();
+                            local_images.push(LocalImageRef {
+                                id,
+                                rel_path,
+                                alt: alt.clone(),
+                            });
+                            let token = format!("LOCALIMG_{nonce}_{id}_END");
+                            pending_slots.push((token.clone(), id, alt));
+                            token
+                        }
+                        Err(CoreError::PathOutsideRoot) => {
+                            "[blocked image: path outside project]".to_string()
+                        }
+                        Err(CoreError::UnsupportedImageFormat) => {
+                            "[blocked image: unsupported format]".to_string()
+                        }
+                        Err(_) => "[blocked image]".to_string(),
+                    }
+                };
+
+                node.data.borrow_mut().value = NodeValue::Text(Cow::Owned(replacement));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_plain_text<'a>(node: &'a AstNode<'a>) -> String {
+    let mut out = String::new();
+    for descendant in node.descendants() {
+        if std::ptr::eq(descendant, node) {
+            continue;
+        }
+        match &descendant.data.borrow().value {
+            NodeValue::Text(text) => out.push_str(text),
+            NodeValue::Code(code) => out.push_str(&code.literal),
+            NodeValue::SoftBreak | NodeValue::LineBreak => out.push(' '),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+fn is_remote_url(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("//")
+}
+
+fn has_url_scheme(raw: &str) -> bool {
+    let Some(colon) = raw.find(':') else {
+        return false;
+    };
+    let before_delim = raw
+        .find(['/', '?', '#'])
+        .map(|idx| colon < idx)
+        .unwrap_or(true);
+    before_delim
+        && raw[..colon]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        && colon > 0
+}
+
+fn make_render_nonce() -> String {
+    let a = RandomState::new().hash_one("img-slot-a");
+    let b = RandomState::new().hash_one("img-slot-b");
+    format!("{a:016x}{b:016x}")
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_gfm_features_code_and_mermaid() {
+        let md = r#"# Title
+
+| A | B |
+|---|---|
+| 1 | ~~2~~ |
+
+- [x] Done
+- [ ] Todo
+
+Visit https://example.com or [docs](https://example.com/guide).
+
+```rust
+fn main() {}
+```
+
+```mermaid
+flowchart TD
+    A --> B
+```
+"#;
+        let rendered = render_markdown(md);
+        assert!(rendered.html.contains("<table>"));
+        assert!(rendered.html.contains("<del>2</del>"));
+        assert!(rendered.html.contains("type=\"checkbox\""));
+        assert!(rendered.html.contains("disabled=\"\""));
+        assert!(rendered.html.contains("checked=\"\""));
+        assert!(rendered.html.contains("rel=\"noopener noreferrer\""));
+        assert!(rendered.html.contains("class=\"language-rust\""));
+        assert!(rendered.html.contains("class=\"language-mermaid\""));
+        assert!(rendered.has_code_blocks);
+        assert!(rendered.has_mermaid);
+        assert_eq!(rendered.headings.len(), 1);
+        assert_eq!(rendered.headings[0].text, "Title");
+    }
+
+    #[test]
+    fn ammonia_alone_neutralizes_raw_html_vectors() {
+        let hostile = r#"
+<script>alert(1)</script>
+<img src="x" onerror="alert(1)">
+<iframe src="https://example.com"></iframe>
+<svg onload="alert(1)"><script>alert(1)</script></svg>
+<object data="https://example.com/evil.swf"></object>
+<embed src="https://example.com/evil.swf">
+<style>body{display:none}</style>
+<form action="https://evil.example"><input type="text" name="pw"></form>
+<a href="javascript:alert(1)">js</a>
+<a href="JaVaScRiPt:alert(1)">mixed</a>
+<a href="&#106;avascript:alert(1)">entity</a>
+<a href="vbscript:msgbox(1)">vb</a>
+<a href="data:text/html,<script>alert(1)</script>">data</a>
+<a href="file:///etc/passwd">file</a>
+<a href="//evil.example/path">proto-rel</a>
+<a href="https://example.com" onclick="alert(1)">onclick</a>
+<img src="https://example.com/tracker.png">
+<code class="language-rust evil-class">x</code>
+"#;
+        let clean = sanitize_html(hostile);
+        let lower = clean.to_ascii_lowercase();
+        for forbidden in [
+            "<script",
+            "<img",
+            "<iframe",
+            "<svg",
+            "<object",
+            "<embed",
+            "<style",
+            "<form",
+            "onerror=",
+            "onload=",
+            "onclick=",
+            "javascript:",
+            "vbscript:",
+            "data:text/html",
+            "file://",
+            "href=\"//",
+            "alert(1)",
+            "type=\"text\"",
+            "name=\"pw\"",
+            "evil-class",
+            "tracker.png",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "found forbidden fragment {forbidden:?} in sanitized HTML:\n{clean}"
+            );
+        }
+        assert!(clean.contains("href=\"https://example.com\""));
+        assert!(clean.contains("rel=\"noopener noreferrer\""));
+        assert!(clean.contains("class=\"language-rust\""));
+    }
+
+    #[test]
+    fn files_over_2mb_open_as_plain_text() {
+        let big = "# heading\n".repeat((MAX_RENDER_BYTES / 10) + 1);
+        assert!(big.len() > MAX_RENDER_BYTES);
+        let doc = render_document_bytes(
+            7,
+            "large.md".to_string(),
+            big.as_bytes(),
+            big.len() as u64,
+            false,
+        );
+        assert_eq!(doc.mode, RenderMode::PlainText);
+        assert!(doc.html.is_empty());
+        assert_eq!(doc.plain_text.len(), big.len());
+        assert!(!doc.has_code_blocks);
+        assert!(!doc.has_mermaid);
+    }
+
+    #[test]
+    fn local_image_slot_replaces_only_generated_tokens_and_escapes_alt() {
+        let md = "![a <b> < c \"quoted\"](./images/ok.png)";
+        let rendered = render_markdown(md);
+        assert_eq!(rendered.local_images.len(), 1);
+        assert_eq!(rendered.local_images[0].rel_path, "images/ok.png");
+        assert!(rendered.html.contains("data-local-image=\"0\""));
+        assert!(!rendered.html.contains("<b>"));
+        assert!(
+            rendered.html.contains("&lt; c &quot;quoted&quot;</span>"),
+            "unexpected alt html: {}",
+            rendered.html
+        );
+        assert!(!rendered.html.contains("<img"));
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "md-core"
+version = "0.1.0"
+edition = "2024"
+description = "Core Markdown parsing, sanitization, and file safety logic"
+
+[lib]
+name = "md_core"
+
+[dependencies]
+ammonia = "4.2"
+base64 = "0.23"
+comrak = { version = "1.4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+url = "2.5"
+
+[dev-dependencies]
+tempfile = "3"
