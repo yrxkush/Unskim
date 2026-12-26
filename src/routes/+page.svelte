@@ -2,6 +2,20 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
+  import ALargeSmall from "@lucide/svelte/icons/a-large-small";
+  import Bell from "@lucide/svelte/icons/bell";
+  import BellOff from "@lucide/svelte/icons/bell-off";
+  import Files from "@lucide/svelte/icons/files";
+  import Folder from "@lucide/svelte/icons/folder";
+  import FolderPlus from "@lucide/svelte/icons/folder-plus";
+  import Inbox from "@lucide/svelte/icons/inbox";
+  import Mail from "@lucide/svelte/icons/mail";
+  import Minus from "@lucide/svelte/icons/minus";
+  import PanelLeft from "@lucide/svelte/icons/panel-left";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Settings from "@lucide/svelte/icons/settings";
+  import SquarePen from "@lucide/svelte/icons/square-pen";
+  import X from "@lucide/svelte/icons/x";
   import VirtualList from "$lib/VirtualList.svelte";
   import type {
     AppSettings,
@@ -14,37 +28,67 @@
     RenderedDocument,
   } from "$lib/types";
 
+  type ViewMode = "inbox" | "all" | number;
+  type ThemePref = "system" | "light" | "dark";
+  type SidebarMaterial = "solid" | "translucent";
+  type DocFont = "serif" | "sans";
+  type LineWidth = 60 | 72 | 84;
+
   const MIN_FONT_SIZE = 13;
   const MAX_FONT_SIZE = 24;
   const DEFAULT_FONT_SIZE = 17;
-  const MIN_SIDEBAR_WIDTH = 200;
-  const MAX_SIDEBAR_WIDTH = 420;
-  const DEFAULT_SIDEBAR_WIDTH = 256;
-  const NARROW_BREAKPOINT = 760;
+  const MIN_SIDEBAR_WIDTH = 160;
+  const MAX_SIDEBAR_WIDTH = 280;
+  const DEFAULT_SIDEBAR_WIDTH = 200;
+  const MIN_LIST_WIDTH = 240;
+  const MAX_LIST_WIDTH = 400;
+  const DEFAULT_LIST_WIDTH = 280;
+  const NARROW_BREAKPOINT = 900;
+  const UI_PREFS_KEY = "ui-prefs-v1";
   const SAFE_DATA_URI = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
   const ALLOWED_LINK_SCHEME = /^(https?:\/\/|mailto:)/i;
 
+  const EDITORS = [
+    { id: "default", label: "Default" },
+    { id: "code", label: "VS Code" },
+    { id: "cursor", label: "Cursor" },
+    { id: "zed", label: "Zed" },
+    { id: "subl", label: "Sublime" },
+  ] as const;
+
   let projects = $state<ProjectSummary[]>([]);
   let inboxFiles = $state<FileRow[]>([]);
+  let allFiles = $state<FileRow[]>([]);
   let projectFiles = $state<FileRow[]>([]);
-  let viewMode = $state<"inbox" | number>("inbox");
+  let viewMode = $state<ViewMode>("inbox");
   let selectedIndex = $state(0);
 
   let doc = $state<RenderedDocument | null>(null);
   let activeIndexedFileId = $state<number | null>(null);
+  let activeFileMeta = $state<{ projectName: string; relPath: string } | null>(
+    null,
+  );
   let errorMsg = $state<string | null>(null);
   let fileMissing = $state(false);
   let loading = $state(false);
   let dragActive = $state(false);
-  let devMode = $state(false);
   let hasClaudePlans = $state(false);
 
+  // Persisted UI preferences
   let sidebarWidth = $state(DEFAULT_SIDEBAR_WIDTH);
+  let listWidth = $state(DEFAULT_LIST_WIDTH);
   let sidebarOpen = $state(true);
   let isNarrow = $state(false);
+  let theme = $state<ThemePref>("system");
+  let sidebarMaterial = $state<SidebarMaterial>("solid");
+  let docFont = $state<DocFont>("serif");
+  let lineWidth = $state<LineWidth>(72);
   let fontSize = $state(DEFAULT_FONT_SIZE);
   let editorCommand = $state("default");
-  let isResizing = $state(false);
+
+  let settingsOpen = $state(false);
+  let textPopoverOpen = $state(false);
+  let resizingCol = $state<"sidebar" | "list" | null>(null);
 
   let pendingUrl = $state<string | null>(null);
   let linkError = $state<string | null>(null);
@@ -55,7 +99,13 @@
 
   let renderToken = 0;
 
-  let visibleFiles = $derived(viewMode === "inbox" ? inboxFiles : projectFiles);
+  let visibleFiles = $derived(
+    viewMode === "inbox"
+      ? inboxFiles
+      : viewMode === "all"
+        ? allFiles
+        : projectFiles,
+  );
   let totalInboxCount = $derived(inboxFiles.length);
   let claudePlansAdded = $derived(
     projects.some((p) => p.name.toLowerCase() === "plans"),
@@ -65,11 +115,35 @@
       ? (projects.find((p) => p.id === viewMode) ?? null)
       : null,
   );
-  let effectiveSidebarVisible = $derived(sidebarOpen);
+  let listHeaderTitle = $derived(
+    viewMode === "inbox"
+      ? "Inbox"
+      : viewMode === "all"
+        ? "All files"
+        : (activeProject?.name ?? "Files"),
+  );
+  let readerPathText = $derived(
+    activeFileMeta
+      ? `${activeFileMeta.projectName} / ${activeFileMeta.relPath}`
+      : "",
+  );
+  let docFontStack = $derived(
+    docFont === "serif"
+      ? "Charter, ui-serif, Georgia, serif"
+      : '-apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif',
+  );
+
+  $effect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.theme = theme;
+    }
+  });
 
   onMount(() => {
+    loadUiPrefs();
+
     const syncViewport = () => {
-      const nowNarrow = window.innerWidth <= NARROW_BREAKPOINT;
+      const nowNarrow = window.innerWidth < NARROW_BREAKPOINT;
       if (nowNarrow && !isNarrow) {
         sidebarOpen = false;
       } else if (!nowNarrow && isNarrow) {
@@ -77,7 +151,7 @@
       }
       isNarrow = nowNarrow;
     };
-    isNarrow = window.innerWidth <= NARROW_BREAKPOINT;
+    isNarrow = window.innerWidth < NARROW_BREAKPOINT;
     if (isNarrow) sidebarOpen = false;
     window.addEventListener("resize", syncViewport);
 
@@ -86,15 +160,12 @@
 
     void (async () => {
       try {
-        const [isDev, hasPlans, saved] = await Promise.all([
-          invoke<boolean>("is_dev_mode"),
+        const [hasPlans, saved] = await Promise.all([
           invoke<boolean>("has_claude_plans_folder"),
           invoke<AppSettings>("get_settings"),
         ]);
         if (disposed) return;
-        devMode = isDev;
         hasClaudePlans = hasPlans;
-        sidebarWidth = clampSidebarWidth(saved.sidebarWidth);
         fontSize = clampFontSize(saved.fontSize);
         editorCommand = saved.editorCommand;
       } catch {
@@ -149,42 +220,139 @@
     };
   });
 
+  function loadUiPrefs(): void {
+    try {
+      const raw = localStorage.getItem(UI_PREFS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Partial<{
+        theme: ThemePref;
+        sidebarMaterial: SidebarMaterial;
+        docFont: DocFont;
+        lineWidth: LineWidth;
+        sidebarWidth: number;
+        listWidth: number;
+      }>;
+      if (
+        parsed.theme === "system" ||
+        parsed.theme === "light" ||
+        parsed.theme === "dark"
+      ) {
+        theme = parsed.theme;
+      }
+      if (
+        parsed.sidebarMaterial === "solid" ||
+        parsed.sidebarMaterial === "translucent"
+      ) {
+        sidebarMaterial = parsed.sidebarMaterial;
+      }
+      if (parsed.docFont === "serif" || parsed.docFont === "sans") {
+        docFont = parsed.docFont;
+      }
+      if (
+        parsed.lineWidth === 60 ||
+        parsed.lineWidth === 72 ||
+        parsed.lineWidth === 84
+      ) {
+        lineWidth = parsed.lineWidth;
+      }
+      if (typeof parsed.sidebarWidth === "number") {
+        sidebarWidth = clampSidebarWidth(parsed.sidebarWidth);
+      }
+      if (typeof parsed.listWidth === "number") {
+        listWidth = clampListWidth(parsed.listWidth);
+      }
+    } catch {
+      // Ignore corrupt local UI prefs and keep defaults.
+    }
+  }
+
+  function saveUiPrefs(): void {
+    try {
+      localStorage.setItem(
+        UI_PREFS_KEY,
+        JSON.stringify({
+          theme,
+          sidebarMaterial,
+          docFont,
+          lineWidth,
+          sidebarWidth,
+          listWidth,
+        }),
+      );
+    } catch {
+      // Ignore storage quota errors.
+    }
+  }
+
   function clampFontSize(size: number): number {
     return Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, size));
   }
 
   function clampSidebarWidth(width: number): number {
-    return Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, Math.round(width)));
+    return Math.min(
+      MAX_SIDEBAR_WIDTH,
+      Math.max(MIN_SIDEBAR_WIDTH, Math.round(width)),
+    );
   }
 
-  async function persistSettings(): Promise<void> {
+  function clampListWidth(width: number): number {
+    return Math.min(MAX_LIST_WIDTH, Math.max(MIN_LIST_WIDTH, Math.round(width)));
+  }
+
+  async function persistCoreSettings(): Promise<void> {
     try {
       await invoke("update_settings", {
         settings: {
-          sidebarWidth,
+          sidebarWidth: Math.max(200, Math.min(420, sidebarWidth)),
           fontSize,
           editorCommand,
         },
       });
     } catch {
-      // Avoid noisy errors for background preference writes.
+      // Keep UI responsive on background preference saves.
     }
   }
 
   function setFontSize(next: number): void {
     fontSize = clampFontSize(next);
-    void persistSettings();
+    void persistCoreSettings();
   }
 
   function setEditor(next: string): void {
     editorCommand = next;
-    void persistSettings();
+    void persistCoreSettings();
   }
 
-  function formatBytes(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  function setTheme(next: ThemePref): void {
+    theme = next;
+    saveUiPrefs();
+    if (doc?.hasMermaid && docArticleEl) {
+      void applyDocument(doc, true);
+    }
+  }
+
+  function setSidebarMaterial(next: SidebarMaterial): void {
+    sidebarMaterial = next;
+    saveUiPrefs();
+  }
+
+  function setDocFont(next: DocFont): void {
+    docFont = next;
+    saveUiPrefs();
+  }
+
+  function setLineWidth(next: LineWidth): void {
+    lineWidth = next;
+    saveUiPrefs();
+  }
+
+  async function loadAllFiles(projectList: ProjectSummary[]): Promise<FileRow[]> {
+    const groups = await Promise.all(
+      projectList.map((p) =>
+        invoke<FileRow[]>("list_project_files", { projectId: p.id }),
+      ),
+    );
+    return groups.flat().sort((a, b) => b.modifiedAt - a.modifiedAt || b.id - a.id);
   }
 
   async function refreshLists(): Promise<void> {
@@ -196,7 +364,9 @@
       projects = nextProjects;
       inboxFiles = nextInbox;
 
-      if (typeof viewMode === "number") {
+      if (viewMode === "all") {
+        allFiles = await loadAllFiles(nextProjects);
+      } else if (typeof viewMode === "number") {
         if (!nextProjects.some((p) => p.id === viewMode)) {
           viewMode = "inbox";
           projectFiles = [];
@@ -215,17 +385,19 @@
     }
   }
 
-  async function switchView(next: "inbox" | number): Promise<void> {
+  async function switchView(next: ViewMode): Promise<void> {
     viewMode = next;
     selectedIndex = 0;
-    if (typeof next === "number") {
-      try {
+    try {
+      if (next === "all") {
+        allFiles = await loadAllFiles(projects);
+      } else if (typeof next === "number") {
         projectFiles = await invoke<FileRow[]>("list_project_files", {
           projectId: next,
         });
-      } catch (err) {
-        errorMsg = String(err);
       }
+    } catch (err) {
+      errorMsg = String(err);
     }
   }
 
@@ -270,17 +442,6 @@
         viewMode = "inbox";
         projectFiles = [];
       }
-      await refreshLists();
-    } catch (err) {
-      errorMsg = String(err);
-    }
-  }
-
-  async function markAllRead(): Promise<void> {
-    try {
-      await invoke("mark_all_read", {
-        projectId: typeof viewMode === "number" ? viewMode : null,
-      });
       await refreshLists();
     } catch (err) {
       errorMsg = String(err);
@@ -350,7 +511,7 @@
             if (!isStale()) highlightCodeBlocks(container);
           })
           .catch(() => {
-            // Keep code blocks readable in plain monospace.
+            // Keep plain monospace code readable.
           }),
       );
     }
@@ -359,7 +520,9 @@
       tasks.push(
         import("$lib/mermaid")
           .then(({ renderMermaidBlocks }) =>
-            !isStale() ? renderMermaidBlocks(container, isStale) : undefined,
+            !isStale()
+              ? renderMermaidBlocks(container, isStale, theme)
+              : undefined,
           )
           .catch(() => {
             // Keep escaped diagram source readable.
@@ -427,6 +590,7 @@
 
   async function openIndexedFile(fileId: number, index?: number): Promise<void> {
     if (typeof index === "number") selectedIndex = index;
+    const row = visibleFiles.find((f) => f.id === fileId) ?? null;
     loading = true;
     errorMsg = null;
     try {
@@ -434,8 +598,10 @@
         fileId,
       });
       activeIndexedFileId = result.indexedFileId;
+      activeFileMeta = row
+        ? { projectName: row.projectName, relPath: row.relPath }
+        : null;
       await applyDocument(result.document, false);
-      if (isNarrow) sidebarOpen = false;
       await refreshLists();
     } catch (err) {
       errorMsg = String(err);
@@ -450,8 +616,8 @@
     try {
       const next = await invoke<RenderedDocument>("get_document", { fileId });
       activeIndexedFileId = null;
+      activeFileMeta = null;
       await applyDocument(next, false);
-      if (isNarrow) sidebarOpen = false;
     } catch (err) {
       errorMsg = String(err);
     } finally {
@@ -487,25 +653,9 @@
       );
       if (picked) {
         activeIndexedFileId = null;
+        activeFileMeta = null;
         await applyDocument(picked, false);
-        if (isNarrow) sidebarOpen = false;
       }
-    } catch (err) {
-      errorMsg = String(err);
-    } finally {
-      loading = false;
-    }
-  }
-
-  async function openEvilFixture(): Promise<void> {
-    if (loading) return;
-    loading = true;
-    errorMsg = null;
-    try {
-      const fixture = await invoke<RenderedDocument>("open_security_fixture");
-      activeIndexedFileId = null;
-      await applyDocument(fixture, false);
-      if (isNarrow) sidebarOpen = false;
     } catch (err) {
       errorMsg = String(err);
     } finally {
@@ -550,35 +700,49 @@
     }
   }
 
-  function startSidebarResize(event: PointerEvent): void {
+  function startResize(
+    which: "sidebar" | "list",
+    event: PointerEvent,
+  ): void {
     event.preventDefault();
     const startX = event.clientX;
-    const startWidth = sidebarWidth;
-    isResizing = true;
+    const startWidth = which === "sidebar" ? sidebarWidth : listWidth;
+    resizingCol = which;
 
     const onMove = (moveEvent: PointerEvent) => {
-      sidebarWidth = clampSidebarWidth(startWidth + (moveEvent.clientX - startX));
+      const next = startWidth + (moveEvent.clientX - startX);
+      if (which === "sidebar") {
+        sidebarWidth = clampSidebarWidth(next);
+      } else {
+        listWidth = clampListWidth(next);
+      }
     };
     const onUp = () => {
-      isResizing = false;
+      resizingCol = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      void persistSettings();
+      saveUiPrefs();
+      if (which === "sidebar") void persistCoreSettings();
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
   }
 
-  function handleSplitterKeydown(event: KeyboardEvent): void {
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      sidebarWidth = clampSidebarWidth(sidebarWidth - 16);
-      void persistSettings();
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      sidebarWidth = clampSidebarWidth(sidebarWidth + 16);
-      void persistSettings();
+  function handleSplitterKeydown(
+    which: "sidebar" | "list",
+    event: KeyboardEvent,
+  ): void {
+    const delta =
+      event.key === "ArrowLeft" ? -16 : event.key === "ArrowRight" ? 16 : 0;
+    if (delta === 0) return;
+    event.preventDefault();
+    if (which === "sidebar") {
+      sidebarWidth = clampSidebarWidth(sidebarWidth + delta);
+      void persistCoreSettings();
+    } else {
+      listWidth = clampListWidth(listWidth + delta);
     }
+    saveUiPrefs();
   }
 
   function isEditableTarget(target: EventTarget | null): boolean {
@@ -599,15 +763,26 @@
         closeLinkModal();
         return;
       }
-      if (isNarrow && sidebarOpen) {
+      if (textPopoverOpen) {
         event.preventDefault();
-        sidebarOpen = false;
+        textPopoverOpen = false;
+        return;
+      }
+      if (settingsOpen) {
+        event.preventDefault();
+        settingsOpen = false;
         return;
       }
     }
 
     if (event.metaKey || event.ctrlKey) {
       const key = event.key;
+      if (key === ",") {
+        event.preventDefault();
+        textPopoverOpen = false;
+        settingsOpen = !settingsOpen;
+        return;
+      }
       if (key === "=" || key === "+") {
         event.preventDefault();
         setFontSize(fontSize + 1);
@@ -641,7 +816,7 @@
       return;
     }
 
-    if (pendingUrl !== null || isEditableTarget(event.target)) {
+    if (settingsOpen || pendingUrl !== null || isEditableTarget(event.target)) {
       return;
     }
 
@@ -679,332 +854,325 @@
   }
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
+<svelte:window
+  onkeydown={handleKeydown}
+  onclick={(e) => {
+    if (
+      textPopoverOpen &&
+      !(e.target as HTMLElement | null)?.closest(".text-menu-wrap")
+    ) {
+      textPopoverOpen = false;
+    }
+  }}
+/>
 
-<div class={["app-frame", { resizing: isResizing, narrow: isNarrow }]}>
-  {#if effectiveSidebarVisible}
+<div class={["workspace", { resizing: resizingCol !== null }]}>
+  {#if sidebarOpen}
     <aside
-      class={["sidebar", "glass-card", { "sidebar-drawer": isNarrow }]}
-      style:width={isNarrow ? "min(290px, calc(100vw - 24px))" : `${sidebarWidth}px`}
-      aria-label="Inbox and projects"
+      class={["col-sidebar", { translucent: sidebarMaterial === "translucent" }]}
+      style:width={`${sidebarWidth}px`}
+      aria-label="Sidebar"
     >
-      <div class="sidebar-top-drag" data-tauri-drag-region>
-        <span class="brand-title" data-tauri-drag-region>Unskim</span>
-        {#if isNarrow}
-          <button
-            type="button"
-            class="icon-btn"
-            onclick={() => (sidebarOpen = false)}
-            aria-label="Close sidebar"
-          >
-            &times;
-          </button>
-        {/if}
-      </div>
-
-      <nav class="nav-section" aria-label="Views">
+      <div class="top-row sidebar-top" data-tauri-drag-region>
         <button
           type="button"
-          class={["nav-item", { active: viewMode === "inbox" }]}
+          class="icon-btn"
+          onclick={() => (sidebarOpen = false)}
+          aria-label="Hide sidebar"
+          title="Hide sidebar (⌘\)"
+        >
+          <PanelLeft size={16} strokeWidth={1.75} />
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="Views">
+        <button
+          type="button"
+          class={["sidebar-row", { selected: viewMode === "inbox" }]}
           onclick={() => switchView("inbox")}
         >
-          <span>Inbox</span>
+          <span class="sidebar-row-label">
+            <Inbox size={16} strokeWidth={1.75} />
+            <span>Inbox</span>
+          </span>
           {#if totalInboxCount > 0}
-            <span class="nav-count">{totalInboxCount}</span>
+            <span class="row-count">{totalInboxCount}</span>
           {/if}
+        </button>
+
+        <button
+          type="button"
+          class={["sidebar-row", { selected: viewMode === "all" }]}
+          onclick={() => switchView("all")}
+        >
+          <span class="sidebar-row-label">
+            <Files size={16} strokeWidth={1.75} />
+            <span>All files</span>
+          </span>
         </button>
 
         {#if projects.length > 0}
           <div class="section-label">Projects</div>
-          <div class="projects-list">
+          <div class="projects-group">
             {#each projects as project (project.id)}
-              <div class={["project-row", { muted: project.muted }]}>
-                <button
-                  type="button"
-                  class={[
-                    "nav-item",
-                    "project-select",
-                    { active: viewMode === project.id },
-                  ]}
-                  onclick={() => switchView(project.id)}
-                  title={project.name}
-                >
-                  <span class="project-name">{project.name}</span>
-                  {#if project.muted}
-                    <span class="muted-tag">Muted</span>
-                  {:else if project.unreadCount + project.changedCount > 0}
-                    <span class="nav-count">
-                      {project.unreadCount + project.changedCount}
-                    </span>
-                  {/if}
-                </button>
-                <div class="project-actions">
-                  <button
-                    type="button"
-                    class="icon-btn"
-                    onclick={() => toggleMute(project)}
-                    aria-label={project.muted
-                      ? `Unmute ${project.name}`
-                      : `Mute ${project.name}`}
-                    title={project.muted ? "Unmute folder" : "Mute folder"}
-                  >
-                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      {#if project.muted}
-                        <path d="M2 2l12 12" />
-                        <path d="M6 3.2A4 4 0 0 1 12 7c0 1.4.4 2.6.9 3.4" />
-                        <path d="M4.2 5.4A4 4 0 0 0 4 7c0 2.5-1 4-1.5 4.5h8.3" />
-                      {:else}
-                        <path d="M8 2a4 4 0 0 0-4 4c0 3-1 4.5-1.5 5h11c-.5-.5-1.5-2-1.5-5a4 4 0 0 0-4-4Z" />
-                        <path d="M6.5 13a1.5 1.5 0 0 0 3 0" />
-                      {/if}
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-btn icon-btn-danger"
-                    onclick={() => removeProject(project)}
-                    aria-label={`Remove ${project.name} from inbox`}
-                    title="Remove from inbox (files stay on disk)"
-                  >
-                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-                      <path d="M4 4l8 8M12 4l-8 8" />
-                    </svg>
-                  </button>
-                </div>
-              </div>
+              <button
+                type="button"
+                class={[
+                  "sidebar-row",
+                  { selected: viewMode === project.id, muted: project.muted },
+                ]}
+                onclick={() => switchView(project.id)}
+                title={project.name}
+              >
+                <span class="sidebar-row-label">
+                  <Folder size={16} strokeWidth={1.75} />
+                  <span class="truncate">{project.name}</span>
+                </span>
+                {#if !project.muted && project.unreadCount + project.changedCount > 0}
+                  <span class="row-count">
+                    {project.unreadCount + project.changedCount}
+                  </span>
+                {/if}
+              </button>
             {/each}
           </div>
         {/if}
       </nav>
 
-      {#if projects.length > 0}
-        <div class="list-header">
-          <span class="section-label-inline">
-            {viewMode === "inbox" ? "Needs reading" : (activeProject?.name ?? "Files")}
+      <div class="sidebar-footer">
+        <button
+          type="button"
+          class="sidebar-row footer-add"
+          onclick={addFolder}
+          title="Add a project folder"
+        >
+          <span class="sidebar-row-label">
+            <FolderPlus size={16} strokeWidth={1.75} />
+            <span>Add folder</span>
           </span>
-          {#if totalInboxCount > 0 || (activeProject && activeProject.unreadCount + activeProject.changedCount > 0)}
-            <button type="button" class="link-btn" onclick={markAllRead}>
-              Mark all read
-            </button>
-          {/if}
-        </div>
-
-        {#if visibleFiles.length === 0}
-          <div class="sidebar-empty">
-            <p class="sidebar-empty-text">
-              {viewMode === "inbox" ? "Nothing new" : "No Markdown files found"}
-            </p>
-            <p class="sidebar-empty-hint">
-              {viewMode === "inbox"
-                ? "New or changed files appear here."
-                : "Try adding another folder."}
-            </p>
-          </div>
-        {:else}
-          <VirtualList
-            items={visibleFiles}
-            {selectedIndex}
-            activeFileId={activeIndexedFileId}
-            showProjectName={viewMode === "inbox"}
-            onSelect={(idx) => (selectedIndex = idx)}
-            onOpen={(fid, idx) => void openIndexedFile(fid, idx)}
-          />
-        {/if}
-
-        <div class="sidebar-footer">
-          <button type="button" class="pill-btn footer-btn" onclick={addFolder}>
-            Add folder
-          </button>
-          {#if hasClaudePlans && !claudePlansAdded}
-            <button
-              type="button"
-              class="pill-btn footer-btn"
-              onclick={addClaudePlans}
-              title="Watch ~/.claude/plans"
-            >
-              Claude plans
-            </button>
-          {/if}
-        </div>
-      {:else}
-        <div class="sidebar-quiet-hint">
-          <p class="sidebar-empty-hint">
-            Watched folders stay read-only. Nothing is moved or edited.
-          </p>
-        </div>
-      {/if}
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => {
+            textPopoverOpen = false;
+            settingsOpen = true;
+          }}
+          aria-label="Settings"
+          title="Settings (⌘,)"
+        >
+          <Settings size={16} strokeWidth={1.75} />
+        </button>
+      </div>
     </aside>
 
-    {#if isNarrow}
-      <button
-        type="button"
-        class="drawer-scrim"
-        aria-label="Close sidebar"
-        onclick={() => (sidebarOpen = false)}
-      ></button>
-    {:else}
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-      <div
-        class="splitter"
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize sidebar"
-        aria-valuemin={MIN_SIDEBAR_WIDTH}
-        aria-valuemax={MAX_SIDEBAR_WIDTH}
-        aria-valuenow={sidebarWidth}
-        tabindex="0"
-        onpointerdown={startSidebarResize}
-        onkeydown={handleSplitterKeydown}
-      ></div>
-    {/if}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="divider"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize sidebar"
+      aria-valuemin={MIN_SIDEBAR_WIDTH}
+      aria-valuemax={MAX_SIDEBAR_WIDTH}
+      aria-valuenow={sidebarWidth}
+      tabindex="0"
+      onpointerdown={(e) => startResize("sidebar", e)}
+      onkeydown={(e) => handleSplitterKeydown("sidebar", e)}
+    ></div>
   {/if}
 
-  <div class="main-column">
-    <header class="toolbar-shell" data-tauri-drag-region>
-      <div
-        class={[
-          "floating-toolbar",
-          "glass-pill",
-          { "with-traffic-lights": !effectiveSidebarVisible },
-        ]}
-        data-tauri-drag-region
-      >
-        <div class="toolbar-left" data-tauri-drag-region>
-          <button
-            type="button"
-            class="pill-btn pill-icon"
-            onclick={() => (sidebarOpen = !sidebarOpen)}
-            aria-label={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
-            aria-expanded={sidebarOpen}
-            title="Toggle sidebar (Cmd+\)"
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="2" y="2.5" width="12" height="11" rx="2" />
-              <line x1="6" y1="2.5" x2="6" y2="13.5" />
-            </svg>
-          </button>
+  <section
+    class="col-list"
+    style:width={`${listWidth}px`}
+    aria-label="File list"
+  >
+    <div
+      class={["top-row", "list-top", { "traffic-inset": !sidebarOpen }]}
+      data-tauri-drag-region
+    >
+      {#if !sidebarOpen}
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => (sidebarOpen = true)}
+          aria-label="Show sidebar"
+          title="Show sidebar (⌘\)"
+        >
+          <PanelLeft size={16} strokeWidth={1.75} />
+        </button>
+      {/if}
+      <span class="top-title" data-tauri-drag-region>{listHeaderTitle}</span>
+      {#if visibleFiles.length > 0}
+        <span class="top-count" data-tauri-drag-region>
+          {visibleFiles.length}
+        </span>
+      {/if}
+    </div>
 
-          <span class="doc-title" data-tauri-drag-region>
-            {doc
-              ? doc.fileName
-              : viewMode === "inbox"
-                ? "Inbox"
-                : (activeProject?.name ?? "Files")}
+    {#if projects.length === 0}
+      <div class="list-empty">
+        <span class="muted-text">No folders</span>
+      </div>
+    {:else if visibleFiles.length === 0}
+      <div class="list-empty">
+        <span class="muted-text">
+          {viewMode === "inbox" ? "Nothing new" : "No Markdown files"}
+        </span>
+      </div>
+    {:else}
+      <VirtualList
+        items={visibleFiles}
+        {selectedIndex}
+        activeFileId={activeIndexedFileId}
+        onSelect={(idx) => (selectedIndex = idx)}
+        onOpen={(fid, idx) => void openIndexedFile(fid, idx)}
+      />
+    {/if}
+  </section>
+
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div
+    class="divider"
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="Resize file list"
+    aria-valuemin={MIN_LIST_WIDTH}
+    aria-valuemax={MAX_LIST_WIDTH}
+    aria-valuenow={listWidth}
+    tabindex="0"
+    onpointerdown={(e) => startResize("list", e)}
+    onkeydown={(e) => handleSplitterKeydown("list", e)}
+  ></div>
+
+  <main class="col-reader" aria-label="Document reader">
+    <header class="top-row reader-top" data-tauri-drag-region>
+      <div class="reader-title-group" data-tauri-drag-region>
+        {#if doc}
+          <span class="reader-filename" data-tauri-drag-region>
+            {doc.fileName}
           </span>
-
-          {#if doc}
-            <span class="meta hide-narrow" data-tauri-drag-region>
-              {formatBytes(doc.byteLen)}
+          {#if readerPathText}
+            <span class="reader-path" data-tauri-drag-region>
+              {readerPathText}
             </span>
-            {#if doc.mode === "plainText"}
-              <span class="meta-badge">Plain text</span>
-            {/if}
-            {#if doc.truncated}
-              <span class="meta-badge">4 MB cap</span>
-            {/if}
-            {#if doc.blockedRemoteImages > 0}
-              <span class="meta-badge hide-narrow">
-                {doc.blockedRemoteImages} blocked
-              </span>
-            {/if}
           {/if}
-        </div>
+        {/if}
+      </div>
 
-        <div class="toolbar-right">
-          {#if activeIndexedFileId !== null}
-            <button
-              type="button"
-              class="pill-btn"
-              onclick={markCurrentUnread}
-              title="Mark unread (u)"
-            >
-              Unread
-            </button>
-          {/if}
-
-          {#if doc}
-            <div class="editor-group">
-              <label class="select-wrap" title="Editor for 'e' shortcut">
-                <select
-                  class="editor-select"
-                  aria-label="Editor"
-                  value={editorCommand}
-                  onchange={(e) =>
-                    setEditor((e.currentTarget as HTMLSelectElement).value)}
-                >
-                  <option value="default">Default</option>
-                  <option value="code">VS Code</option>
-                  <option value="cursor">Cursor</option>
-                  <option value="zed">Zed</option>
-                  <option value="subl">Sublime</option>
-                </select>
-                <svg class="select-chevron" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M3 4.5L6 7.5L9 4.5" />
-                </svg>
-              </label>
-              <button
-                type="button"
-                class="pill-btn"
-                onclick={openInEditor}
-                title="Open in editor (e)"
-              >
-                Edit
-              </button>
-            </div>
-          {/if}
-
-          <div class="font-segment" role="group" aria-label="Text size">
-            <button
-              type="button"
-              class="seg-btn"
-              onclick={() => setFontSize(fontSize - 1)}
-              disabled={fontSize <= MIN_FONT_SIZE}
-              aria-label="Decrease text size"
-              title="Cmd+-"
-            >
-              &minus;
-            </button>
-            <button
-              type="button"
-              class="seg-btn seg-readout"
-              onclick={() => setFontSize(DEFAULT_FONT_SIZE)}
-              title="Reset text size (Cmd+0)"
-            >
-              {fontSize}px
-            </button>
-            <button
-              type="button"
-              class="seg-btn"
-              onclick={() => setFontSize(fontSize + 1)}
-              disabled={fontSize >= MAX_FONT_SIZE}
-              aria-label="Increase text size"
-              title="Cmd+="
-            >
-              +
-            </button>
-          </div>
+      <div class="reader-actions">
+        {#if doc}
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={markCurrentUnread}
+            disabled={activeIndexedFileId === null}
+            aria-label="Mark unread"
+            title="Mark unread (u)"
+          >
+            <Mail size={16} strokeWidth={1.75} />
+          </button>
 
           <button
             type="button"
-            class="pill-btn pill-btn-primary"
-            onclick={openFile}
-            disabled={loading}
-            title="Open Markdown file (Cmd+O)"
+            class="icon-btn"
+            onclick={openInEditor}
+            aria-label="Open in editor"
+            title="Open in editor (e)"
           >
-            Open&hellip;
+            <SquarePen size={16} strokeWidth={1.75} />
           </button>
-        </div>
+
+          <div class="text-menu-wrap">
+            <button
+              type="button"
+              class="icon-btn"
+              onclick={() => (textPopoverOpen = !textPopoverOpen)}
+              aria-label="Text size"
+              aria-expanded={textPopoverOpen}
+              title="Text size (⌘+ / ⌘−)"
+            >
+              <ALargeSmall size={16} strokeWidth={1.75} />
+            </button>
+
+            {#if textPopoverOpen}
+              <div class="text-popover" role="menu" aria-label="Reading text">
+                <div class="popover-row">
+                  <span class="popover-label">Size</span>
+                  <div class="stepper">
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      onclick={() => setFontSize(fontSize - 1)}
+                      disabled={fontSize <= MIN_FONT_SIZE}
+                      aria-label="Decrease text size"
+                      title="Decrease text size (⌘−)"
+                    >
+                      <Minus size={16} strokeWidth={1.75} />
+                    </button>
+                    <span class="stepper-value">{fontSize}px</span>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      onclick={() => setFontSize(fontSize + 1)}
+                      disabled={fontSize >= MAX_FONT_SIZE}
+                      aria-label="Increase text size"
+                      title="Increase text size (⌘+)"
+                    >
+                      <Plus size={16} strokeWidth={1.75} />
+                    </button>
+                  </div>
+                </div>
+
+                <div class="popover-row">
+                  <span class="popover-label">Font</span>
+                  <div class="segmented" role="group" aria-label="Font">
+                    <button
+                      type="button"
+                      class={["seg-opt", { active: docFont === "serif" }]}
+                      onclick={() => setDocFont("serif")}
+                    >
+                      Serif
+                    </button>
+                    <button
+                      type="button"
+                      class={["seg-opt", { active: docFont === "sans" }]}
+                      onclick={() => setDocFont("sans")}
+                    >
+                      Sans
+                    </button>
+                  </div>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        {#if !sidebarOpen}
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={() => {
+              textPopoverOpen = false;
+              settingsOpen = true;
+            }}
+            aria-label="Settings"
+            title="Settings (⌘,)"
+          >
+            <Settings size={16} strokeWidth={1.75} />
+          </button>
+        {/if}
       </div>
     </header>
 
-    <main class="reader-pane" bind:this={readerPaneEl}>
+    <div class="reader-scroll" bind:this={readerPaneEl}>
       {#if errorMsg}
-        <div class="banner banner-error glass-card" role="alert">
+        <div class="banner" role="alert">
           <span>{errorMsg}</span>
           <button
             type="button"
-            class="pill-btn"
+            class="btn"
             onclick={() => (errorMsg = null)}
           >
             Dismiss
@@ -1013,88 +1181,38 @@
       {/if}
 
       {#if fileMissing && doc}
-        <div class="banner banner-warning glass-card" role="status">
-          <span>
-            File moved or deleted. Open it again or drop a Markdown file here.
-          </span>
-          <button type="button" class="pill-btn" onclick={openFile}>
-            Open&hellip;
+        <div class="banner" role="status">
+          <span>File moved or deleted. Open it again to continue reading.</span>
+          <button type="button" class="btn" onclick={openFile}>
+            Open file
           </button>
         </div>
       {/if}
 
       {#if !doc}
-        <section class="empty-state glass-card" aria-label="No file open">
-          {#if projects.length === 0}
-            <p class="empty-heading">Add a folder to start your inbox</p>
-            <p class="empty-sub">
-              See every new or changed Markdown file across your projects without moving anything.
+        {#if projects.length === 0}
+          <section class="empty-state" aria-label="Welcome">
+            <h1 class="empty-title">See what your agents wrote</h1>
+            <p class="empty-copy">
+              Add a project folder. New and changed Markdown lands in your Inbox.
             </p>
-            <div class="empty-actions">
-              <button
-                type="button"
-                class="pill-btn pill-btn-primary"
-                onclick={addFolder}
-              >
-                Add a folder
-              </button>
-              {#if hasClaudePlans}
-                <button
-                  type="button"
-                  class="pill-btn"
-                  onclick={addClaudePlans}
-                >
-                  Watch ~/.claude/plans
-                </button>
-              {/if}
-              {#if devMode}
-                <button
-                  type="button"
-                  class="pill-btn"
-                  onclick={openEvilFixture}
-                >
-                  Test fixtures/evil.md
-                </button>
-              {/if}
-            </div>
-          {:else}
-            <p class="empty-heading">Nothing new</p>
-            <p class="empty-sub">
-              Pick a document from the sidebar, press <kbd>Enter</kbd>, or open a file directly.
+            <button type="button" class="btn" onclick={addFolder}>
+              Add a folder
+            </button>
+          </section>
+        {:else}
+          <section class="empty-state" aria-label="No file selected">
+            <p class="empty-copy">
+              {visibleFiles.length === 0
+                ? "Nothing new"
+                : "Select a file to read."}
             </p>
-            <div class="empty-actions">
-              <button
-                type="button"
-                class="pill-btn pill-btn-primary"
-                onclick={openFile}
-              >
-                Open file&hellip;
-              </button>
-              {#if devMode}
-                <button
-                  type="button"
-                  class="pill-btn"
-                  onclick={openEvilFixture}
-                >
-                  Test fixtures/evil.md
-                </button>
-              {/if}
-            </div>
-          {/if}
-          <p class="empty-hint">
-            <span class="kbd-pair"><kbd>j</kbd>/<kbd>k</kbd> move</span>
-            <span class="kbd-pair"><kbd>Enter</kbd> open</span>
-            <span class="kbd-pair"><kbd>u</kbd> unread</span>
-            <span class="kbd-pair"><kbd>e</kbd> edit</span>
-            <span class="kbd-pair"><kbd>&#8984;O</kbd> open file</span>
-            <span class="kbd-pair"><kbd>&#8984;\</kbd> sidebar</span>
-            <span class="kbd-pair"><kbd>&#8984;=</kbd>/<kbd>&#8984;&minus;</kbd> size</span>
-          </p>
-        </section>
+          </section>
+        {/if}
       {:else if doc.mode === "plainText"}
         <section
-          class="plain-view glass-card"
-          style="--doc-font-size: {fontSize}px"
+          class="doc-wrap"
+          style={`--doc-font-size: ${fontSize}px; --doc-font-family: ${docFontStack}; --doc-max-width: ${lineWidth}ch;`}
           aria-label="Plain text document"
         >
           <pre class="plain-text">{doc.plainText}</pre>
@@ -1103,8 +1221,8 @@
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <article
-          class="doc-body glass-card"
-          style="--doc-font-size: {fontSize}px"
+          class="doc-body"
+          style={`--doc-font-size: ${fontSize}px; --doc-font-family: ${docFontStack}; --doc-max-width: ${lineWidth}ch;`}
           bind:this={docArticleEl}
           onclick={handleDocumentClick}
         >
@@ -1114,15 +1232,256 @@
           {/key}
         </article>
       {/if}
-    </main>
-  </div>
+    </div>
+  </main>
 </div>
 
 {#if dragActive}
   <div class="drop-overlay" aria-live="polite">
-    <div class="drop-card glass-card">
+    <div class="drop-box">
       <p class="drop-title">Drop Markdown file to open</p>
-      <p class="drop-hint">.md, .markdown, or .mdx</p>
+    </div>
+  </div>
+{/if}
+
+{#if settingsOpen}
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) settingsOpen = false;
+    }}
+  >
+    <div
+      class="settings-sheet"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-title"
+    >
+      <div class="sheet-header">
+        <h2 id="settings-title" class="sheet-title">Settings</h2>
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => (settingsOpen = false)}
+          aria-label="Close settings"
+          title="Close (Esc)"
+        >
+          <X size={16} strokeWidth={1.75} />
+        </button>
+      </div>
+
+      <div class="sheet-body">
+        <section class="settings-section">
+          <h3 class="settings-heading">Appearance</h3>
+
+          <div class="settings-row">
+            <span>Theme</span>
+            <div class="segmented" role="group" aria-label="Theme">
+              <button
+                type="button"
+                class={["seg-opt", { active: theme === "system" }]}
+                onclick={() => setTheme("system")}
+              >
+                System
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: theme === "light" }]}
+                onclick={() => setTheme("light")}
+              >
+                Light
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: theme === "dark" }]}
+                onclick={() => setTheme("dark")}
+              >
+                Dark
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <span>Sidebar</span>
+            <div class="segmented" role="group" aria-label="Sidebar material">
+              <button
+                type="button"
+                class={["seg-opt", { active: sidebarMaterial === "solid" }]}
+                onclick={() => setSidebarMaterial("solid")}
+              >
+                Solid
+              </button>
+              <button
+                type="button"
+                class={[
+                  "seg-opt",
+                  { active: sidebarMaterial === "translucent" },
+                ]}
+                onclick={() => setSidebarMaterial("translucent")}
+              >
+                Translucent
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-section">
+          <h3 class="settings-heading">Reading</h3>
+
+          <div class="settings-row">
+            <span>Font</span>
+            <div class="segmented" role="group" aria-label="Document font">
+              <button
+                type="button"
+                class={["seg-opt", { active: docFont === "serif" }]}
+                onclick={() => setDocFont("serif")}
+              >
+                Serif
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: docFont === "sans" }]}
+                onclick={() => setDocFont("sans")}
+              >
+                Sans
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <span>Text size</span>
+            <div class="stepper">
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => setFontSize(fontSize - 1)}
+                disabled={fontSize <= MIN_FONT_SIZE}
+                aria-label="Decrease text size"
+                title="Decrease text size"
+              >
+                <Minus size={16} strokeWidth={1.75} />
+              </button>
+              <span class="stepper-value">{fontSize}px</span>
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => setFontSize(fontSize + 1)}
+                disabled={fontSize >= MAX_FONT_SIZE}
+                aria-label="Increase text size"
+                title="Increase text size"
+              >
+                <Plus size={16} strokeWidth={1.75} />
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <span>Line width</span>
+            <div class="segmented" role="group" aria-label="Line width">
+              <button
+                type="button"
+                class={["seg-opt", { active: lineWidth === 60 }]}
+                onclick={() => setLineWidth(60)}
+              >
+                60ch
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: lineWidth === 72 }]}
+                onclick={() => setLineWidth(72)}
+              >
+                72ch
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: lineWidth === 84 }]}
+                onclick={() => setLineWidth(84)}
+              >
+                84ch
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-section">
+          <div class="settings-heading-row">
+            <h3 class="settings-heading">Folders</h3>
+            <div class="folder-add-actions">
+              {#if hasClaudePlans && !claudePlansAdded}
+                <button type="button" class="btn" onclick={addClaudePlans}>
+                  Watch ~/.claude/plans
+                </button>
+              {/if}
+              <button type="button" class="btn" onclick={addFolder}>
+                Add folder
+              </button>
+            </div>
+          </div>
+
+          {#if projects.length === 0}
+            <p class="muted-text">No watched folders yet.</p>
+          {:else}
+            <div class="folder-list">
+              {#each projects as project (project.id)}
+                <div class="folder-item">
+                  <span class="folder-item-label">
+                    <Folder size={16} strokeWidth={1.75} />
+                    <span class="truncate">{project.name}</span>
+                    {#if project.muted}
+                      <span class="muted-text">Muted</span>
+                    {/if}
+                  </span>
+                  <div class="folder-item-actions">
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      onclick={() => toggleMute(project)}
+                      aria-label={project.muted
+                        ? `Unmute ${project.name}`
+                        : `Mute ${project.name}`}
+                      title={project.muted ? "Unmute folder" : "Mute folder"}
+                    >
+                      {#if project.muted}
+                        <BellOff size={16} strokeWidth={1.75} />
+                      {:else}
+                        <Bell size={16} strokeWidth={1.75} />
+                      {/if}
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      onclick={() => removeProject(project)}
+                      aria-label={`Remove ${project.name}`}
+                      title="Remove from inbox (keeps files on disk)"
+                    >
+                      <X size={16} strokeWidth={1.75} />
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </section>
+
+        <section class="settings-section">
+          <h3 class="settings-heading">Editor</h3>
+          <div class="settings-row">
+            <span>Open in editor</span>
+            <select
+              class="editor-select"
+              aria-label="Editor application"
+              value={editorCommand}
+              onchange={(e) =>
+                setEditor((e.currentTarget as HTMLSelectElement).value)}
+            >
+              {#each EDITORS as ed (ed.id)}
+                <option value={ed.id}>{ed.label}</option>
+              {/each}
+            </select>
+          </div>
+        </section>
+      </div>
     </div>
   </div>
 {/if}
@@ -1136,33 +1495,29 @@
     }}
   >
     <div
-      class="modal glass-modal"
+      class="link-dialog"
       role="dialog"
       aria-modal="true"
       aria-labelledby="link-dialog-title"
     >
-      <h2 id="link-dialog-title" class="modal-title">Open external link?</h2>
-      <p class="modal-note">
-        This link will open in your default browser outside this app:
+      <h2 id="link-dialog-title" class="sheet-title">Open external link?</h2>
+      <p class="dialog-copy">
+        This link opens in your default browser outside this app:
       </p>
-      <code class="modal-url">{pendingUrl}</code>
+      <code class="dialog-url">{pendingUrl}</code>
       {#if linkError}
-        <p class="modal-error" role="alert">{linkError}</p>
+        <p class="dialog-error" role="alert">{linkError}</p>
       {/if}
-      <div class="modal-actions">
+      <div class="dialog-actions">
         <button
           type="button"
-          class="pill-btn"
+          class="btn"
           bind:this={cancelBtnEl}
           onclick={closeLinkModal}
         >
           Cancel
         </button>
-        <button
-          type="button"
-          class="pill-btn pill-btn-primary"
-          onclick={confirmOpenLink}
-        >
+        <button type="button" class="btn" onclick={confirmOpenLink}>
           Open link
         </button>
       </div>
@@ -1171,82 +1526,44 @@
 {/if}
 
 <style>
-  :root {
-    --bg: #ffffff;
-    --sidebar: #f3f4f6;
-    --text: #16181d;
-    --muted: #464e59;
-    --accent: #1d4ed8;
-    --danger: #b42318;
-    --added: rgba(227, 244, 229, 0.88);
-    --removed: rgba(251, 229, 229, 0.88);
-
-    /* Frosted Gaussian blur tokens layered over native macOS hudWindow vibrancy */
-    --glass-sidebar: rgba(246, 247, 250, 0.62);
-    --glass-pill: rgba(252, 253, 255, 0.68);
-    --glass-card: rgba(255, 255, 255, 0.8);
-    --glass-modal: rgba(255, 255, 255, 0.9);
-    --glass-control: rgba(255, 255, 255, 0.64);
-    --glass-control-hover: rgba(255, 255, 255, 0.92);
-    --glass-surface: rgba(241, 243, 247, 0.82);
-    --glass-border: rgba(22, 24, 29, 0.12);
-    --glass-highlight: rgba(255, 255, 255, 0.84);
-    --glass-shadow: 0 10px 28px rgba(15, 23, 42, 0.08);
-    --warning-bg: rgba(255, 244, 214, 0.88);
-    --backdrop-scrim: rgba(15, 23, 42, 0.24);
-
-    --syn-keyword: #7c2ae8;
-    --syn-string: #1a6f3a;
-    --syn-comment: #525b66;
-    --syn-number: #9c4a00;
-    --syn-title: #1e4ea8;
-
+  :root,
+  :global(html[data-theme="light"]) {
+    --reader: #ffffff;
+    --list: #fafafa;
+    --sidebar: #f2f2f3;
+    --line: #e3e3e5;
+    --selected: #e6e6e9;
+    --text: #1d1d1f;
+    --muted: #5f5f66;
+    --accent: #0a5fd1;
     --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-    --doc-font: Charter, ui-serif, Georgia, serif;
     --mono-font: ui-monospace, Menlo, monospace;
+    color-scheme: light;
+  }
+
+  :global(html[data-theme="dark"]) {
+    --reader: #1e1e20;
+    --list: #232326;
+    --sidebar: #28282b;
+    --line: #38383c;
+    --selected: #3a3a40;
+    --text: #ececee;
+    --muted: #a8a8b0;
+    --accent: #7ab0ff;
+    color-scheme: dark;
   }
 
   @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #1b1d21;
-      --sidebar: #23262b;
-      --text: #f2f4f7;
-      --muted: #c2c8d1;
-      --accent: #8ab0ff;
-      --danger: #f97066;
-      --added: rgba(31, 58, 39, 0.84);
-      --removed: rgba(68, 38, 42, 0.86);
-
-      --glass-sidebar: rgba(30, 33, 40, 0.64);
-      --glass-pill: rgba(38, 42, 50, 0.68);
-      --glass-card: rgba(26, 29, 36, 0.78);
-      --glass-modal: rgba(32, 35, 42, 0.9);
-      --glass-control: rgba(255, 255, 255, 0.09);
-      --glass-control-hover: rgba(255, 255, 255, 0.17);
-      --glass-surface: rgba(18, 20, 25, 0.6);
-      --glass-border: rgba(255, 255, 255, 0.14);
-      --glass-highlight: rgba(255, 255, 255, 0.15);
-      --glass-shadow: 0 14px 34px rgba(0, 0, 0, 0.36);
-      --warning-bg: rgba(94, 68, 20, 0.78);
-      --backdrop-scrim: rgba(0, 0, 0, 0.44);
-
-      --syn-keyword: #c792ea;
-      --syn-string: #a3be8c;
-      --syn-comment: #a3abb6;
-      --syn-number: #e5a972;
-      --syn-title: #8ab0ff;
-    }
-  }
-
-  @media (prefers-reduced-transparency: reduce) {
-    :root {
-      --glass-sidebar: var(--sidebar);
-      --glass-pill: var(--sidebar);
-      --glass-card: var(--bg);
-      --glass-modal: var(--bg);
-      --glass-control: var(--bg);
-      --glass-control-hover: var(--sidebar);
-      --glass-surface: var(--sidebar);
+    :global(html[data-theme="system"]) {
+      --reader: #1e1e20;
+      --list: #232326;
+      --sidebar: #28282b;
+      --line: #38383c;
+      --selected: #3a3a40;
+      --text: #ececee;
+      --muted: #a8a8b0;
+      --accent: #7ab0ff;
+      color-scheme: dark;
     }
   }
 
@@ -1284,526 +1601,388 @@
     }
   }
 
-  .app-frame {
-    position: relative;
+  .workspace {
     height: 100vh;
     width: 100vw;
     display: flex;
-    padding: 10px;
-    background: transparent;
-    color: var(--text);
+    overflow: hidden;
   }
 
-  .app-frame.resizing {
+  .workspace.resizing {
     cursor: col-resize;
     user-select: none;
   }
 
-  .glass-card {
-    background: var(--glass-card);
-    backdrop-filter: blur(36px) saturate(185%);
-    -webkit-backdrop-filter: blur(36px) saturate(185%);
-    border: 1px solid var(--glass-border);
-    border-radius: 14px;
-    box-shadow:
-      inset 0 1px 0 var(--glass-highlight),
-      var(--glass-shadow);
-  }
-
-  .glass-pill {
-    background: var(--glass-pill);
-    backdrop-filter: blur(40px) saturate(190%);
-    -webkit-backdrop-filter: blur(40px) saturate(190%);
-    border: 1px solid var(--glass-border);
-    border-radius: 999px;
-    box-shadow:
-      inset 0 1px 0 var(--glass-highlight),
-      var(--glass-shadow);
-  }
-
-  .glass-modal {
-    background: var(--glass-modal);
-    backdrop-filter: blur(42px) saturate(190%);
-    -webkit-backdrop-filter: blur(42px) saturate(190%);
-    border: 1px solid var(--glass-border);
-    border-radius: 16px;
-    box-shadow:
-      inset 0 1px 0 var(--glass-highlight),
-      var(--glass-shadow);
-  }
-
-  .sidebar {
-    background: var(--glass-sidebar);
+  /* Column 1: Sidebar */
+  .col-sidebar {
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
-    min-width: 200px;
-    max-width: 420px;
     min-height: 0;
-    overflow: hidden;
+    background: var(--sidebar);
   }
 
-  .sidebar-drawer {
-    position: fixed;
-    top: 10px;
-    left: 10px;
-    bottom: 10px;
-    z-index: 35;
-    max-width: calc(100vw - 24px);
-    background: var(--glass-modal);
+  .col-sidebar.translucent {
+    background: color-mix(in srgb, var(--sidebar) 55%, transparent);
   }
 
-  .drawer-scrim {
-    position: fixed;
-    inset: 0;
-    z-index: 30;
-    border: 0;
-    background: var(--backdrop-scrim);
-    cursor: pointer;
+  /* Column 2: File list (always opaque) */
+  .col-list {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: var(--list);
   }
 
-  /* Matches the 44px floating toolbar band so top borders align cleanly */
-  .sidebar-top-drag {
-    height: 44px;
+  /* Column 3: Reader (always opaque) */
+  .col-reader {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--reader);
+  }
+
+  /* Single 1px column divider with comfortable drag hit zone */
+  .divider {
+    width: 1px;
+    flex-shrink: 0;
+    background: var(--line);
+    position: relative;
+    cursor: col-resize;
+    z-index: 5;
+  }
+
+  .divider::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: -4px;
+    right: -4px;
+  }
+
+  /* Shared 52px top row across all three columns */
+  .top-row {
+    height: 52px;
     flex-shrink: 0;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    padding: 0 10px 0 76px;
-    border-bottom: 1px solid var(--glass-border);
+    gap: 8px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--line);
   }
 
-  .brand-title {
+  .sidebar-top {
+    padding-left: 80px;
+    justify-content: flex-end;
+  }
+
+  .list-top.traffic-inset {
+    padding-left: 84px;
+  }
+
+  .top-title {
+    flex: 1;
+    min-width: 0;
     font-size: 13px;
-    font-weight: 650;
-    color: var(--text);
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .nav-section {
-    padding: 8px 8px 6px;
+  .top-count {
+    font-size: 11px;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+
+  .reader-top {
+    justify-content: space-between;
+    padding: 0 16px;
+  }
+
+  .reader-title-group {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .reader-filename {
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .reader-path {
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .reader-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  /* Sidebar content */
+  .sidebar-nav {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 8px;
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    flex-shrink: 0;
+    gap: 4px;
   }
 
   .section-label {
     font-size: 11px;
     font-weight: 600;
     color: var(--muted);
-    padding: 10px 8px 3px;
-    letter-spacing: 0.03em;
     text-transform: uppercase;
+    letter-spacing: 0.03em;
+    padding: 12px 8px 4px;
   }
 
-  .section-label-inline {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--muted);
-    letter-spacing: 0.03em;
-    text-transform: uppercase;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .projects-list {
+  .projects-group {
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    max-height: 168px;
-    overflow-y: auto;
+    gap: 4px;
   }
 
-  .project-row {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-  }
-
-  .project-row.muted .project-name {
-    opacity: 0.72;
-  }
-
-  .project-actions {
-    display: flex;
-    align-items: center;
-    gap: 1px;
-    opacity: 0;
-    transition: opacity 120ms ease;
-  }
-
-  .project-row:hover .project-actions,
-  .project-row:focus-within .project-actions,
-  .project-row.muted .project-actions {
-    opacity: 1;
-  }
-
-  .muted-tag {
-    font-size: 10.5px;
-    color: var(--muted);
-    border: 1px solid var(--glass-border);
-    border-radius: 999px;
-    padding: 0 6px;
-    flex-shrink: 0;
-  }
-
-  .nav-item {
+  .sidebar-row {
     appearance: none;
-    border: 1px solid transparent;
+    height: 28px;
+    width: 100%;
+    border: 0;
+    border-radius: 6px;
     background: transparent;
     color: var(--text);
     font-family: var(--ui-font);
     font-size: 13px;
-    padding: 5px 10px;
-    border-radius: 999px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    cursor: pointer;
-    text-align: left;
-  }
-
-  .project-select {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .project-name {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .nav-item:hover {
-    background: var(--glass-control);
-  }
-
-  .nav-item.active {
-    background: var(--glass-control-hover);
-    border-color: var(--glass-border);
-    font-weight: 600;
-  }
-
-  .nav-count {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
-    padding: 0 6px;
-    border-radius: 999px;
-    flex-shrink: 0;
-  }
-
-  .icon-btn {
-    appearance: none;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--muted);
-    font-family: var(--ui-font);
-    font-size: 13px;
-    width: 24px;
-    height: 24px;
-    padding: 0;
-    border-radius: 999px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-
-  .icon-btn:hover {
-    background: var(--glass-control);
-    color: var(--text);
-  }
-
-  .icon-btn-danger:hover {
-    color: var(--danger);
-  }
-
-  .list-header {
+    padding: 0 8px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 10px 12px 4px;
-    border-top: 1px solid var(--glass-border);
+    text-align: left;
+    cursor: pointer;
     flex-shrink: 0;
   }
 
-  .link-btn {
-    appearance: none;
-    border: 0;
-    background: transparent;
-    color: var(--accent);
-    font-family: var(--ui-font);
-    font-size: 11px;
+  .sidebar-row:hover {
+    background: var(--selected);
+  }
+
+  .sidebar-row.selected {
+    background: var(--selected);
     font-weight: 500;
-    padding: 2px 4px;
-    cursor: pointer;
-    white-space: nowrap;
   }
 
-  .link-btn:hover {
-    text-decoration: underline;
-  }
-
-  .sidebar-empty,
-  .sidebar-quiet-hint {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    padding: 20px 16px;
-    text-align: center;
-  }
-
-  .sidebar-quiet-hint {
-    border-top: 1px solid var(--glass-border);
-  }
-
-  .sidebar-empty-text {
-    margin: 0;
-    font-size: 13px;
-    font-weight: 600;
-  }
-
-  .sidebar-empty-hint {
-    margin: 0;
-    font-size: 12px;
-    line-height: 1.5;
+  .sidebar-row.muted {
     color: var(--muted);
+  }
+
+  .sidebar-row-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .truncate {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .row-count {
+    font-size: 11px;
+    color: var(--muted);
+    flex-shrink: 0;
   }
 
   .sidebar-footer {
-    display: flex;
-    gap: 6px;
+    border-top: 1px solid var(--line);
     padding: 8px;
-    border-top: 1px solid var(--glass-border);
-    flex-shrink: 0;
-  }
-
-  .footer-btn {
-    flex: 1;
-    justify-content: center;
-  }
-
-  .splitter {
-    width: 10px;
-    flex-shrink: 0;
-    cursor: col-resize;
-    position: relative;
-  }
-
-  .splitter:focus-visible::after,
-  .splitter:hover::after {
-    content: "";
-    position: absolute;
-    top: 24px;
-    bottom: 24px;
-    left: 4px;
-    width: 2px;
-    border-radius: 2px;
-    background: var(--accent);
-  }
-
-  .main-column {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .toolbar-shell {
-    flex-shrink: 0;
-  }
-
-  .floating-toolbar {
-    width: 100%;
-    min-height: 44px;
-    padding: 5px 8px;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: nowrap;
-  }
-
-  .floating-toolbar.with-traffic-lights {
-    padding-left: 78px;
-  }
-
-  .toolbar-left,
-  .toolbar-right,
-  .editor-group {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .toolbar-right {
-    flex-shrink: 0;
-  }
-
-  .doc-title {
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .meta {
-    color: var(--muted);
-    white-space: nowrap;
-    font-size: 12px;
-    flex-shrink: 0;
-  }
-
-  .meta-badge {
-    color: var(--muted);
-    border: 1px solid var(--glass-border);
-    background: var(--glass-control);
-    padding: 1px 7px;
-    border-radius: 999px;
-    font-size: 11px;
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  .pill-btn {
-    appearance: none;
-    background: var(--glass-control);
-    color: var(--text);
-    border: 1px solid var(--glass-border);
-    border-radius: 999px;
-    padding: 4px 11px;
-    font-family: var(--ui-font);
-    font-size: 12.5px;
-    line-height: 1.25;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
     gap: 4px;
-    cursor: pointer;
-    white-space: nowrap;
-    box-shadow: inset 0 1px 0 var(--glass-highlight);
-    transition: background 120ms ease, border-color 120ms ease;
+    flex-shrink: 0;
   }
 
-  .pill-btn:hover:not(:disabled) {
-    background: var(--glass-control-hover);
-    border-color: var(--muted);
+  .footer-add {
+    flex: 1;
+    width: auto;
   }
 
-  .pill-btn:disabled {
-    opacity: 0.45;
-    cursor: default;
-  }
-
-  .pill-btn-primary {
-    border-color: color-mix(in srgb, var(--accent) 55%, var(--glass-border));
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .pill-icon {
+  /* Buttons and controls */
+  .icon-btn {
+    appearance: none;
     width: 28px;
     height: 28px;
     padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
     flex-shrink: 0;
   }
 
-  /* Unified segmented pill for text size (- | 17px | +) */
-  .font-segment {
-    display: inline-flex;
-    align-items: center;
-    background: var(--glass-control);
-    border: 1px solid var(--glass-border);
-    border-radius: 999px;
-    box-shadow: inset 0 1px 0 var(--glass-highlight);
-    overflow: hidden;
-  }
-
-  .seg-btn {
-    appearance: none;
-    border: 0;
-    background: transparent;
+  .icon-btn:hover:not(:disabled) {
+    background: var(--selected);
     color: var(--text);
-    font-family: var(--ui-font);
-    font-size: 12.5px;
-    line-height: 1.25;
-    padding: 4px 8px;
-    cursor: pointer;
-    white-space: nowrap;
   }
 
-  .seg-btn + .seg-btn {
-    border-left: 1px solid var(--glass-border);
-  }
-
-  .seg-btn:hover:not(:disabled) {
-    background: var(--glass-control-hover);
-  }
-
-  .seg-btn:disabled {
+  .icon-btn:disabled {
     opacity: 0.4;
     cursor: default;
   }
 
-  .seg-readout {
-    min-width: 44px;
-    color: var(--muted);
-    font-size: 12px;
+  .btn {
+    appearance: none;
+    border: 1px solid var(--line);
+    background: var(--sidebar);
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 13px;
+    font-weight: 500;
+    padding: 4px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
   }
 
-  .select-wrap {
+  .btn:hover:not(:disabled) {
+    background: var(--selected);
+  }
+
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  /* Text size popover (8px radius menu) */
+  .text-menu-wrap {
     position: relative;
+  }
+
+  .text-popover {
+    position: absolute;
+    top: 32px;
+    right: 0;
+    z-index: 30;
+    width: 240px;
+    padding: 12px;
+    background: var(--reader);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .popover-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .popover-label {
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .stepper {
     display: inline-flex;
     align-items: center;
+    gap: 4px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0 4px;
   }
 
-  .editor-select {
-    appearance: none;
-    background: var(--glass-control);
+  .stepper-value {
+    min-width: 36px;
+    text-align: center;
+    font-size: 12px;
     color: var(--text);
-    border: 1px solid var(--glass-border);
-    border-radius: 999px;
-    padding: 4px 24px 4px 10px;
+  }
+
+  .segmented {
+    display: inline-flex;
+    padding: 2px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+  }
+
+  .seg-opt {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
     font-family: var(--ui-font);
     font-size: 12px;
+    padding: 4px 8px;
+    border-radius: 4px;
     cursor: pointer;
-    box-shadow: inset 0 1px 0 var(--glass-highlight);
+    white-space: nowrap;
   }
 
-  .editor-select:hover {
-    background: var(--glass-control-hover);
+  .seg-opt.active {
+    background: var(--selected);
+    color: var(--text);
+    font-weight: 500;
   }
 
-  .select-chevron {
-    position: absolute;
-    right: 9px;
+  /* Empty / list states */
+  .list-empty {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+
+  .muted-text {
     color: var(--muted);
-    pointer-events: none;
+    font-size: 12px;
+    margin: 0;
   }
 
-  .reader-pane {
+  /* Reader scrolling area */
+  .reader-scroll {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 2px 2px 28px;
+    padding: 32px 24px;
   }
 
   .banner {
-    max-width: 78ch;
-    margin: 0 auto 12px;
-    padding: 10px 14px;
+    max-width: 72ch;
+    margin: 0 auto 16px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1811,99 +1990,55 @@
     font-size: 13px;
   }
 
-  .banner-error {
-    background: var(--removed);
-    color: var(--text);
-  }
-
-  .banner-warning {
-    background: var(--warning-bg);
-    color: var(--text);
-  }
-
   .empty-state {
-    max-width: 48ch;
-    margin: 14vh auto 0;
-    padding: 34px 30px;
-    text-align: center;
-  }
-
-  .empty-heading {
-    font-family: var(--doc-font);
-    font-size: 21px;
-    line-height: 1.35;
-    margin: 0 0 10px;
-  }
-
-  .empty-sub {
-    margin: 0 0 22px;
-    color: var(--muted);
-    font-size: 13px;
-    line-height: 1.5;
-  }
-
-  .empty-actions {
+    max-width: 400px;
+    margin: 32px auto;
+    padding: 32px 16px;
     display: flex;
-    justify-content: center;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 22px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
   }
 
-  .empty-hint {
-    color: var(--muted);
-    font-size: 11.5px;
+  .empty-title {
     margin: 0;
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 6px 12px;
-    line-height: 1.6;
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--text);
   }
 
-  .kbd-pair {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    white-space: nowrap;
+  .empty-copy {
+    margin: 0;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--muted);
   }
 
-  kbd {
-    font-family: var(--ui-font);
-    font-size: 11px;
-    font-weight: 500;
-    padding: 1px 5px;
-    border: 1px solid var(--glass-border);
-    border-radius: 5px;
-    background: var(--glass-surface);
-  }
-
-  .plain-view {
-    max-width: 92ch;
+  .doc-wrap,
+  .doc-body {
+    max-width: var(--doc-max-width, 72ch);
     margin: 0 auto;
-    padding: 20px;
   }
 
   .plain-text {
     margin: 0;
     padding: 16px;
-    background: var(--glass-surface);
-    border: 1px solid var(--glass-border);
-    border-radius: 10px;
+    background: var(--list);
+    border: 1px solid var(--line);
+    border-radius: 6px;
     font-family: var(--mono-font);
-    font-size: calc(var(--doc-font-size) * 0.82);
+    font-size: 13px;
     line-height: 1.5;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
 
   .doc-body {
-    max-width: 78ch;
-    margin: 0 auto;
-    padding: 34px 40px 42px;
-    font-family: var(--doc-font);
-    font-size: var(--doc-font-size);
+    font-family: var(--doc-font-family, Charter, ui-serif, Georgia, serif);
+    font-size: var(--doc-font-size, 17px);
     line-height: 1.6;
+    color: var(--text);
     overflow-wrap: break-word;
   }
 
@@ -1914,17 +2049,16 @@
   .doc-body :global(h5),
   .doc-body :global(h6) {
     font-family: var(--ui-font);
-    font-weight: 650;
-    line-height: 1.25;
-    margin: 1.5em 0 0.5em;
-    letter-spacing: -0.01em;
+    font-weight: 600;
+    line-height: 1.3;
+    margin: 24px 0 12px;
   }
 
   .doc-body :global(h1) {
-    font-size: 1.75em;
-    margin-top: 0.1em;
-    padding-bottom: 0.25em;
-    border-bottom: 1px solid var(--glass-border);
+    font-size: 1.7em;
+    margin-top: 0;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--line);
   }
 
   .doc-body :global(h2) {
@@ -1941,17 +2075,25 @@
   .doc-body :global(blockquote),
   .doc-body :global(pre),
   .doc-body :global(table) {
-    margin: 0 0 1em;
+    margin: 0 0 16px;
   }
 
-  /* Remove redundant bullet markers on GFM task lists */
   .doc-body :global(ul:has(> li > input[type="checkbox"])) {
     list-style: none;
-    padding-left: 0.15em;
+    padding-left: 0;
   }
 
   .doc-body :global(li:has(> input[type="checkbox"])) {
-    margin-bottom: 0.3em;
+    position: relative;
+    padding-left: 24px;
+    margin-bottom: 4px;
+  }
+
+  .doc-body :global(input[type="checkbox"]) {
+    position: absolute;
+    left: 0;
+    top: 4px;
+    margin: 0;
   }
 
   .doc-body :global(a) {
@@ -1962,116 +2104,98 @@
 
   .doc-body :global(blockquote) {
     margin-left: 0;
-    padding: 4px 0 4px 1em;
-    border-left: 3px solid var(--glass-border);
+    padding: 4px 0 4px 16px;
+    border-left: 2px solid var(--line);
     color: var(--muted);
   }
 
   .doc-body :global(code) {
     font-family: var(--mono-font);
     font-size: 0.85em;
-    background: var(--glass-surface);
-    border: 1px solid var(--glass-border);
-    padding: 0.08em 0.35em;
-    border-radius: 5px;
+    background: var(--list);
+    border: 1px solid var(--line);
+    padding: 0 4px;
+    border-radius: 4px;
   }
 
   .doc-body :global(pre) {
-    background: var(--glass-surface);
-    border: 1px solid var(--glass-border);
-    border-radius: 10px;
-    padding: 13px 15px;
+    background: var(--list);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 12px 16px;
     overflow-x: auto;
-    line-height: 1.45;
+    line-height: 1.5;
   }
 
   .doc-body :global(pre code) {
     background: transparent;
     border: 0;
     padding: 0;
-    font-size: 0.84em;
+    font-size: 0.85em;
   }
 
   .doc-body :global(table) {
     width: 100%;
-    border-collapse: separate;
-    border-spacing: 0;
+    border-collapse: collapse;
     font-family: var(--ui-font);
-    font-size: 0.86em;
-    border: 1px solid var(--glass-border);
-    border-radius: 10px;
-    overflow: hidden;
+    font-size: 13px;
   }
 
   .doc-body :global(th),
   .doc-body :global(td) {
     text-align: left;
-    padding: 7px 11px;
-    border-bottom: 1px solid var(--glass-border);
-    border-right: 1px solid var(--glass-border);
-  }
-
-  .doc-body :global(th:last-child),
-  .doc-body :global(td:last-child) {
-    border-right: 0;
-  }
-
-  .doc-body :global(tr:last-child td) {
-    border-bottom: 0;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
   }
 
   .doc-body :global(th) {
-    background: var(--glass-surface);
+    background: var(--list);
     font-weight: 600;
   }
 
   .doc-body :global(hr) {
     border: 0;
-    border-top: 1px solid var(--glass-border);
-    margin: 1.75em 0;
-  }
-
-  .doc-body :global(input[type="checkbox"]) {
-    margin-right: 0.5em;
-    vertical-align: middle;
+    border-top: 1px solid var(--line);
+    margin: 24px 0;
   }
 
   .doc-body :global(.doc-image) {
     display: block;
     max-width: 100%;
     height: auto;
-    margin: 1em 0;
-    border: 1px solid var(--glass-border);
-    border-radius: 10px;
+    margin: 16px 0;
+    border: 1px solid var(--line);
+    border-radius: 6px;
   }
 
   .doc-body :global(.local-image-slot),
   .doc-body :global(.local-image-missing) {
     color: var(--muted);
     font-family: var(--mono-font);
-    font-size: 0.82em;
+    font-size: 12px;
   }
 
   .doc-body :global(.diagram-block) {
-    margin: 1em 0;
-    padding: 14px;
-    border: 1px solid var(--glass-border);
-    border-radius: 10px;
-    background: var(--glass-surface);
+    margin: 16px 0;
+    padding: 16px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
     overflow-x: auto;
   }
 
   .doc-body :global(.diagram-error) {
-    margin: 1em 0;
-    padding: 10px 12px;
-    border: 1px solid var(--glass-border);
-    border-radius: 10px;
-    background: var(--removed);
+    margin: 16px 0;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
   }
 
   .doc-body :global(.diagram-error-note) {
     font-family: var(--ui-font);
     font-size: 12px;
+    color: var(--muted);
     margin: 0 0 8px;
   }
 
@@ -2079,44 +2203,28 @@
     margin: 0;
   }
 
+  /* Quiet highlight.js palette */
   .doc-body :global(.hljs-keyword),
   .doc-body :global(.hljs-selector-tag),
   .doc-body :global(.hljs-literal) {
-    color: var(--syn-keyword);
-  }
-
-  .doc-body :global(.hljs-string),
-  .doc-body :global(.hljs-attr),
-  .doc-body :global(.hljs-regexp) {
-    color: var(--syn-string);
+    font-weight: 600;
   }
 
   .doc-body :global(.hljs-comment),
   .doc-body :global(.hljs-quote) {
-    color: var(--syn-comment);
+    color: var(--muted);
     font-style: italic;
   }
 
+  .doc-body :global(.hljs-string),
+  .doc-body :global(.hljs-attr),
   .doc-body :global(.hljs-number),
-  .doc-body :global(.hljs-symbol),
-  .doc-body :global(.hljs-built_in) {
-    color: var(--syn-number);
-  }
-
   .doc-body :global(.hljs-title),
-  .doc-body :global(.hljs-section),
   .doc-body :global(.hljs-type) {
-    color: var(--syn-title);
+    color: var(--text);
   }
 
-  .doc-body :global(.hljs-addition) {
-    background: var(--added);
-  }
-
-  .doc-body :global(.hljs-deletion) {
-    background: var(--removed);
-  }
-
+  /* Drag-and-drop overlay */
   .drop-overlay {
     position: fixed;
     inset: 0;
@@ -2124,31 +2232,24 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 24px;
-    background: var(--backdrop-scrim);
-    backdrop-filter: blur(22px) saturate(160%);
-    -webkit-backdrop-filter: blur(22px) saturate(160%);
+    background: color-mix(in srgb, var(--reader) 85%, transparent);
     pointer-events: none;
   }
 
-  .drop-card {
-    padding: 28px 36px;
-    border: 1.5px dashed var(--accent);
-    text-align: center;
+  .drop-box {
+    padding: 24px 32px;
+    border: 1px dashed var(--line);
+    border-radius: 10px;
+    background: var(--reader);
   }
 
   .drop-title {
-    margin: 0 0 6px;
-    font-size: 16px;
-    font-weight: 600;
-  }
-
-  .drop-hint {
     margin: 0;
-    color: var(--muted);
-    font-size: 12px;
+    font-size: 14px;
+    font-weight: 500;
   }
 
+  /* Settings sheet (10px radius) and link confirmation dialog */
   .modal-backdrop {
     position: fixed;
     inset: 0;
@@ -2156,74 +2257,171 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 20px;
-    background: var(--backdrop-scrim);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
+    padding: 24px;
+    background: rgba(0, 0, 0, 0.28);
   }
 
-  .modal {
+  .settings-sheet {
     width: 100%;
     max-width: 520px;
-    padding: 20px 22px;
-  }
-
-  .modal-title {
-    margin: 0 0 8px;
-    font-size: 15px;
-    font-weight: 650;
-  }
-
-  .modal-note {
-    margin: 0 0 10px;
-    color: var(--muted);
-    font-size: 13px;
-  }
-
-  .modal-url {
-    display: block;
-    padding: 10px 12px;
-    background: var(--glass-surface);
-    border: 1px solid var(--glass-border);
+    max-height: calc(100vh - 48px);
+    background: var(--reader);
+    border: 1px solid var(--line);
     border-radius: 10px;
-    font-family: var(--mono-font);
-    font-size: 12px;
-    line-height: 1.45;
-    word-break: break-all;
-    user-select: all;
-    margin-bottom: 14px;
-  }
-
-  .modal-error {
-    margin: 0 0 12px;
-    padding: 8px 10px;
-    background: var(--removed);
-    border-radius: 8px;
-    font-size: 12px;
-  }
-
-  .modal-actions {
     display: flex;
-    justify-content: flex-end;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .sheet-header {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .sheet-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .sheet-body {
+    padding: 16px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  .settings-section {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .settings-heading-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     gap: 8px;
   }
 
-  @media (max-width: 760px) {
-    .hide-narrow {
-      display: none;
-    }
+  .settings-heading {
+    margin: 0;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
 
-    .floating-toolbar {
-      gap: 6px;
-      padding: 5px 8px;
-    }
+  .settings-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 28px;
+  }
 
-    .floating-toolbar.with-traffic-lights {
-      padding-left: 78px;
-    }
+  .folder-add-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
 
-    .doc-body {
-      padding: 22px 22px 30px;
-    }
+  .folder-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+
+  .folder-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 8px 4px 12px;
+    min-height: 32px;
+  }
+
+  .folder-item + .folder-item {
+    border-top: 1px solid var(--line);
+  }
+
+  .folder-item-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .folder-item-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .editor-select {
+    font-family: var(--ui-font);
+    font-size: 13px;
+    color: var(--text);
+    background: var(--list);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 4px 8px;
+    cursor: pointer;
+  }
+
+  .link-dialog {
+    width: 100%;
+    max-width: 480px;
+    background: var(--reader);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .dialog-copy {
+    margin: 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .dialog-url {
+    display: block;
+    padding: 8px 12px;
+    background: var(--list);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    font-family: var(--mono-font);
+    font-size: 12px;
+    line-height: 1.5;
+    word-break: break-all;
+    user-select: all;
+  }
+
+  .dialog-error {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text);
+    padding: 8px 12px;
+    background: var(--list);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+
+  .dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
   }
 </style>

@@ -2,14 +2,14 @@
   import type { FileRow } from "$lib/types";
 
   const VIRTUAL_THRESHOLD = 200;
-  const ROW_HEIGHT = 50;
+  const ROW_HEIGHT = 52;
   const OVERSCAN = 8;
+  const SPECIAL_NAMES = new Set(["skill.md", "readme.md", "index.md"]);
 
   interface Props {
     items: FileRow[];
     selectedIndex: number;
     activeFileId: number | null;
-    showProjectName: boolean;
     onSelect: (index: number) => void;
     onOpen: (fileId: number, index: number) => void;
   }
@@ -18,14 +18,13 @@
     items,
     selectedIndex,
     activeFileId,
-    showProjectName,
     onSelect,
     onOpen,
   }: Props = $props();
 
   let viewportEl = $state<HTMLDivElement | null>(null);
   let scrollTop = $state(0);
-  let viewportHeight = $state(420);
+  let viewportHeight = $state(480);
 
   let isVirtualized = $derived(items.length > VIRTUAL_THRESHOLD);
   let totalHeight = $derived(items.length * ROW_HEIGHT);
@@ -48,9 +47,9 @@
   $effect(() => {
     const el = viewportEl;
     if (!el) return;
-    viewportHeight = el.clientHeight || 420;
+    viewportHeight = el.clientHeight || 480;
     const ro = new ResizeObserver(() => {
-      viewportHeight = el.clientHeight || 420;
+      viewportHeight = el.clientHeight || 480;
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -68,6 +67,19 @@
       el.scrollTop = bottom - el.clientHeight;
     }
   });
+
+  function parentFolder(item: FileRow): string {
+    const parts = item.relPath.split("/").filter(Boolean);
+    if (parts.length <= 1) return item.projectName;
+    return parts[parts.length - 2];
+  }
+
+  function displayTitle(item: FileRow): string {
+    if (SPECIAL_NAMES.has(item.fileName.toLowerCase())) {
+      return `${parentFolder(item)} / ${item.fileName}`;
+    }
+    return item.fileName;
+  }
 
   function formatRelativeTime(unixSecs: number): string {
     const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
@@ -109,8 +121,9 @@
           class={[
             "file-row",
             {
-              selected: startIndex + offset === selectedIndex,
-              active: item.id === activeFileId,
+              selected:
+                startIndex + offset === selectedIndex ||
+                item.id === activeFileId,
             },
           ]}
           style:height={`${ROW_HEIGHT}px`}
@@ -120,31 +133,29 @@
             onOpen(item.id, idx);
           }}
         >
-          <span
-            class={[
-              "status-glyph",
-              {
-                unread: item.status === "unread",
-                changed: item.status === "changed",
-              },
-            ]}
-            aria-label={item.status}
-          >
+          <span class="dot-slot">
             {#if item.status === "unread"}
-              &#9679;
+              <span class="unread-dot" aria-label="Unread"></span>
             {:else if item.status === "changed"}
-              ~
+              <span class="unread-dot changed-dot" aria-label="Changed"></span>
             {/if}
           </span>
 
           <span class="file-row-main">
             <span class="file-row-top">
-              <span class="file-row-name">{item.fileName}</span>
-              <span class="file-row-time">{formatRelativeTime(item.modifiedAt)}</span>
+              <span
+                class={[
+                  "file-row-name",
+                  { bold: item.status !== "read" },
+                ]}
+              >
+                {displayTitle(item)}
+              </span>
+              <span class="file-row-time">
+                {formatRelativeTime(item.modifiedAt)}
+              </span>
             </span>
-            <span class="file-row-sub">
-              {showProjectName ? `${item.projectName} · ${item.relPath}` : item.relPath}
-            </span>
+            <span class="file-row-sub">{parentFolder(item)}</span>
           </span>
         </button>
       {/each}
@@ -157,7 +168,7 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 4px 8px 8px;
+    padding: 8px;
   }
 
   .file-list-inner {
@@ -172,66 +183,44 @@
 
   .file-row {
     appearance: none;
-    position: relative;
     width: 100%;
-    border: 1px solid transparent;
+    border: 0;
     background: transparent;
     color: var(--text);
-    border-radius: 10px;
-    padding: 6px 9px 6px 11px;
+    border-radius: 6px;
+    padding: 8px 12px 8px 8px;
     display: flex;
     align-items: flex-start;
-    gap: 7px;
+    gap: 8px;
     text-align: left;
     cursor: pointer;
     font-family: var(--ui-font);
     flex-shrink: 0;
   }
 
-  .file-row:hover {
-    background: var(--glass-control);
-  }
-
-  .file-row.active {
-    background: var(--glass-control-hover);
-    border-color: var(--glass-border);
-  }
-
   .file-row.selected {
-    background: color-mix(in srgb, var(--accent) 13%, var(--glass-control-hover));
-    border-color: color-mix(in srgb, var(--accent) 42%, var(--glass-border));
+    background: var(--selected);
   }
 
-  .file-row.selected::before {
-    content: "";
-    position: absolute;
-    left: 2px;
-    top: 10px;
-    bottom: 10px;
-    width: 3px;
-    border-radius: 3px;
+  .dot-slot {
+    width: 6px;
+    height: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .unread-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
     background: var(--accent);
   }
 
-  .status-glyph {
-    width: 12px;
-    flex-shrink: 0;
-    text-align: center;
-    font-size: 10px;
-    line-height: 18px;
-    color: var(--muted);
-  }
-
-  .status-glyph.unread {
-    color: var(--accent);
-    font-size: 8px;
-  }
-
-  .status-glyph.changed {
-    color: var(--accent);
-    font-weight: 700;
-    font-size: 14px;
-    line-height: 17px;
+  .changed-dot {
+    background: transparent;
+    border: 1.5px solid var(--accent);
   }
 
   .file-row-main {
@@ -239,7 +228,7 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 4px;
   }
 
   .file-row-top {
@@ -251,20 +240,27 @@
 
   .file-row-name {
     font-size: 13px;
-    font-weight: 600;
+    line-height: 16px;
+    font-weight: 400;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
+  .file-row-name.bold {
+    font-weight: 600;
+  }
+
   .file-row-time {
     font-size: 11px;
+    line-height: 16px;
     color: var(--muted);
     flex-shrink: 0;
   }
 
   .file-row-sub {
-    font-size: 11px;
+    font-size: 12px;
+    line-height: 14px;
     color: var(--muted);
     white-space: nowrap;
     overflow: hidden;
