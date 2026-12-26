@@ -35,6 +35,7 @@
     createAutoHideSidebar,
     type AutoHideSidebarController,
   } from "$lib/autoHideSidebar";
+  import { formatDisplayFileName } from "$lib/fileLabels";
   import {
     isNativeMenuOpen,
     showFileListMenu,
@@ -148,6 +149,7 @@
   // Persisted core settings (SQLite single source of truth)
   let sidebarWidth = $state(DEFAULT_SIDEBAR_WIDTH);
   let fontSize = $state(DEFAULT_FONT_SIZE);
+  let sameTextSize = $state(true);
   let editorCommand = $state("default");
   let autoHideSidebar = $state(false);
   let showPaneNavigator = $state(true);
@@ -298,6 +300,9 @@
   );
   let focusedPane = $derived<DocumentPaneState | null>(
     panes.find((p) => p.paneId === focusedPaneId) ?? panes[0] ?? null,
+  );
+  let displayedFontSize = $derived(
+    focusedPane ? effectivePaneFontSize(focusedPane) : fontSize,
   );
   let docFontStack = $derived(
     docFont === "serif"
@@ -619,6 +624,7 @@
   function applySettingsSnapshot(s: AppSettings): void {
     sidebarWidth = clampSidebarWidth(s.sidebarWidth);
     fontSize = clampFontSize(s.fontSize);
+    sameTextSize = s.sameTextSize !== false;
     editorCommand = s.editorCommand;
     autoHideSidebar = s.autoHideSidebar;
     showPaneNavigator = s.showPaneNavigator !== false;
@@ -634,6 +640,7 @@
       editorCommand,
       autoHideSidebar,
       showPaneNavigator,
+      sameTextSize,
       sortBy,
       docFont,
       lineWidth,
@@ -750,8 +757,41 @@
     }, 150);
   }
 
+  function effectivePaneFontSize(pane: DocumentPaneState): number {
+    return sameTextSize ? fontSize : clampFontSize(pane.fontSize ?? fontSize);
+  }
+
   function setFontSize(next: number): void {
-    fontSize = clampFontSize(next);
+    const clamped = clampFontSize(next);
+    if (sameTextSize || !focusedPane) {
+      fontSize = clamped;
+      panes = panes.map((p) =>
+        p.fontSize !== undefined ? { ...p, fontSize: undefined } : p,
+      );
+      schedulePersistCoreSettings();
+    } else {
+      const targetId = focusedPane.paneId;
+      updatePane(targetId, { fontSize: clamped });
+    }
+  }
+
+  function setSameTextSize(next: boolean): void {
+    if (next) {
+      const target = focusedPane
+        ? effectivePaneFontSize(focusedPane)
+        : clampFontSize(fontSize);
+      fontSize = target;
+      panes = panes.map((p) =>
+        p.fontSize !== undefined ? { ...p, fontSize: undefined } : p,
+      );
+      sameTextSize = true;
+    } else {
+      const seed = clampFontSize(fontSize);
+      panes = panes.map((p) =>
+        p.fontSize !== undefined ? p : { ...p, fontSize: seed },
+      );
+      sameTextSize = false;
+    }
     schedulePersistCoreSettings();
   }
 
@@ -2714,8 +2754,8 @@
       onToggleEditMode: () => void togglePaneEdit(paneId),
       onOpenVersionHistory: () => void openCompareViewForPane(paneId),
       onToggleSerifFont: (next) => setDocFont(next),
-      onTextSizeLarger: () => setFontSize(fontSize + 1),
-      onTextSizeSmaller: () => setFontSize(fontSize - 1),
+      onTextSizeLarger: () => setFontSize(displayedFontSize + 1),
+      onTextSizeSmaller: () => setFontSize(displayedFontSize - 1),
       onTextSizeReset: () => setFontSize(DEFAULT_FONT_SIZE),
       onSelectLineWidth: (w) => setLineWidth(w),
     });
@@ -3086,12 +3126,12 @@
       }
       if (key === "=" || key === "+") {
         event.preventDefault();
-        setFontSize(fontSize + 1);
+        setFontSize(displayedFontSize + 1);
         return;
       }
       if (key === "-") {
         event.preventDefault();
-        setFontSize(fontSize - 1);
+        setFontSize(displayedFontSize - 1);
         return;
       }
       if (key === "0") {
@@ -3503,7 +3543,7 @@
     isMaximized={ctx.isMaximized}
     isHiddenByMax={maximizedPaneId !== null && !ctx.isMaximized}
     {stripRootEl}
-    {fontSize}
+    fontSize={effectivePaneFontSize(ctx.item)}
     {docFontStack}
     {lineWidth}
     historyBackupAvailable={historyStatus.enabled && historyStatus.healthy}
@@ -3574,7 +3614,13 @@
 {#snippet paneCardBody()}{/snippet}
 
 {#snippet paneMinimizedContent(ctx: { item: DocumentPaneState })}
-  <span class="minimized-label">{ctx.item.fileName}</span>
+  <span class="minimized-label">
+    {formatDisplayFileName(
+      ctx.item.fileName,
+      ctx.item.relPath,
+      ctx.item.projectName,
+    )}
+  </span>
 {/snippet}
 
 <div
@@ -3769,12 +3815,49 @@
             />
             <span>Same width</span>
           </label>
+          <div class="text-size-controls" role="group" aria-label="Text size">
+            <button
+              type="button"
+              class="icon-btn text-size-btn"
+              onclick={() => setFontSize(displayedFontSize - 1)}
+              disabled={displayedFontSize <= MIN_FONT_SIZE}
+              aria-label="Decrease text size"
+              data-tooltip
+            >
+              <Minus size={14} strokeWidth={1.75} />
+            </button>
+            <span class="text-size-value">{displayedFontSize}px</span>
+            <button
+              type="button"
+              class="icon-btn text-size-btn"
+              onclick={() => setFontSize(displayedFontSize + 1)}
+              disabled={displayedFontSize >= MAX_FONT_SIZE}
+              aria-label="Increase text size"
+              data-tooltip
+            >
+              <Plus size={14} strokeWidth={1.75} />
+            </button>
+          </div>
+          <label class="same-width-toggle">
+            <input
+              type="checkbox"
+              checked={sameTextSize}
+              onchange={(e) => {
+                setSameTextSize((e.currentTarget as HTMLInputElement).checked);
+              }}
+            />
+            <span>Same text size</span>
+          </label>
           <span class="pane-count-label" data-tauri-drag-region>
             {panes.length} open
           </span>
         {:else if focusedPane}
           <span class="reader-filename" data-tauri-drag-region>
-            {focusedPane.fileName}
+            {formatDisplayFileName(
+              focusedPane.fileName,
+              focusedPane.relPath,
+              focusedPane.projectName,
+            )}
           </span>
           {#if focusedPane.projectName && focusedPane.relPath}
             <span class="reader-path" data-tauri-drag-region>
@@ -3785,6 +3868,31 @@
       </div>
 
       <div class="reader-actions">
+        {#if panes.length === 1}
+          <div class="text-size-controls" role="group" aria-label="Text size">
+            <button
+              type="button"
+              class="icon-btn text-size-btn"
+              onclick={() => setFontSize(displayedFontSize - 1)}
+              disabled={displayedFontSize <= MIN_FONT_SIZE}
+              aria-label="Decrease text size"
+              data-tooltip
+            >
+              <Minus size={14} strokeWidth={1.75} />
+            </button>
+            <span class="text-size-value">{displayedFontSize}px</span>
+            <button
+              type="button"
+              class="icon-btn text-size-btn"
+              onclick={() => setFontSize(displayedFontSize + 1)}
+              disabled={displayedFontSize >= MAX_FONT_SIZE}
+              aria-label="Increase text size"
+              data-tooltip
+            >
+              <Plus size={14} strokeWidth={1.75} />
+            </button>
+          </div>
+        {/if}
         {#if panes.length >= 3}
           <button
             type="button"
@@ -3902,7 +4010,8 @@
           onToggleMinimize={togglePaneMinimize}
           maximizedId={maximizedPaneId}
           onReorder={handleReorderPanes}
-          getMinimizedLabel={(p) => p.fileName}
+          getMinimizedLabel={(p) =>
+            formatDisplayFileName(p.fileName, p.relPath, p.projectName)}
           ariaLabel="Open documents"
           translucent={readerTranslucent}
           header={paneCardHeader}
@@ -4404,19 +4513,19 @@
               <button
                 type="button"
                 class="icon-btn"
-                onclick={() => setFontSize(fontSize - 1)}
-                disabled={fontSize <= MIN_FONT_SIZE}
+                onclick={() => setFontSize(displayedFontSize - 1)}
+                disabled={displayedFontSize <= MIN_FONT_SIZE}
                 aria-label="Decrease text size"
                 data-tooltip
               >
                 <Minus size={16} strokeWidth={1.75} />
               </button>
-              <span class="stepper-value">{fontSize}px</span>
+              <span class="stepper-value">{displayedFontSize}px</span>
               <button
                 type="button"
                 class="icon-btn"
-                onclick={() => setFontSize(fontSize + 1)}
-                disabled={fontSize >= MAX_FONT_SIZE}
+                onclick={() => setFontSize(displayedFontSize + 1)}
+                disabled={displayedFontSize >= MAX_FONT_SIZE}
                 aria-label="Increase text size"
                 data-tooltip
               >
@@ -5109,6 +5218,33 @@
     margin: 0;
     accent-color: var(--accent);
     cursor: pointer;
+  }
+
+  .text-size-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: 28px;
+    padding: 0 4px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: transparent;
+    flex-shrink: 0;
+  }
+
+  .text-size-btn {
+    width: 22px;
+    height: 22px;
+  }
+
+  .text-size-value {
+    min-width: 34px;
+    text-align: center;
+    font-family: var(--mono-font);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+    user-select: none;
   }
 
   .pane-count-label {

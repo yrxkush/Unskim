@@ -25,6 +25,7 @@
     saving: boolean;
     historyBackupAvailable: boolean;
     translucent?: boolean;
+    fontSize?: number;
     conflict: { diskHash: string; diskContent: string | null } | null;
     saveError: string | null;
     previewDoc: RenderedDocument | null;
@@ -44,6 +45,7 @@
     saving,
     historyBackupAvailable,
     translucent = false,
+    fontSize = 17,
     conflict,
     saveError,
     previewDoc,
@@ -68,11 +70,27 @@
 
   let view: EditorView | null = null;
   const readOnlyCompartment = new Compartment();
+  const fontSizeCompartment = new Compartment();
   let applyingExternalReset = false;
   let lastSourceKey = "";
   let lastReadOnly: boolean | null = null;
+  let lastAppliedFontSize = 17;
+  let fontScrollRafId: number | null = null;
   let lastReportedDirty = false;
   let lastConflictHash: string | null = null;
+
+  function fontSizeTheme(size: number) {
+    const clamped = Math.min(24, Math.max(13, Math.round(size)));
+    const gutterSize = Math.max(11, Math.round(clamped * 0.78));
+    return EditorView.theme({
+      "&": {
+        fontSize: `${clamped}px`,
+      },
+      ".cm-gutters": {
+        fontSize: `${gutterSize}px`,
+      },
+    });
+  }
 
   const calmTheme = EditorView.theme({
     "&": {
@@ -80,7 +98,6 @@
       backgroundColor: "var(--reader)",
       color: "var(--text)",
       fontFamily: "var(--mono-font)",
-      fontSize: "13px",
     },
     "&.cm-focused": {
       outline: "none",
@@ -103,7 +120,6 @@
       color: "var(--muted)",
       borderRight: "1px solid var(--line)",
       fontFamily: "var(--mono-font)",
-      fontSize: "12px",
     },
     ".cm-lineNumbers .cm-gutterElement": {
       padding: "0 8px 0 12px",
@@ -211,6 +227,7 @@
     currentText = initialContent;
     lastSourceKey = sourceKey(fileName, source);
     lastReadOnly = source.readOnly;
+    lastAppliedFontSize = fontSize;
     reportDirty(false);
 
     const state = EditorState.create({
@@ -223,6 +240,7 @@
         markdown(),
         EditorView.lineWrapping,
         calmTheme,
+        fontSizeCompartment.of(fontSizeTheme(fontSize)),
         syntaxHighlighting(markdownHighlight),
         readOnlyCompartment.of(readOnlyExtensions(source.readOnly)),
         keymap.of([
@@ -255,6 +273,10 @@
     document.addEventListener("keydown", handleDocumentKeydown, true);
 
     return () => {
+      if (fontScrollRafId !== null) {
+        cancelAnimationFrame(fontScrollRafId);
+        fontScrollRafId = null;
+      }
       document.removeEventListener("keydown", handleDocumentKeydown, true);
       view?.destroy();
       view = null;
@@ -297,6 +319,29 @@
   });
 
   $effect(() => {
+    const nextSize = fontSize;
+    if (!view || nextSize === lastAppliedFontSize) return;
+    const scroller = view.scrollDOM;
+    const maxPrev = scroller.scrollHeight - scroller.clientHeight;
+    const ratio = maxPrev > 0 ? scroller.scrollTop / maxPrev : 0;
+    const prevTop = scroller.scrollTop;
+    lastAppliedFontSize = nextSize;
+    view.dispatch({
+      effects: fontSizeCompartment.reconfigure(fontSizeTheme(nextSize)),
+    });
+    if (fontScrollRafId !== null) {
+      cancelAnimationFrame(fontScrollRafId);
+    }
+    fontScrollRafId = requestAnimationFrame(() => {
+      fontScrollRafId = null;
+      if (!view) return;
+      const s = view.scrollDOM;
+      const maxNext = Math.max(0, s.scrollHeight - s.clientHeight);
+      s.scrollTop = maxPrev > 0 ? Math.round(ratio * maxNext) : prevTop;
+    });
+  });
+
+  $effect(() => {
     const nextConflictHash = conflict?.diskHash ?? null;
     if (nextConflictHash !== lastConflictHash) {
       lastConflictHash = nextConflictHash;
@@ -305,7 +350,7 @@
   });
 </script>
 
-<div class={["editor-shell", { translucent }]}>
+<div class={["editor-shell", { translucent }]} style:--doc-font-size={`${fontSize}px`}>
   <header class="editor-header" data-tauri-drag-region>
     <div class="header-title-group" data-tauri-drag-region>
       <span class="header-file-name">{fileName}</span>
@@ -707,7 +752,7 @@
     border: 1px solid var(--line);
     border-radius: 6px;
     font-family: var(--mono-font);
-    font-size: 13px;
+    font-size: var(--doc-font-size, 17px);
     line-height: 1.5;
     white-space: pre-wrap;
     overflow-wrap: anywhere;

@@ -282,6 +282,7 @@ export interface AppSettings {
   editorCommand: string;
   autoHideSidebar: boolean;
   showPaneNavigator: boolean;
+  sameTextSize: boolean;
   sortBy: SortMode;
   docFont: DocFont;
   lineWidth: LineWidth;
@@ -351,4 +352,5 @@ export interface DocumentPaneState {
   editorPreviewDoc: RenderedDocument | null;
   editorSavedSinceOpen: boolean;
   visibleMarkedRead: boolean;
+  fontSize?: number;
 }

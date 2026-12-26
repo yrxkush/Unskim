@@ -1,11 +1,15 @@
 <script lang="ts">
   import FileDiff from "@lucide/svelte/icons/file-diff";
+  import {
+    formatDisplayFileName,
+    formatParentFolder,
+    isNestedSpecialFile,
+  } from "$lib/fileLabels";
   import type { FileRow } from "$lib/types";
 
   const VIRTUAL_THRESHOLD = 200;
   const ROW_HEIGHT = 52;
   const OVERSCAN = 8;
-  const SPECIAL_NAMES = new Set(["skill.md", "readme.md", "index.md"]);
 
   interface Props {
     items: FileRow[];
@@ -81,35 +85,15 @@
     }
   });
 
-  function relPathParts(item: FileRow): string[] {
-    return item.relPath.split("/").filter(Boolean);
-  }
-
-  function parentFolder(item: FileRow): string {
-    const parts = relPathParts(item);
-    if (parts.length <= 1) return item.projectName;
-    return parts[parts.length - 2];
-  }
-
-  function isNestedSpecial(item: FileRow): boolean {
-    return (
-      SPECIAL_NAMES.has(item.fileName.toLowerCase()) &&
-      relPathParts(item).length > 1
-    );
-  }
-
   function displayTitle(item: FileRow): string {
-    if (isNestedSpecial(item)) {
-      return `${parentFolder(item)} / ${item.fileName}`;
-    }
-    return item.fileName;
+    return formatDisplayFileName(item.fileName, item.relPath, item.projectName);
   }
 
   function formatSubtitle(item: FileRow): string {
-    if (isNestedSpecial(item)) {
+    if (isNestedSpecialFile(item.fileName, item.relPath)) {
       return item.projectName;
     }
-    return parentFolder(item);
+    return formatParentFolder(item.relPath, item.projectName);
   }
 
   function formatDiffCount(item: FileRow): string {

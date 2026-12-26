@@ -1,6 +1,7 @@
 <script lang="ts">
   import { flip } from "svelte/animate";
   import { onMount, tick } from "svelte";
+  import { formatDisplayFileName } from "$lib/fileLabels";
   import {
     MOTION_DURATION_MS,
     motionEase,
@@ -69,6 +70,11 @@
     panes.map((pane, idx) => ({
       pane,
       idx,
+      displayName: formatDisplayFileName(
+        pane.fileName,
+        pane.relPath,
+        pane.projectName,
+      ),
       isFocused: pane.paneId === focusedPaneId,
       isVisible: visibleSet.has(pane.paneId),
       isMinimized: minimizedSet.has(pane.paneId),
@@ -368,14 +374,14 @@
           duration: entry.isDragging || prefersReducedMotion() ? 0 : MOTION_DURATION_MS,
           easing: motionEase,
         }}
-        title={`${entry.idx + 1}. ${entry.pane.fileName}${entry.pane.relPath ? ` — ${entry.pane.relPath}` : ""}`}
+        title={`${entry.idx + 1}. ${entry.displayName}${entry.pane.relPath ? ` — ${entry.pane.relPath}` : ""}`}
         aria-current={entry.isFocused ? "true" : undefined}
         {@attach getChipAttachment(entry.pane.paneId)}
         onpointerdown={(e) => handlePointerDown(entry.pane.paneId, e)}
         onclick={() => handleChipClick(entry.pane.paneId)}
         onkeydown={(e) => handleChipKeydown(entry.pane.paneId, e)}
       >
-        <span class="nav-name">{entry.pane.fileName}</span>
+        <span class="nav-name">{entry.displayName}</span>
         {#if entry.pane.editorDirty}
           <span class="nav-dot dot-unsaved" aria-label="Unsaved"></span>
         {/if}

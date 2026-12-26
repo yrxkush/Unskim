@@ -18,6 +18,7 @@
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import X from "@lucide/svelte/icons/x";
   import EditorPane from "$lib/EditorPane.svelte";
+  import { formatDisplayFileName } from "$lib/fileLabels";
   import type {
     CommentRow,
     DocumentDiff,
@@ -158,6 +159,8 @@
 
   let lastPlainDocKey = "";
   let lastRestoredIdentity = "";
+  let lastTrackedFontSize: number | null = null;
+  let fontScrollRafId: number | null = null;
   let restoringScroll = false;
   let restoreToken = 0;
   let restoreRafId: number | null = null;
@@ -167,7 +170,11 @@
     pane.editMode && pane.editorSource !== null && pane.indexedFileId !== null,
   );
   let displayName = $derived(
-    pane.fileName || pane.document?.fileName || pane.relPath || "Untitled",
+    formatDisplayFileName(
+      pane.fileName || pane.document?.fileName || pane.relPath || "Untitled",
+      pane.relPath,
+      pane.projectName,
+    ),
   );
   let pathTooltip = $derived(
     pane.relPath
@@ -357,6 +364,46 @@
     });
   });
 
+  // Preserve scroll ratio when reading text size changes.
+  $effect.pre(() => {
+    const nextSize = fontSize;
+    const prevSize = lastTrackedFontSize;
+    lastTrackedFontSize = nextSize;
+    if (prevSize === null || prevSize === nextSize || isEditing || restoringScroll) {
+      return;
+    }
+    const el = bodyEl;
+    if (!el) return;
+    const maxPrev = el.scrollHeight - el.clientHeight;
+    const ratio = maxPrev > 0 ? el.scrollTop / maxPrev : 0;
+    const prevTop = el.scrollTop;
+    const token = ++restoreToken;
+    if (fontScrollRafId !== null) {
+      cancelAnimationFrame(fontScrollRafId);
+      fontScrollRafId = null;
+    }
+    restoringScroll = true;
+    void tick().then(() => {
+      if (token !== restoreToken) return;
+      const run = () => {
+        fontScrollRafId = null;
+        if (token !== restoreToken) return;
+        if (bodyEl === el && !isEditing) {
+          const maxNext = Math.max(0, el.scrollHeight - el.clientHeight);
+          const nextTop = maxPrev > 0 ? Math.round(ratio * maxNext) : prevTop;
+          el.scrollTop = nextTop;
+          onScrollTopChange?.(pane.paneId, nextTop);
+        }
+        restoringScroll = false;
+      };
+      if (typeof requestAnimationFrame === "function") {
+        fontScrollRafId = requestAnimationFrame(run);
+      } else {
+        run();
+      }
+    });
+  });
+
   // Cancel any pending scroll-restore frame on unmount.
   $effect(() => {
     return () => {
@@ -364,6 +411,10 @@
       if (restoreRafId !== null) {
         cancelAnimationFrame(restoreRafId);
         restoreRafId = null;
+      }
+      if (fontScrollRafId !== null) {
+        cancelAnimationFrame(fontScrollRafId);
+        fontScrollRafId = null;
       }
       restoringScroll = false;
     };
@@ -694,6 +745,7 @@
             saving={pane.editorSaving}
             {historyBackupAvailable}
             {translucent}
+            {fontSize}
             conflict={pane.editorConflict}
             saveError={pane.editorSaveError}
             previewDoc={pane.editorPreviewDoc}

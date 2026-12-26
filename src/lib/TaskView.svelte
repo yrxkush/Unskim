@@ -4,6 +4,7 @@
   import type { TransitionConfig } from "svelte/transition";
   import GripVertical from "@lucide/svelte/icons/grip-vertical";
   import X from "@lucide/svelte/icons/x";
+  import { formatDisplayFileName } from "$lib/fileLabels";
   import {
     MOTION_DURATION_MS,
     motionDuration,
@@ -70,6 +71,11 @@
     panes.map((pane, idx) => ({
       pane,
       idx,
+      displayName: formatDisplayFileName(
+        pane.fileName,
+        pane.relPath,
+        pane.projectName,
+      ),
       isSelected: idx === selectedIndex,
       isFocused: pane.paneId === focusedPaneId,
       hasChanges: pane.diff !== null && pane.diff.hunkCount > 0,
@@ -535,14 +541,14 @@
           type="button"
           class="tile-open-btn"
           tabindex={entry.isSelected ? 0 : -1}
-          aria-label={`${entry.idx + 1}. ${entry.pane.fileName}`}
+          aria-label={`${entry.idx + 1}. ${entry.displayName}`}
           {@attach getTileBtnAttachment(entry.pane.paneId)}
           onfocus={() => (selectedIndex = entry.idx)}
           onclick={() => handleTileClick(entry.pane.paneId)}
         >
           <span class="tile-header">
             <span class="tile-num">{entry.idx + 1}</span>
-            <span class="tile-name">{entry.pane.fileName}</span>
+            <span class="tile-name">{entry.displayName}</span>
             {#if entry.pane.editorDirty}
               <span class="tile-dot dot-unsaved" aria-label="Unsaved"></span>
             {/if}
@@ -567,7 +573,7 @@
         <button
           type="button"
           class="tile-grip-btn"
-          aria-label={`Reorder ${entry.pane.fileName}`}
+          aria-label={`Reorder ${entry.displayName}`}
           title="Drag to reorder (or Alt+Arrow)"
           onpointerdown={(e) => handleGripPointerDown(entry.pane.paneId, e)}
           onkeydown={(e) => handleGripKeydown(entry.pane.paneId, e)}
@@ -578,7 +584,7 @@
         <button
           type="button"
           class="tile-close-btn"
-          aria-label={`Close ${entry.pane.fileName}`}
+          aria-label={`Close ${entry.displayName}`}
           onclick={() => onClosePane(entry.pane.paneId)}
         >
           <X size={14} strokeWidth={1.75} />
