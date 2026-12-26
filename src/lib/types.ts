@@ -54,16 +54,37 @@ export interface FileRow {
 
 export type DiffLineKind = "equal" | "insert" | "delete";
 
+export interface InlineSpan {
+  text: string;
+  changed: boolean;
+}
+
 export interface DiffLine {
   kind: DiffLineKind;
   oldLine: number | null;
   newLine: number | null;
   text: string;
+  spans: InlineSpan[];
+  hunkIndex: number | null;
+}
+
+export interface SplitDiffCell {
+  lineNo: number | null;
+  kind: DiffLineKind;
+  text: string;
+  spans: InlineSpan[];
+  hunkIndex: number | null;
+}
+
+export interface SplitDiffRow {
+  left: SplitDiffCell | null;
+  right: SplitDiffCell | null;
   hunkIndex: number | null;
 }
 
 export interface DocumentDiff {
   lines: DiffLine[];
+  splitRows: SplitDiffRow[];
   addedLines: number;
   removedLines: number;
   hunkCount: number;

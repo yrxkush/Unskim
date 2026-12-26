@@ -1,4 +1,5 @@
 <script lang="ts">
+  import FileDiff from "@lucide/svelte/icons/file-diff";
   import type { FileRow } from "$lib/types";
 
   const VIRTUAL_THRESHOLD = 200;
@@ -12,6 +13,7 @@
     activeFileId: number | null;
     onSelect: (index: number) => void;
     onOpen: (fileId: number, index: number) => void;
+    onOpenDiff?: (fileId: number, index: number) => void;
   }
 
   let {
@@ -20,6 +22,7 @@
     activeFileId,
     onSelect,
     onOpen,
+    onOpenDiff,
   }: Props = $props();
 
   let viewportEl = $state<HTMLDivElement | null>(null);
@@ -82,18 +85,16 @@
   }
 
   function formatSubtitle(item: FileRow): string {
-    const folder = parentFolder(item);
-    if (item.status !== "changed") return folder;
+    return parentFolder(item);
+  }
+
+  function formatDiffCount(item: FileRow): string {
     if (item.diffAdded > 0 && item.diffRemoved > 0) {
-      return `${folder} · ${item.diffAdded} new, ${item.diffRemoved} removed`;
+      return `+${item.diffAdded} -${item.diffRemoved}`;
     }
-    if (item.diffAdded > 0) {
-      return `${folder} · ${item.diffAdded} new ${item.diffAdded === 1 ? "line" : "lines"}`;
-    }
-    if (item.diffRemoved > 0) {
-      return `${folder} · ${item.diffRemoved} removed`;
-    }
-    return folder;
+    if (item.diffAdded > 0) return `+${item.diffAdded}`;
+    if (item.diffRemoved > 0) return `-${item.diffRemoved}`;
+    return "";
   }
 
   function formatRelativeTime(unixSecs: number): string {
@@ -129,10 +130,10 @@
         : undefined}
     >
       {#each visibleSlice as item, offset (item.id)}
-        <button
-          type="button"
+        <div
           role="option"
           aria-selected={startIndex + offset === selectedIndex}
+          tabindex="-1"
           class={[
             "file-row",
             {
@@ -142,37 +143,68 @@
             },
           ]}
           style:height={`${ROW_HEIGHT}px`}
-          onclick={() => {
-            const idx = startIndex + offset;
-            onSelect(idx);
-            onOpen(item.id, idx);
-          }}
         >
-          <span class="dot-slot">
-            {#if item.status === "unread"}
-              <span class="unread-dot" aria-label="Unread"></span>
-            {:else if item.status === "changed"}
-              <span class="unread-dot changed-dot" aria-label="Changed"></span>
-            {/if}
-          </span>
+          <button
+            type="button"
+            class="file-row-hit"
+            onclick={() => {
+              const idx = startIndex + offset;
+              onSelect(idx);
+              onOpen(item.id, idx);
+            }}
+          >
+            <span class="dot-slot">
+              {#if item.status === "unread"}
+                <span class="unread-dot" aria-label="Unread"></span>
+              {:else if item.status === "changed"}
+                <span class="unread-dot changed-dot" aria-label="Changed"></span>
+              {/if}
+            </span>
 
-          <span class="file-row-main">
-            <span class="file-row-top">
-              <span
-                class={[
-                  "file-row-name",
-                  { bold: item.status !== "read" },
-                ]}
-              >
-                {displayTitle(item)}
+            <span class="file-row-main">
+              <span class="file-row-top">
+                <span
+                  class={[
+                    "file-row-name",
+                    { bold: item.status !== "read" },
+                  ]}
+                >
+                  {displayTitle(item)}
+                </span>
+                <span class="file-row-time">
+                  {formatRelativeTime(item.modifiedAt)}
+                </span>
               </span>
-              <span class="file-row-time">
-                {formatRelativeTime(item.modifiedAt)}
+              <span class="file-row-sub-row">
+                <span class="file-row-sub">{formatSubtitle(item)}</span>
               </span>
             </span>
-            <span class="file-row-sub">{formatSubtitle(item)}</span>
-          </span>
-        </button>
+          </button>
+
+          {#if item.status === "changed"}
+            <button
+              type="button"
+              class="diff-chip-btn"
+              aria-label="Show changes"
+              title="Show changes"
+              onclick={(e) => {
+                e.stopPropagation();
+                const idx = startIndex + offset;
+                onSelect(idx);
+                if (onOpenDiff) {
+                  onOpenDiff(item.id, idx);
+                } else {
+                  onOpen(item.id, idx);
+                }
+              }}
+            >
+              <FileDiff size={14} strokeWidth={1.75} />
+              {#if formatDiffCount(item)}
+                <span class="diff-chip-count">{formatDiffCount(item)}</span>
+              {/if}
+            </button>
+          {/if}
+        </div>
       {/each}
     </div>
   </div>
@@ -197,24 +229,68 @@
   }
 
   .file-row {
-    appearance: none;
     width: 100%;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding-right: 4px;
+    flex-shrink: 0;
+  }
+
+  .file-row.selected {
+    background: var(--selected);
+  }
+
+  .file-row-hit {
+    appearance: none;
+    flex: 1;
+    min-width: 0;
+    height: 100%;
     border: 0;
     background: transparent;
     color: var(--text);
     border-radius: 6px;
-    padding: 8px 12px 8px 8px;
+    padding: 8px 4px 8px 8px;
     display: flex;
     align-items: flex-start;
     gap: 8px;
     text-align: left;
     cursor: pointer;
     font-family: var(--ui-font);
+  }
+
+  .file-row-sub-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .diff-chip-btn {
+    appearance: none;
+    border: 1px solid var(--line);
+    background: var(--reader);
+    color: var(--muted);
+    border-radius: 6px;
+    padding: 4px 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--mono-font);
+    font-size: 11px;
+    line-height: 1;
+    cursor: pointer;
     flex-shrink: 0;
   }
 
-  .file-row.selected {
-    background: var(--selected);
+  .diff-chip-btn:hover {
+    color: var(--text);
+    background: var(--sidebar);
+  }
+
+  .diff-chip-count {
+    white-space: nowrap;
   }
 
   .dot-slot {

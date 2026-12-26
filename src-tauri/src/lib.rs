@@ -356,43 +356,62 @@ async fn open_indexed_file(app: AppHandle, file_id: i64) -> Result<IndexedOpenRe
                 .map_err(|err| format!("Could not open file: {err}"))?
         };
 
-        let previous = {
+        // Keep the last-reviewed snapshot intact for changed files until Mark reviewed (r).
+        // Brand-new files (no snapshot yet) are marked read and save their initial snapshot.
+        let (diff, baseline_to_store) = {
             let db = state
                 .db
                 .lock()
                 .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-            db.get_snapshot(file_id)
-                .map_err(|err| format!("Could not read previous snapshot: {err}"))?
-        };
+            let previous = db
+                .get_snapshot(file_id)
+                .map_err(|err| format!("Could not read previous snapshot: {err}"))?;
+            drop(db);
 
-        let current_bytes = opened.raw_bytes;
-        let diff = match (&previous, &current_bytes) {
-            (Some(old_bytes), Some(new_bytes)) if old_bytes != new_bytes => {
-                compute_diff(old_bytes, new_bytes).filter(|d| d.hunk_count > 0)
-            }
-            _ => None,
-        };
-        let baseline_to_store = if diff.is_some() {
-            previous
-        } else {
-            current_bytes.clone()
-        };
+            let current_bytes = opened.raw_bytes;
+            let computed_diff = match (&previous, &current_bytes) {
+                (Some(old_bytes), Some(new_bytes)) if old_bytes != new_bytes => {
+                    compute_diff(old_bytes, new_bytes).filter(|d| d.hunk_count > 0)
+                }
+                _ => None,
+            };
 
-        {
             let db = state
                 .db
                 .lock()
                 .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-            db.mark_read_with_snapshot(file_id, current_bytes.as_deref())
-                .map_err(|err| format!("Could not mark file read: {err}"))?;
-            if current_bytes.is_none() {
-                let _ = db.clear_snapshot(file_id);
+            match (&previous, &computed_diff) {
+                (None, _) => {
+                    // Brand-new file: mark read and save the first snapshot (no diff).
+                    db.mark_read_with_snapshot(file_id, current_bytes.as_deref())
+                        .map_err(|err| format!("Could not mark file read: {err}"))?;
+                    if current_bytes.is_none() {
+                        let _ = db.clear_snapshot(file_id);
+                    }
+                }
+                (Some(_), Some(d)) => {
+                    // Changed file: keep old snapshot and changed status until Mark reviewed.
+                    let _ = db.set_file_diff_counts(file_id, d.added_lines, d.removed_lines);
+                }
+                (Some(_), None) => {
+                    // Unchanged since snapshot: leave snapshot untouched.
+                    if current_bytes.is_some() {
+                        db.mark_read_with_snapshot(file_id, None)
+                            .map_err(|err| format!("Could not mark file read: {err}"))?;
+                    }
+                }
             }
             if let Some(bytes) = &current_bytes {
                 let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(bytes));
             }
             let _ = db.set_raw_setting("last_indexed_file_id", &file_id.to_string());
-        }
+            let baseline = if computed_diff.is_some() {
+                previous
+            } else {
+                current_bytes
+            };
+            (computed_diff, baseline)
+        };
 
         if let Ok(mut baselines) = state.session_baselines.lock() {
             if let Some(bytes) = baseline_to_store {
@@ -444,16 +463,16 @@ async fn get_indexed_diff(app: AppHandle, file_id: i64) -> Result<Option<Documen
             return Ok(None);
         };
         let baseline = state
-            .session_baselines
+            .db
             .lock()
             .ok()
-            .and_then(|map| map.get(file_id))
+            .and_then(|db| db.get_snapshot(file_id).ok().flatten())
             .or_else(|| {
                 state
-                    .db
+                    .session_baselines
                     .lock()
                     .ok()
-                    .and_then(|db| db.get_snapshot(file_id).ok().flatten())
+                    .and_then(|map| map.get(file_id))
             });
         let Some(old_bytes) = baseline else {
             return Ok(None);
@@ -513,16 +532,35 @@ async fn reload_indexed_document(
             }),
             ReloadResult::Updated { document } => {
                 let baseline = state
-                    .session_baselines
+                    .db
                     .lock()
                     .ok()
-                    .and_then(|map| map.get(indexed_file_id));
+                    .and_then(|db| db.get_snapshot(indexed_file_id).ok().flatten())
+                    .or_else(|| {
+                        state
+                            .session_baselines
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(indexed_file_id))
+                    });
                 let diff = match (baseline, raw_bytes) {
                     (Some(old_bytes), Some(new_bytes)) if old_bytes != new_bytes => {
                         compute_diff(&old_bytes, &new_bytes).filter(|d| d.hunk_count > 0)
                     }
                     _ => None,
                 };
+                if let Ok(db) = state.db.lock() {
+                    if let Some(d) = &diff {
+                        let _ = db.set_file_diff_counts(
+                            indexed_file_id,
+                            d.added_lines,
+                            d.removed_lines,
+                        );
+                    } else {
+                        let _ = db.set_file_diff_counts(indexed_file_id, 0, 0);
+                    }
+                }
+                let _ = app.emit("inbox-updated", ());
                 Ok(IndexedReloadResult {
                     status: "updated",
                     document: Some(document),
@@ -533,6 +571,54 @@ async fn reload_indexed_document(
     })
     .await
     .map_err(|err| format!("Could not reload file: {err}"))?
+}
+
+#[tauri::command]
+async fn mark_reviewed(app: AppHandle, file_id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer in the inbox. Refresh the list.".to_string())?
+        };
+
+        let current_bytes =
+            read_contained_bytes_for_diff(&target.canonical_path, &target.project_root);
+
+        {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.mark_read_with_snapshot(file_id, current_bytes.as_deref())
+                .map_err(|err| format!("Could not mark file reviewed: {err}"))?;
+            if current_bytes.is_none() {
+                let _ = db.clear_snapshot(file_id);
+            }
+            if let Some(bytes) = &current_bytes {
+                let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(bytes));
+            }
+        }
+
+        if let Ok(mut baselines) = state.session_baselines.lock() {
+            if let Some(bytes) = current_bytes {
+                baselines.insert(file_id, bytes);
+            } else {
+                baselines.remove(file_id);
+            }
+        }
+
+        let _ = app.emit("inbox-updated", ());
+        sync_dock_badge(&app);
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("Could not mark file reviewed: {err}"))?
 }
 
 #[tauri::command]
@@ -1631,6 +1717,7 @@ pub fn run() {
             set_comment_status,
             delete_comment,
             copy_comments_for_agent,
+            mark_reviewed,
             mark_read,
             mark_unread,
             mark_all_read,

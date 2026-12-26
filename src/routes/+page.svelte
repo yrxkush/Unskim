@@ -44,6 +44,7 @@
     ReloadResult,
     RenderedDocument,
     SearchHit,
+    SplitDiffRow,
   } from "$lib/types";
 
   type ViewMode = "inbox" | "all" | number;
@@ -66,8 +67,9 @@
   const SAFE_DATA_URI = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
   const ALLOWED_LINK_SCHEME = /^(https?:\/\/|mailto:)/i;
   const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
-  const MAX_DIFF_LINES_DEFAULT = 600;
-  const DIFF_CONTEXT_LINES = 3;
+  const DIFF_CONTEXT_LINES = 2;
+  const DIFF_COLLAPSE_MIN_RUN = 6;
+  const READER_SPLIT_BREAKPOINT = 800;
   const MAX_PLAIN_TEXT_PREVIEW = 262_144;
 
   const EDITORS = [
@@ -151,7 +153,8 @@
   let docArticleEl = $state<HTMLElement | null>(null);
   let readerPaneEl = $state<HTMLElement | null>(null);
 
-  let showAllDiffLines = $state(false);
+  let expandedDiffRuns = $state<number[]>([]);
+  let readerWidth = $state(900);
   let showFullPlainText = $state(false);
   let docRenderKey = $state(0);
 
@@ -200,31 +203,69 @@
       ? "Charter, ui-serif, Georgia, serif"
       : '-apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif',
   );
-  let diffTruncated = $derived(
-    activeDiff !== null &&
-      activeDiff.lines.length > MAX_DIFF_LINES_DEFAULT &&
-      !showAllDiffLines,
-  );
-  let displayedDiffEntries = $derived.by(() => {
-    if (!activeDiff) return [];
-    const lines = activeDiff.lines;
-    if (lines.length <= MAX_DIFF_LINES_DEFAULT || showAllDiffLines) {
-      return lines.map((line, idx) => ({ line, idx }));
-    }
-    const keep = new Uint8Array(lines.length);
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i].hunkIndex !== null) {
-        const start = Math.max(0, i - DIFF_CONTEXT_LINES);
-        const end = Math.min(lines.length - 1, i + DIFF_CONTEXT_LINES);
-        for (let j = start; j <= end; j++) keep[j] = 1;
+  let readerSplitMode = $derived(readerWidth >= READER_SPLIT_BREAKPOINT);
+
+  type DisplayDiffItem<T> =
+    | { kind: "row"; row: T; idx: number }
+    | { kind: "collapsed"; runId: number; count: number };
+
+  function buildCollapsibleItems<T extends { hunkIndex: number | null }>(
+    rows: T[],
+    expandedRuns: number[],
+  ): DisplayDiffItem<T>[] {
+    const out: DisplayDiffItem<T>[] = [];
+    const expanded = new Set(expandedRuns);
+    let i = 0;
+    while (i < rows.length) {
+      if (rows[i].hunkIndex !== null) {
+        out.push({ kind: "row", row: rows[i], idx: i });
+        i++;
+        continue;
+      }
+      const start = i;
+      while (i < rows.length && rows[i].hunkIndex === null) i++;
+      const end = i; // exclusive
+      const runLen = end - start;
+      const keepLeading = start === 0 ? 0 : DIFF_CONTEXT_LINES;
+      const keepTrailing = end === rows.length ? 0 : DIFF_CONTEXT_LINES;
+      const collapsibleCount = runLen - keepLeading - keepTrailing;
+
+      if (collapsibleCount < DIFF_COLLAPSE_MIN_RUN || expanded.has(start)) {
+        for (let k = start; k < end; k++) {
+          out.push({ kind: "row", row: rows[k], idx: k });
+        }
+      } else {
+        for (let k = start; k < start + keepLeading; k++) {
+          out.push({ kind: "row", row: rows[k], idx: k });
+        }
+        out.push({ kind: "collapsed", runId: start, count: collapsibleCount });
+        for (let k = end - keepTrailing; k < end; k++) {
+          out.push({ kind: "row", row: rows[k], idx: k });
+        }
       }
     }
-    const result: Array<{ line: (typeof lines)[number]; idx: number }> = [];
-    for (let i = 0; i < lines.length; i++) {
-      if (keep[i]) result.push({ line: lines[i], idx: i });
+    return out;
+  }
+
+  let displayedSplitItems = $derived(
+    activeDiff
+      ? buildCollapsibleItems<SplitDiffRow>(
+          activeDiff.splitRows ?? [],
+          expandedDiffRuns,
+        )
+      : [],
+  );
+  let displayedUnifiedItems = $derived(
+    activeDiff
+      ? buildCollapsibleItems(activeDiff.lines, expandedDiffRuns)
+      : [],
+  );
+
+  function expandDiffRun(runId: number): void {
+    if (!expandedDiffRuns.includes(runId)) {
+      expandedDiffRuns = [...expandedDiffRuns, runId];
     }
-    return result;
-  });
+  }
   let plainTextTruncated = $derived(
     doc !== null &&
       doc.mode === "plainText" &&
@@ -268,6 +309,15 @@
       }
     };
     mediaQuery.addEventListener("change", onSchemeChange);
+
+    let readerObserver: ResizeObserver | null = null;
+    if (readerPaneEl) {
+      readerWidth = readerPaneEl.clientWidth || 900;
+      readerObserver = new ResizeObserver(() => {
+        if (readerPaneEl) readerWidth = readerPaneEl.clientWidth || 900;
+      });
+      readerObserver.observe(readerPaneEl);
+    }
 
     const unlisteners: UnlistenFn[] = [];
     let disposed = false;
@@ -340,6 +390,7 @@
       disposed = true;
       window.removeEventListener("resize", syncViewport);
       mediaQuery.removeEventListener("change", onSchemeChange);
+      readerObserver?.disconnect();
       if (refreshTimer) clearTimeout(refreshTimer);
       if (fontSaveTimer) clearTimeout(fontSaveTimer);
       if (copiedTimer) clearTimeout(copiedTimer);
@@ -642,6 +693,22 @@
     }
   }
 
+  async function markCurrentReviewed(): Promise<void> {
+    const targetId = activeIndexedFileId;
+    if (targetId === null) return;
+    errorMsg = null;
+    try {
+      await invoke("mark_reviewed", { fileId: targetId });
+      activeDiff = null;
+      showDiff = false;
+      activeHunk = 0;
+      expandedDiffRuns = [];
+      await refreshLists();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
   async function markCurrentUnread(): Promise<void> {
     const targetId =
       activeIndexedFileId ?? visibleFiles[selectedIndex]?.id ?? null;
@@ -844,6 +911,12 @@
       `[data-hunk-start="${hunkIndex}"]`,
     );
     target?.scrollIntoView({ block: "center" });
+  }
+
+  function isFirstRowOfSplitHunk(rows: SplitDiffRow[], idx: number): boolean {
+    const hunk = rows[idx]?.hunkIndex;
+    if (hunk === null) return false;
+    return idx === 0 || rows[idx - 1]?.hunkIndex !== hunk;
   }
 
   function isFirstLineOfHunk(diff: DocumentDiff, idx: number): boolean {
@@ -1187,6 +1260,7 @@
     fileId: number,
     index?: number,
     fallbackMeta?: { projectName: string; relPath: string },
+    forceDiff = false,
   ): Promise<void> {
     if (typeof index === "number") selectedIndex = index;
     const row = visibleFiles.find((f) => f.id === fileId) ?? null;
@@ -1203,8 +1277,10 @@
         ? { projectName: row.projectName, relPath: row.relPath }
         : (fallbackMeta ?? null);
       activeDiff = result.diff;
-      showAllDiffLines = false;
-      showDiff = !!(result.diff && result.diff.hunkCount > 0);
+      expandedDiffRuns = [];
+      showDiff = forceDiff
+        ? !!(result.diff && result.diff.hunkCount > 0)
+        : !!(result.diff && result.diff.hunkCount > 0);
       activeHunk = 0;
       commentDraft = null;
       selectedDiffRange = null;
@@ -1236,7 +1312,7 @@
       activeIndexedFileId = null;
       activeFileMeta = null;
       activeDiff = null;
-      showAllDiffLines = false;
+      expandedDiffRuns = [];
       showDiff = false;
       activeHunk = 0;
       showComments = false;
@@ -1269,10 +1345,12 @@
           fileMissing = true;
         } else if (result.status === "updated" && result.document) {
           activeDiff = result.diff;
-          showAllDiffLines = false;
+          expandedDiffRuns = [];
           if (result.diff && result.diff.hunkCount > 0 && !showDiff) {
             showDiff = true;
             activeHunk = 0;
+          } else if (!result.diff || result.diff.hunkCount === 0) {
+            showDiff = false;
           }
           await applyDocument(result.document, preserveScroll);
           await loadComments(expectedIndexed);
@@ -1310,7 +1388,7 @@
         activeIndexedFileId = null;
         activeFileMeta = null;
         activeDiff = null;
-        showAllDiffLines = false;
+        expandedDiffRuns = [];
         showDiff = false;
         activeHunk = 0;
         showComments = false;
@@ -1461,6 +1539,11 @@
         commentDraft = null;
         return;
       }
+      if (showDiff) {
+        event.preventDefault();
+        showDiff = false;
+        return;
+      }
     }
 
     if (event.metaKey || event.ctrlKey) {
@@ -1566,6 +1649,11 @@
       if (activeDiff && activeDiff.hunkCount > 0) {
         event.preventDefault();
         void toggleDiffView();
+      }
+    } else if (event.key === "r" && !event.shiftKey) {
+      if (activeIndexedFileId !== null && (activeDiff?.hunkCount ?? 0) > 0) {
+        event.preventDefault();
+        void markCurrentReviewed();
       }
     } else if (event.key === "n") {
       if (activeDiff && activeDiff.hunkCount > 0) {
@@ -1775,6 +1863,7 @@
         activeFileId={activeIndexedFileId}
         onSelect={(idx) => (selectedIndex = idx)}
         onOpen={(fid, idx) => void openIndexedFile(fid, idx)}
+        onOpenDiff={(fid, idx) => void openIndexedFile(fid, idx, undefined, true)}
       />
     {/if}
   </section>
@@ -2057,13 +2146,12 @@
       {:else if showDiff && activeDiff}
         <section
           class="diff-view"
-          style={`--doc-max-width: ${lineWidth}ch;`}
-          aria-label="Changes since last read"
+          aria-label="Changes since last reviewed"
         >
           <div class="diff-bar">
             <span class="diff-stats">
-              <span class="diff-stat-add">+{activeDiff.addedLines} new</span>
-              <span class="diff-stat-del">-{activeDiff.removedLines} removed</span>
+              <span class="diff-stat-add">+{activeDiff.addedLines}</span>
+              <span class="diff-stat-del">-{activeDiff.removedLines}</span>
             </span>
 
             <div class="diff-nav">
@@ -2075,7 +2163,7 @@
                 class="icon-btn"
                 onclick={() => void jumpHunk(-1)}
                 aria-label="Previous change"
-                title="Previous change (p)"
+                title="Previous change"
               >
                 <ChevronUp size={16} strokeWidth={1.75} />
               </button>
@@ -2084,19 +2172,17 @@
                 class="icon-btn"
                 onclick={() => void jumpHunk(1)}
                 aria-label="Next change"
-                title="Next change (n)"
+                title="Next change"
               >
                 <ChevronDown size={16} strokeWidth={1.75} />
               </button>
-              {#if activeDiff.lines.length > MAX_DIFF_LINES_DEFAULT}
+              {#if activeIndexedFileId !== null}
                 <button
                   type="button"
                   class="btn"
-                  onclick={() => {
-                    showAllDiffLines = !showAllDiffLines;
-                  }}
+                  onclick={() => void markCurrentReviewed()}
                 >
-                  {showAllDiffLines ? "Collapse context" : `Show all ${activeDiff.lines.length} lines`}
+                  Mark reviewed
                 </button>
               {/if}
               <button
@@ -2111,45 +2197,155 @@
             </div>
           </div>
 
-          <div class="diff-lines" role="region" aria-label="Diff lines">
-            {#each displayedDiffEntries as { line, idx } (idx)}
-              <!-- svelte-ignore a11y_click_events_have_key_events -->
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div
-                class={[
-                  "diff-line",
-                  {
-                    "diff-add": line.kind === "insert",
-                    "diff-del": line.kind === "delete",
-                    "hunk-active":
-                      line.hunkIndex !== null && line.hunkIndex === activeHunk,
-                    "diff-selected":
-                      selectedDiffRange !== null &&
-                      idx >= selectedDiffRange.startIdx &&
-                      idx <= selectedDiffRange.endIdx,
-                  },
-                ]}
-                data-hunk-start={isFirstLineOfHunk(activeDiff, idx)
-                  ? line.hunkIndex
-                  : undefined}
-                onclick={(e) => handleDiffLineClick(idx, e)}
-              >
-                <span class="diff-lineno">
-                  {line.kind === "delete"
-                    ? (line.oldLine ?? "")
-                    : (line.newLine ?? "")}
-                </span>
-                <span class="diff-sign" aria-hidden="true">
-                  {line.kind === "insert"
-                    ? "+"
-                    : line.kind === "delete"
-                      ? "-"
-                      : " "}
-                </span>
-                <span class="diff-text">{line.text}</span>
+          {#if readerSplitMode && activeDiff.splitRows && activeDiff.splitRows.length > 0}
+            <div class="diff-split" role="region" aria-label="Side-by-side changes">
+              <div class="diff-split-head">
+                <div class="diff-split-col-label">Last reviewed</div>
+                <div class="diff-split-col-label">Current</div>
               </div>
-            {/each}
-          </div>
+
+              {#each displayedSplitItems as item (item.kind === "collapsed" ? `c-${item.runId}` : `r-${item.idx}`)}
+                {#if item.kind === "collapsed"}
+                  <button
+                    type="button"
+                    class="diff-collapse-row"
+                    onclick={() => expandDiffRun(item.runId)}
+                  >
+                    {item.count} unchanged lines
+                  </button>
+                {:else}
+                  <div
+                    class={[
+                      "diff-split-row",
+                      {
+                        "hunk-active":
+                          item.row.hunkIndex !== null &&
+                          item.row.hunkIndex === activeHunk,
+                      },
+                    ]}
+                    data-hunk-start={isFirstRowOfSplitHunk(
+                      activeDiff.splitRows,
+                      item.idx,
+                    )
+                      ? item.row.hunkIndex
+                      : undefined}
+                  >
+                    <div
+                      class={[
+                        "diff-split-cell",
+                        "diff-split-left",
+                        {
+                          "diff-del": item.row.left?.kind === "delete",
+                          "diff-empty": !item.row.left,
+                        },
+                      ]}
+                    >
+                      {#if item.row.left}
+                        <span class="diff-lineno">{item.row.left.lineNo ?? ""}</span>
+                        <span class="diff-sign" aria-hidden="true">
+                          {item.row.left.kind === "delete" ? "-" : " "}
+                        </span>
+                        <span class="diff-text">
+                          {#if item.row.left.spans.length > 0}
+                            {#each item.row.left.spans as span, si (si)}
+                              {#if span.changed}<span class="diff-word-del">{span.text}</span>{:else}{span.text}{/if}
+                            {/each}
+                          {:else}
+                            {item.row.left.text}
+                          {/if}
+                        </span>
+                      {/if}
+                    </div>
+
+                    <div
+                      class={[
+                        "diff-split-cell",
+                        {
+                          "diff-add": item.row.right?.kind === "insert",
+                          "diff-empty": !item.row.right,
+                        },
+                      ]}
+                    >
+                      {#if item.row.right}
+                        <span class="diff-lineno">{item.row.right.lineNo ?? ""}</span>
+                        <span class="diff-sign" aria-hidden="true">
+                          {item.row.right.kind === "insert" ? "+" : " "}
+                        </span>
+                        <span class="diff-text">
+                          {#if item.row.right.spans.length > 0}
+                            {#each item.row.right.spans as span, si (si)}
+                              {#if span.changed}<span class="diff-word-add">{span.text}</span>{:else}{span.text}{/if}
+                            {/each}
+                          {:else}
+                            {item.row.right.text}
+                          {/if}
+                        </span>
+                      {/if}
+                    </div>
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          {:else}
+            <div class="diff-lines" role="region" aria-label="Diff lines">
+              {#each displayedUnifiedItems as item (item.kind === "collapsed" ? `uc-${item.runId}` : `ul-${item.idx}`)}
+                {#if item.kind === "collapsed"}
+                  <button
+                    type="button"
+                    class="diff-collapse-row"
+                    onclick={() => expandDiffRun(item.runId)}
+                  >
+                    {item.count} unchanged lines
+                  </button>
+                {:else}
+                  <!-- svelte-ignore a11y_click_events_have_key_events -->
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div
+                    class={[
+                      "diff-line",
+                      {
+                        "diff-add": item.row.kind === "insert",
+                        "diff-del": item.row.kind === "delete",
+                        "hunk-active":
+                          item.row.hunkIndex !== null &&
+                          item.row.hunkIndex === activeHunk,
+                        "diff-selected":
+                          selectedDiffRange !== null &&
+                          item.idx >= selectedDiffRange.startIdx &&
+                          item.idx <= selectedDiffRange.endIdx,
+                      },
+                    ]}
+                    data-hunk-start={isFirstLineOfHunk(activeDiff, item.idx)
+                      ? item.row.hunkIndex
+                      : undefined}
+                    onclick={(e) => handleDiffLineClick(item.idx, e)}
+                  >
+                    <span class="diff-lineno">
+                      {item.row.kind === "delete"
+                        ? (item.row.oldLine ?? "")
+                        : (item.row.newLine ?? "")}
+                    </span>
+                    <span class="diff-sign" aria-hidden="true">
+                      {item.row.kind === "insert"
+                        ? "+"
+                        : item.row.kind === "delete"
+                          ? "-"
+                          : " "}
+                    </span>
+                    <span class="diff-text">
+                      {#if item.row.spans && item.row.spans.length > 0}
+                        {#each item.row.spans as span, si (si)}
+                          {#if span.changed}<span class={item.row.kind === "delete" ? "diff-word-del" : "diff-word-add"}>{span.text}</span>{:else}{span.text}{/if}
+                        {/each}
+                      {:else}
+                        {item.row.text}
+                      {/if}
+                    </span>
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          {/if}
         </section>
       {:else if doc.mode === "plainText"}
         <section
@@ -2716,6 +2912,8 @@
     --accent: #0a5fd1;
     --diff-add: #e3f4e5;
     --diff-del: #fbe5e5;
+    --diff-add-word: #b9e4be;
+    --diff-del-word: #f4bebe;
     --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
     --mono-font: ui-monospace, Menlo, monospace;
     color-scheme: light;
@@ -2732,6 +2930,8 @@
     --accent: #7ab0ff;
     --diff-add: #1f3a27;
     --diff-del: #44262a;
+    --diff-add-word: #2e603c;
+    --diff-del-word: #6e333a;
     color-scheme: dark;
   }
 
@@ -3044,13 +3244,14 @@
     color: var(--text);
   }
 
-  /* Diff view */
+  /* Diff view (always opaque) */
   .diff-view {
-    max-width: var(--doc-max-width, 72ch);
+    width: 100%;
     margin: 0 auto;
     display: flex;
     flex-direction: column;
     gap: 12px;
+    background: var(--reader);
   }
 
   .diff-bar {
@@ -3067,7 +3268,7 @@
   .diff-stats {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 8px;
     font-family: var(--mono-font);
     font-size: 12px;
   }
@@ -3100,14 +3301,92 @@
     font-family: var(--mono-font);
   }
 
+  .diff-split,
   .diff-lines {
     border: 1px solid var(--line);
     border-radius: 6px;
     overflow: hidden;
     font-family: var(--mono-font);
-    font-size: 13px;
+    font-size: 12.5px;
     line-height: 1.55;
     background: var(--reader);
+  }
+
+  .diff-split-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    background: var(--list);
+    border-bottom: 1px solid var(--line);
+    font-family: var(--ui-font);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+
+  .diff-split-col-label {
+    padding: 6px 12px;
+  }
+
+  .diff-split-col-label:first-child {
+    border-right: 1px solid var(--line);
+  }
+
+  .diff-split-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    border-left: 2px solid transparent;
+  }
+
+  .diff-split-row.hunk-active {
+    border-left-color: var(--accent);
+  }
+
+  .diff-split-cell {
+    display: flex;
+    align-items: stretch;
+    padding: 0 10px 0 6px;
+    gap: 6px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .diff-split-left {
+    border-right: 1px solid var(--line);
+  }
+
+  .diff-empty {
+    background: var(--list);
+  }
+
+  .diff-collapse-row {
+    appearance: none;
+    width: 100%;
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    background: var(--list);
+    color: var(--muted);
+    font-family: var(--ui-font);
+    font-size: 12px;
+    padding: 6px 12px;
+    text-align: center;
+    cursor: pointer;
+  }
+
+  .diff-collapse-row:hover {
+    background: var(--selected);
+    color: var(--text);
+  }
+
+  .diff-word-add {
+    background: var(--diff-add-word);
+    border-radius: 2px;
+  }
+
+  .diff-word-del {
+    background: var(--diff-del-word);
+    border-radius: 2px;
   }
 
   .diff-line {
