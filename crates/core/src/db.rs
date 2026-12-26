@@ -1,0 +1,781 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::CoreError;
+
+const SCHEMA_VERSION: i32 = 1;
+
+pub const DEFAULT_SIDEBAR_WIDTH: u32 = 260;
+pub const MIN_SIDEBAR_WIDTH: u32 = 200;
+pub const MAX_SIDEBAR_WIDTH: u32 = 420;
+pub const DEFAULT_FONT_SIZE: u32 = 17;
+pub const MIN_FONT_SIZE: u32 = 13;
+pub const MAX_FONT_SIZE: u32 = 24;
+
+pub const ALLOWED_EDITORS: &[&str] = &["default", "code", "cursor", "zed", "subl"];
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum FileStatus {
+    Unread,
+    Changed,
+    Read,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub id: i64,
+    pub name: String,
+    pub initial_scan_completed: bool,
+    pub muted: bool,
+    pub unread_count: usize,
+    pub changed_count: usize,
+    pub total_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectRecord {
+    pub id: i64,
+    pub root: PathBuf,
+    pub name: String,
+    pub initial_scan_completed: bool,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRow {
+    pub id: i64,
+    pub project_id: i64,
+    pub project_name: String,
+    pub rel_path: String,
+    pub file_name: String,
+    pub size: u64,
+    pub modified_at: i64,
+    pub status: FileStatus,
+    pub missing: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexedFileTarget {
+    pub id: i64,
+    pub project_id: i64,
+    pub project_root: PathBuf,
+    pub canonical_path: PathBuf,
+    pub rel_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExistingFileMeta {
+    pub size: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+    pub current_hash: String,
+    pub missing: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScannedEntry {
+    pub canonical_path: PathBuf,
+    pub rel_path: String,
+    pub file_name: String,
+    pub size: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+    pub current_hash: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    pub total_seen: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub marked_missing: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub sidebar_width: u32,
+    pub font_size: u32,
+    pub editor_command: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            font_size: DEFAULT_FONT_SIZE,
+            editor_command: "default".to_string(),
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn sanitized(mut self) -> Self {
+        self.sidebar_width = self
+            .sidebar_width
+            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+        self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if !ALLOWED_EDITORS.contains(&self.editor_command.as_str()) {
+            self.editor_command = "default".to_string();
+        }
+        self
+    }
+}
+
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self, CoreError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        let db = Self { conn };
+        db.configure_and_migrate()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self, CoreError> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self { conn };
+        db.configure_and_migrate()?;
+        Ok(db)
+    }
+
+    fn configure_and_migrate(&self) -> Result<(), CoreError> {
+        self.conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+
+        let version: i32 = self
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+
+        if version < SCHEMA_VERSION {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS projects (
+                    id INTEGER PRIMARY KEY,
+                    root TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL,
+                    initial_scan_completed INTEGER NOT NULL DEFAULT 0,
+                    muted INTEGER NOT NULL DEFAULT 0,
+                    added_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS files (
+                    id INTEGER PRIMARY KEY,
+                    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    path TEXT NOT NULL UNIQUE,
+                    rel_path TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    mtime_secs INTEGER NOT NULL,
+                    mtime_nanos INTEGER NOT NULL,
+                    current_hash TEXT NOT NULL,
+                    read_hash TEXT,
+                    read_at INTEGER,
+                    modified_at INTEGER NOT NULL,
+                    missing INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_files_project_state
+                    ON files(project_id, missing, read_hash, current_hash);
+                CREATE INDEX IF NOT EXISTS idx_files_modified
+                    ON files(missing, modified_at DESC);
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                PRAGMA user_version = 1;",
+            )?;
+            tx.commit()?;
+        }
+
+        Ok(())
+    }
+
+    pub fn add_or_get_project(&self, root: &Path) -> Result<(ProjectRecord, bool), CoreError> {
+        let canonical = std::fs::canonicalize(root)?;
+        if !canonical.is_dir() {
+            return Err(CoreError::NotAFile);
+        }
+        let root_str = canonical.to_string_lossy().into_owned();
+
+        if let Some(existing) = self
+            .conn
+            .query_row(
+                "SELECT id, root, name, initial_scan_completed, muted
+                 FROM projects WHERE root = ?1",
+                params![&root_str],
+                |row| {
+                    Ok(ProjectRecord {
+                        id: row.get(0)?,
+                        root: PathBuf::from(row.get::<_, String>(1)?),
+                        name: row.get(2)?,
+                        initial_scan_completed: row.get::<_, i64>(3)? != 0,
+                        muted: row.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()?
+        {
+            return Ok((existing, false));
+        }
+
+        let name = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Folder".to_string());
+        let now = unix_now_secs();
+
+        self.conn.execute(
+            "INSERT INTO projects (root, name, initial_scan_completed, muted, added_at)
+             VALUES (?1, ?2, 0, 0, ?3)",
+            params![&root_str, &name, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+
+        Ok((
+            ProjectRecord {
+                id,
+                root: canonical,
+                name,
+                initial_scan_completed: false,
+                muted: false,
+            },
+            true,
+        ))
+    }
+
+    pub fn get_project(&self, project_id: i64) -> Result<Option<ProjectRecord>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, root, name, initial_scan_completed, muted
+                 FROM projects WHERE id = ?1",
+                params![project_id],
+                |row| {
+                    Ok(ProjectRecord {
+                        id: row.get(0)?,
+                        root: PathBuf::from(row.get::<_, String>(1)?),
+                        name: row.get(2)?,
+                        initial_scan_completed: row.get::<_, i64>(3)? != 0,
+                        muted: row.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn list_project_records(&self) -> Result<Vec<ProjectRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, root, name, initial_scan_completed, muted
+             FROM projects ORDER BY lower(name) ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ProjectRecord {
+                    id: row.get(0)?,
+                    root: PathBuf::from(row.get::<_, String>(1)?),
+                    name: row.get(2)?,
+                    initial_scan_completed: row.get::<_, i64>(3)? != 0,
+                    muted: row.get::<_, i64>(4)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<ProjectSummary>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                p.id,
+                p.name,
+                p.initial_scan_completed,
+                p.muted,
+                SUM(CASE WHEN f.id IS NOT NULL AND f.missing = 0 AND f.read_hash IS NULL THEN 1 ELSE 0 END),
+                SUM(CASE WHEN f.id IS NOT NULL AND f.missing = 0 AND f.read_hash IS NOT NULL AND f.read_hash != f.current_hash THEN 1 ELSE 0 END),
+                SUM(CASE WHEN f.id IS NOT NULL AND f.missing = 0 THEN 1 ELSE 0 END)
+             FROM projects p
+             LEFT JOIN files f ON f.project_id = p.id
+             GROUP BY p.id
+             ORDER BY lower(p.name) ASC, p.id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ProjectSummary {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    initial_scan_completed: row.get::<_, i64>(2)? != 0,
+                    muted: row.get::<_, i64>(3)? != 0,
+                    unread_count: row.get::<_, i64>(4)? as usize,
+                    changed_count: row.get::<_, i64>(5)? as usize,
+                    total_count: row.get::<_, i64>(6)? as usize,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_project_muted(&self, project_id: i64, muted: bool) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE projects SET muted = ?1 WHERE id = ?2",
+            params![i64::from(muted), project_id],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a project and its indexed rows from SQLite only. Never modifies files on disk.
+    pub fn remove_project(&self, project_id: i64) -> Result<(), CoreError> {
+        self.conn
+            .execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        Ok(())
+    }
+
+    pub fn existing_files_map(
+        &self,
+        project_id: i64,
+    ) -> Result<HashMap<PathBuf, ExistingFileMeta>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, size, mtime_secs, mtime_nanos, current_hash, missing
+             FROM files WHERE project_id = ?1",
+        )?;
+        let mut map = HashMap::new();
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok((
+                PathBuf::from(row.get::<_, String>(0)?),
+                ExistingFileMeta {
+                    size: row.get::<_, i64>(1)? as u64,
+                    mtime_secs: row.get(2)?,
+                    mtime_nanos: row.get::<_, i64>(3)? as u32,
+                    current_hash: row.get(4)?,
+                    missing: row.get::<_, i64>(5)? != 0,
+                },
+            ))
+        })?;
+        for pair in rows {
+            let (path, meta) = pair?;
+            map.insert(path, meta);
+        }
+        Ok(map)
+    }
+
+    /// Applies an entire project scan inside a single SQLite transaction.
+    /// When `mark_all_read` is true (initial scan), every discovered file gets `read_hash = current_hash`.
+    pub fn apply_scan_batch(
+        &mut self,
+        project_id: i64,
+        entries: &[ScannedEntry],
+        mark_all_read: bool,
+        reconcile_missing: bool,
+        finish_initial_scan: bool,
+    ) -> Result<ScanStats, CoreError> {
+        let now = unix_now_secs();
+        let existing = self.existing_files_map(project_id)?;
+        let mut stats = ScanStats {
+            total_seen: entries.len(),
+            ..ScanStats::default()
+        };
+
+        let tx = self.conn.transaction()?;
+        let mut seen_paths = std::collections::HashSet::with_capacity(entries.len());
+
+        {
+            let mut insert_stmt = tx.prepare_cached(
+                "INSERT INTO files (
+                    project_id, path, rel_path, file_name,
+                    size, mtime_secs, mtime_nanos, current_hash,
+                    read_hash, read_at, modified_at, missing
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
+            )?;
+            let mut update_stmt = tx.prepare_cached(
+                "UPDATE files SET
+                    rel_path = ?1,
+                    file_name = ?2,
+                    size = ?3,
+                    mtime_secs = ?4,
+                    mtime_nanos = ?5,
+                    current_hash = ?6,
+                    read_hash = CASE WHEN ?7 = 1 THEN ?6 ELSE read_hash END,
+                    read_at = CASE WHEN ?7 = 1 THEN ?8 ELSE read_at END,
+                    modified_at = ?9,
+                    missing = 0
+                 WHERE path = ?10 AND project_id = ?11",
+            )?;
+
+            for entry in entries {
+                seen_paths.insert(&entry.canonical_path);
+                let path_str = entry.canonical_path.to_string_lossy();
+                let read_hash = if mark_all_read {
+                    Some(entry.current_hash.as_str())
+                } else {
+                    None
+                };
+                let read_at = if mark_all_read { Some(now) } else { None };
+
+                match existing.get(&entry.canonical_path) {
+                    None => {
+                        insert_stmt.execute(params![
+                            project_id,
+                            path_str,
+                            &entry.rel_path,
+                            &entry.file_name,
+                            entry.size as i64,
+                            entry.mtime_secs,
+                            i64::from(entry.mtime_nanos),
+                            &entry.current_hash,
+                            read_hash,
+                            read_at,
+                            entry.mtime_secs,
+                        ])?;
+                        stats.added += 1;
+                    }
+                    Some(prev) => {
+                        let meta_changed = prev.missing
+                            || prev.size != entry.size
+                            || prev.mtime_secs != entry.mtime_secs
+                            || prev.mtime_nanos != entry.mtime_nanos
+                            || prev.current_hash != entry.current_hash;
+                        if meta_changed || mark_all_read {
+                            update_stmt.execute(params![
+                                &entry.rel_path,
+                                &entry.file_name,
+                                entry.size as i64,
+                                entry.mtime_secs,
+                                i64::from(entry.mtime_nanos),
+                                &entry.current_hash,
+                                i64::from(mark_all_read),
+                                now,
+                                entry.mtime_secs,
+                                path_str,
+                                project_id,
+                            ])?;
+                            if prev.current_hash != entry.current_hash || prev.missing {
+                                stats.updated += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if reconcile_missing {
+            let mut mark_missing_stmt = tx.prepare_cached(
+                "UPDATE files SET missing = 1 WHERE project_id = ?1 AND path = ?2 AND missing = 0",
+            )?;
+            for (path, meta) in &existing {
+                if !meta.missing && !seen_paths.contains(path) {
+                    let path_str = path.to_string_lossy();
+                    let changed = mark_missing_stmt.execute(params![project_id, path_str])?;
+                    stats.marked_missing += changed;
+                }
+            }
+        }
+
+        if finish_initial_scan {
+            tx.execute(
+                "UPDATE projects SET initial_scan_completed = 1 WHERE id = ?1",
+                params![project_id],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    pub fn upsert_watched_file(
+        &self,
+        project_id: i64,
+        entry: &ScannedEntry,
+        mark_read_if_new: bool,
+    ) -> Result<bool, CoreError> {
+        let now = unix_now_secs();
+        let path_str = entry.canonical_path.to_string_lossy();
+        let existing: Option<(i64, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, current_hash, missing FROM files WHERE path = ?1 AND project_id = ?2",
+                params![path_str, project_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        match existing {
+            None => {
+                let read_hash = if mark_read_if_new {
+                    Some(entry.current_hash.as_str())
+                } else {
+                    None
+                };
+                let read_at = if mark_read_if_new { Some(now) } else { None };
+                self.conn.execute(
+                    "INSERT INTO files (
+                        project_id, path, rel_path, file_name,
+                        size, mtime_secs, mtime_nanos, current_hash,
+                        read_hash, read_at, modified_at, missing
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
+                    params![
+                        project_id,
+                        path_str,
+                        &entry.rel_path,
+                        &entry.file_name,
+                        entry.size as i64,
+                        entry.mtime_secs,
+                        i64::from(entry.mtime_nanos),
+                        &entry.current_hash,
+                        read_hash,
+                        read_at,
+                        entry.mtime_secs,
+                    ],
+                )?;
+                Ok(true)
+            }
+            Some((_id, old_hash, old_missing)) => {
+                let changed = old_hash != entry.current_hash || old_missing != 0;
+                self.conn.execute(
+                    "UPDATE files SET
+                        rel_path = ?1,
+                        file_name = ?2,
+                        size = ?3,
+                        mtime_secs = ?4,
+                        mtime_nanos = ?5,
+                        current_hash = ?6,
+                        modified_at = ?7,
+                        missing = 0
+                     WHERE path = ?8 AND project_id = ?9",
+                    params![
+                        &entry.rel_path,
+                        &entry.file_name,
+                        entry.size as i64,
+                        entry.mtime_secs,
+                        i64::from(entry.mtime_nanos),
+                        &entry.current_hash,
+                        entry.mtime_secs,
+                        path_str,
+                        project_id,
+                    ],
+                )?;
+                Ok(changed)
+            }
+        }
+    }
+
+    pub fn mark_path_missing(
+        &self,
+        project_id: i64,
+        canonical_path: &Path,
+    ) -> Result<bool, CoreError> {
+        let path_str = canonical_path.to_string_lossy();
+        let updated = self.conn.execute(
+            "UPDATE files SET missing = 1 WHERE project_id = ?1 AND path = ?2 AND missing = 0",
+            params![project_id, path_str],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn list_inbox(&self) -> Result<Vec<FileRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                f.id, f.project_id, p.name, f.rel_path, f.file_name,
+                f.size, f.modified_at, f.read_hash, f.current_hash, f.missing
+             FROM files f
+             JOIN projects p ON p.id = f.project_id
+             WHERE f.missing = 0
+               AND p.muted = 0
+               AND (f.read_hash IS NULL OR f.read_hash != f.current_hash)
+             ORDER BY f.modified_at DESC, f.id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], map_file_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_project_files(&self, project_id: i64) -> Result<Vec<FileRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                f.id, f.project_id, p.name, f.rel_path, f.file_name,
+                f.size, f.modified_at, f.read_hash, f.current_hash, f.missing
+             FROM files f
+             JOIN projects p ON p.id = f.project_id
+             WHERE f.project_id = ?1 AND f.missing = 0
+             ORDER BY
+               CASE
+                 WHEN f.read_hash IS NULL THEN 0
+                 WHEN f.read_hash != f.current_hash THEN 1
+                 ELSE 2
+               END ASC,
+               f.modified_at DESC,
+               lower(f.rel_path) ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id], map_file_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_file_target(&self, file_id: i64) -> Result<Option<IndexedFileTarget>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT f.id, f.project_id, p.root, f.path, f.rel_path
+                 FROM files f
+                 JOIN projects p ON p.id = f.project_id
+                 WHERE f.id = ?1",
+                params![file_id],
+                |row| {
+                    Ok(IndexedFileTarget {
+                        id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        project_root: PathBuf::from(row.get::<_, String>(2)?),
+                        canonical_path: PathBuf::from(row.get::<_, String>(3)?),
+                        rel_path: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn find_file_id_by_path(
+        &self,
+        project_id: i64,
+        canonical_path: &Path,
+    ) -> Result<Option<i64>, CoreError> {
+        let path_str = canonical_path.to_string_lossy();
+        self.conn
+            .query_row(
+                "SELECT id FROM files WHERE project_id = ?1 AND path = ?2",
+                params![project_id, path_str],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn mark_read(&self, file_id: i64) -> Result<(), CoreError> {
+        let now = unix_now_secs();
+        self.conn.execute(
+            "UPDATE files SET read_hash = current_hash, read_at = ?1 WHERE id = ?2",
+            params![now, file_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_unread(&self, file_id: i64) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE files SET read_hash = NULL, read_at = NULL WHERE id = ?1",
+            params![file_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_all_read(&self, project_id: Option<i64>) -> Result<(), CoreError> {
+        let now = unix_now_secs();
+        match project_id {
+            Some(pid) => {
+                self.conn.execute(
+                    "UPDATE files SET read_hash = current_hash, read_at = ?1
+                     WHERE project_id = ?2 AND missing = 0
+                       AND (read_hash IS NULL OR read_hash != current_hash)",
+                    params![now, pid],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "UPDATE files SET read_hash = current_hash, read_at = ?1
+                     WHERE missing = 0
+                       AND (read_hash IS NULL OR read_hash != current_hash)",
+                    params![now],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
+        let mut settings = AppSettings::default();
+        let mut stmt = self.conn.prepare("SELECT key, value FROM settings")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for pair in rows {
+            let (key, value) = pair?;
+            match key.as_str() {
+                "sidebar_width" => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        settings.sidebar_width = v;
+                    }
+                }
+                "font_size" => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        settings.font_size = v;
+                    }
+                }
+                "editor_command" => {
+                    settings.editor_command = value;
+                }
+                _ => {}
+            }
+        }
+        Ok(settings.sanitized())
+    }
+
+    pub fn update_settings(&self, settings: &AppSettings) -> Result<AppSettings, CoreError> {
+        let clean = settings.clone().sanitized();
+        let tx = self.conn.unchecked_transaction()?;
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )?;
+        stmt.execute(params!["sidebar_width", clean.sidebar_width.to_string()])?;
+        stmt.execute(params!["font_size", clean.font_size.to_string()])?;
+        stmt.execute(params!["editor_command", &clean.editor_command])?;
+        drop(stmt);
+        tx.commit()?;
+        Ok(clean)
+    }
+}
+
+fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
+    let read_hash: Option<String> = row.get(7)?;
+    let current_hash: String = row.get(8)?;
+    let status = match read_hash {
+        None => FileStatus::Unread,
+        Some(rh) if rh != current_hash => FileStatus::Changed,
+        Some(_) => FileStatus::Read,
+    };
+    Ok(FileRow {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        project_name: row.get(2)?,
+        rel_path: row.get(3)?,
+        file_name: row.get(4)?,
+        size: row.get::<_, i64>(5)? as u64,
+        modified_at: row.get(6)?,
+        status,
+        missing: row.get::<_, i64>(9)? != 0,
+    })
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

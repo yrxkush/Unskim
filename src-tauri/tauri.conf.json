@@ -21,9 +21,8 @@
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "windowEffects": {
-          "effects": ["liquidGlassRegular", "underWindowBackground"],
-          "state": "followsWindowActiveState",
-          "interactive": true
+          "effects": ["hudWindow"],
+          "state": "active"
         }
       }
     ],

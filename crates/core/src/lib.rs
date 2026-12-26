@@ -1,14 +1,25 @@
+pub mod db;
 pub mod error;
 pub mod images;
+pub mod indexer;
 pub mod links;
 pub mod registry;
 pub mod render;
 pub mod watcher;
 
+pub use db::{
+    ALLOWED_EDITORS, AppSettings, DEFAULT_FONT_SIZE, DEFAULT_SIDEBAR_WIDTH, Database, FileRow,
+    FileStatus, IndexedFileTarget, MAX_FONT_SIZE, MAX_SIDEBAR_WIDTH, MIN_FONT_SIZE,
+    MIN_SIDEBAR_WIDTH, ProjectRecord, ProjectSummary, ScanStats,
+};
 pub use error::CoreError;
+pub use indexer::{
+    IGNORED_DIRS, collect_scan_entries, hash_file_streaming, is_ignored_dir_name,
+    path_has_ignored_dir, scan_project, scan_single_file,
+};
 pub use registry::{FileId, FileRegistry, LocalImageTarget, ReloadResult, is_markdown_path};
 pub use render::{
     Heading, LocalImageRef, MAX_PLAIN_TEXT_BYTES, MAX_RENDER_BYTES, RenderMode, RenderedDocument,
     RenderedMarkdown, render_document_bytes, render_markdown, sanitize_html,
 };
-pub use watcher::{DEFAULT_DEBOUNCE, SingleFileWatcher};
+pub use watcher::{DEFAULT_DEBOUNCE, ProjectFsEvent, ProjectWatcher, SingleFileWatcher};

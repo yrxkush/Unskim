@@ -1,5 +1,7 @@
 export type RenderMode = "markdown" | "plainText";
 
+export type FileStatus = "unread" | "changed" | "read";
+
 export interface Heading {
   level: number;
   text: string;
@@ -24,6 +26,39 @@ export interface RenderedDocument {
   hasMermaid: boolean;
   localImages: LocalImageRef[];
   blockedRemoteImages: number;
+}
+
+export interface ProjectSummary {
+  id: number;
+  name: string;
+  initialScanCompleted: boolean;
+  muted: boolean;
+  unreadCount: number;
+  changedCount: number;
+  totalCount: number;
+}
+
+export interface FileRow {
+  id: number;
+  projectId: number;
+  projectName: string;
+  relPath: string;
+  fileName: string;
+  size: number;
+  modifiedAt: number;
+  status: FileStatus;
+  missing: boolean;
+}
+
+export interface IndexedOpenResult {
+  indexedFileId: number;
+  document: RenderedDocument;
+}
+
+export interface AppSettings {
+  sidebarWidth: number;
+  fontSize: number;
+  editorCommand: string;
 }
 
 export interface PendingStartup {

@@ -35,6 +35,9 @@ pub enum CoreError {
     #[error("failed to watch folder: {0}")]
     Watch(String),
 
+    #[error("database error: {0}")]
+    Db(#[from] rusqlite::Error),
+
     #[error("failed to read file: {0}")]
     Io(#[from] std::io::Error),
 }

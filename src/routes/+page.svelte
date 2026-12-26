@@ -2,9 +2,14 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
+  import VirtualList from "$lib/VirtualList.svelte";
   import type {
+    AppSettings,
     FileEventPayload,
+    FileRow,
+    IndexedOpenResult,
     PendingStartup,
+    ProjectSummary,
     ReloadResult,
     RenderedDocument,
   } from "$lib/types";
@@ -12,49 +17,78 @@
   const MIN_FONT_SIZE = 13;
   const MAX_FONT_SIZE = 24;
   const DEFAULT_FONT_SIZE = 17;
-  const FONT_SIZE_KEY = "doc-font-size";
+  const MIN_SIDEBAR_WIDTH = 200;
+  const MAX_SIDEBAR_WIDTH = 420;
+  const DEFAULT_SIDEBAR_WIDTH = 264;
   const SAFE_DATA_URI = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
   const ALLOWED_LINK_SCHEME = /^(https?:\/\/|mailto:)/i;
 
+  let projects = $state<ProjectSummary[]>([]);
+  let inboxFiles = $state<FileRow[]>([]);
+  let projectFiles = $state<FileRow[]>([]);
+  let viewMode = $state<"inbox" | number>("inbox");
+  let selectedIndex = $state(0);
+
   let doc = $state<RenderedDocument | null>(null);
+  let activeIndexedFileId = $state<number | null>(null);
   let errorMsg = $state<string | null>(null);
   let fileMissing = $state(false);
   let loading = $state(false);
   let dragActive = $state(false);
   let devMode = $state(false);
+  let hasClaudePlans = $state(false);
+
+  let sidebarWidth = $state(DEFAULT_SIDEBAR_WIDTH);
   let fontSize = $state(DEFAULT_FONT_SIZE);
+  let editorCommand = $state("default");
+  let isResizing = $state(false);
 
   let pendingUrl = $state<string | null>(null);
   let linkError = $state<string | null>(null);
   let lastFocusedLink: HTMLAnchorElement | null = null;
   let cancelBtnEl = $state<HTMLButtonElement | null>(null);
   let docArticleEl = $state<HTMLElement | null>(null);
+  let readerPaneEl = $state<HTMLElement | null>(null);
 
   let renderToken = 0;
 
-  onMount(() => {
-    const saved = localStorage.getItem(FONT_SIZE_KEY);
-    if (saved) {
-      const parsed = Number.parseInt(saved, 10);
-      if (Number.isFinite(parsed)) {
-        fontSize = clampFontSize(parsed);
-      }
-    }
+  let visibleFiles = $derived(viewMode === "inbox" ? inboxFiles : projectFiles);
+  let totalInboxCount = $derived(inboxFiles.length);
+  let claudePlansAdded = $derived(
+    projects.some((p) => p.name.toLowerCase() === "plans"),
+  );
+  let activeProject = $derived(
+    typeof viewMode === "number"
+      ? (projects.find((p) => p.id === viewMode) ?? null)
+      : null,
+  );
 
+  onMount(() => {
     const unlisteners: UnlistenFn[] = [];
     let disposed = false;
 
     void (async () => {
       try {
-        devMode = await invoke<boolean>("is_dev_mode");
+        const [isDev, hasPlans, saved] = await Promise.all([
+          invoke<boolean>("is_dev_mode"),
+          invoke<boolean>("has_claude_plans_folder"),
+          invoke<AppSettings>("get_settings"),
+        ]);
+        if (disposed) return;
+        devMode = isDev;
+        hasClaudePlans = hasPlans;
+        sidebarWidth = clampSidebarWidth(saved.sidebarWidth);
+        fontSize = clampFontSize(saved.fontSize);
+        editorCommand = saved.editorCommand;
       } catch {
-        devMode = false;
+        // Keep safe defaults if startup metadata load fails.
       }
 
-      // Attach listeners before draining cold-start queue so no warm event can slip through.
+      await refreshLists();
+
       const listeners = await Promise.all([
         listen<FileEventPayload>("file-opened", (event) => {
-          void openByFileId(event.payload.fileId);
+          void openBySessionFileId(event.payload.fileId);
         }),
         listen<string>("open-error", (event) => {
           errorMsg = event.payload;
@@ -66,6 +100,9 @@
         }),
         listen<boolean>("drag-state", (event) => {
           dragActive = event.payload;
+        }),
+        listen("inbox-updated", () => {
+          void refreshLists();
         }),
       ]);
 
@@ -81,7 +118,7 @@
           errorMsg = startup.errors[startup.errors.length - 1];
         }
         if (startup.fileIds.length > 0) {
-          await openByFileId(startup.fileIds[startup.fileIds.length - 1]);
+          await openBySessionFileId(startup.fileIds[startup.fileIds.length - 1]);
         }
       } catch (err) {
         errorMsg = String(err);
@@ -98,9 +135,32 @@
     return Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, size));
   }
 
+  function clampSidebarWidth(width: number): number {
+    return Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, Math.round(width)));
+  }
+
+  async function persistSettings(): Promise<void> {
+    try {
+      await invoke("update_settings", {
+        settings: {
+          sidebarWidth,
+          fontSize,
+          editorCommand,
+        },
+      });
+    } catch {
+      // Avoid noisy errors for background preference writes.
+    }
+  }
+
   function setFontSize(next: number): void {
     fontSize = clampFontSize(next);
-    localStorage.setItem(FONT_SIZE_KEY, String(fontSize));
+    void persistSettings();
+  }
+
+  function setEditor(next: string): void {
+    editorCommand = next;
+    void persistSettings();
   }
 
   function formatBytes(bytes: number): string {
@@ -109,11 +169,140 @@
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   }
 
+  async function refreshLists(): Promise<void> {
+    try {
+      const [nextProjects, nextInbox] = await Promise.all([
+        invoke<ProjectSummary[]>("list_projects"),
+        invoke<FileRow[]>("list_inbox"),
+      ]);
+      projects = nextProjects;
+      inboxFiles = nextInbox;
+
+      if (typeof viewMode === "number") {
+        if (!nextProjects.some((p) => p.id === viewMode)) {
+          viewMode = "inbox";
+          projectFiles = [];
+        } else {
+          projectFiles = await invoke<FileRow[]>("list_project_files", {
+            projectId: viewMode,
+          });
+        }
+      }
+
+      if (selectedIndex >= visibleFiles.length) {
+        selectedIndex = Math.max(0, visibleFiles.length - 1);
+      }
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function switchView(next: "inbox" | number): Promise<void> {
+    viewMode = next;
+    selectedIndex = 0;
+    if (typeof next === "number") {
+      try {
+        projectFiles = await invoke<FileRow[]>("list_project_files", {
+          projectId: next,
+        });
+      } catch (err) {
+        errorMsg = String(err);
+      }
+    }
+  }
+
+  async function addFolder(): Promise<void> {
+    errorMsg = null;
+    try {
+      const added = await invoke<ProjectSummary | null>("add_project_folder");
+      if (added) {
+        await refreshLists();
+      }
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function addClaudePlans(): Promise<void> {
+    errorMsg = null;
+    try {
+      await invoke<ProjectSummary>("add_claude_plans_folder");
+      await refreshLists();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function toggleMute(project: ProjectSummary): Promise<void> {
+    try {
+      await invoke("toggle_project_muted", {
+        projectId: project.id,
+        muted: !project.muted,
+      });
+      await refreshLists();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function removeProject(project: ProjectSummary): Promise<void> {
+    try {
+      await invoke("remove_project", { projectId: project.id });
+      if (viewMode === project.id) {
+        viewMode = "inbox";
+        projectFiles = [];
+      }
+      await refreshLists();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function markAllRead(): Promise<void> {
+    try {
+      await invoke("mark_all_read", {
+        projectId: typeof viewMode === "number" ? viewMode : null,
+      });
+      await refreshLists();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function markCurrentUnread(): Promise<void> {
+    const targetId =
+      activeIndexedFileId ?? visibleFiles[selectedIndex]?.id ?? null;
+    if (targetId === null) return;
+    try {
+      await invoke("mark_unread", { fileId: targetId });
+      await refreshLists();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function openInEditor(): Promise<void> {
+    errorMsg = null;
+    try {
+      const fallbackIndexed =
+        activeIndexedFileId === null && doc === null
+          ? (visibleFiles[selectedIndex]?.id ?? null)
+          : activeIndexedFileId;
+      await invoke("open_in_editor", {
+        indexedFileId: fallbackIndexed,
+        sessionFileId: fallbackIndexed === null && doc ? doc.fileId : null,
+      });
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
   async function applyDocument(
     next: RenderedDocument,
     preserveScroll: boolean,
   ): Promise<void> {
-    const savedScroll = preserveScroll ? window.scrollY : 0;
+    const scroller = readerPaneEl;
+    const savedScroll = preserveScroll && scroller ? scroller.scrollTop : 0;
 
     doc = next;
     errorMsg = null;
@@ -130,7 +319,6 @@
 
     const container = docArticleEl;
     const isStale = () => token !== renderToken;
-
     const tasks: Promise<void>[] = [];
 
     if (next.localImages.length > 0) {
@@ -165,15 +353,16 @@
       restoreScroll(savedScroll);
       await Promise.all(tasks);
       if (!isStale()) restoreScroll(savedScroll);
+    } else if (scroller) {
+      scroller.scrollTop = 0;
     }
   }
 
   function restoreScroll(targetY: number): void {
-    const maxScroll = Math.max(
-      0,
-      document.documentElement.scrollHeight - window.innerHeight,
-    );
-    window.scrollTo({ top: Math.min(targetY, maxScroll), behavior: "instant" });
+    const scroller = readerPaneEl;
+    if (!scroller) return;
+    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    scroller.scrollTop = Math.min(targetY, maxScroll);
   }
 
   async function hydrateLocalImages(
@@ -218,11 +407,30 @@
     }
   }
 
-  async function openByFileId(fileId: number): Promise<void> {
+  async function openIndexedFile(fileId: number, index?: number): Promise<void> {
+    if (typeof index === "number") selectedIndex = index;
+    loading = true;
+    errorMsg = null;
+    try {
+      const result = await invoke<IndexedOpenResult>("open_indexed_file", {
+        fileId,
+      });
+      activeIndexedFileId = result.indexedFileId;
+      await applyDocument(result.document, false);
+      await refreshLists();
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function openBySessionFileId(fileId: number): Promise<void> {
     loading = true;
     errorMsg = null;
     try {
       const next = await invoke<RenderedDocument>("get_document", { fileId });
+      activeIndexedFileId = null;
       await applyDocument(next, false);
     } catch (err) {
       errorMsg = String(err);
@@ -258,6 +466,7 @@
         "pick_and_open_markdown",
       );
       if (picked) {
+        activeIndexedFileId = null;
         await applyDocument(picked, false);
       }
     } catch (err) {
@@ -273,6 +482,7 @@
     errorMsg = null;
     try {
       const fixture = await invoke<RenderedDocument>("open_security_fixture");
+      activeIndexedFileId = null;
       await applyDocument(fixture, false);
     } catch (err) {
       errorMsg = String(err);
@@ -315,6 +525,37 @@
       closeLinkModal();
     } catch (err) {
       linkError = String(err);
+    }
+  }
+
+  function startSidebarResize(event: PointerEvent): void {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = sidebarWidth;
+    isResizing = true;
+
+    const onMove = (moveEvent: PointerEvent) => {
+      sidebarWidth = clampSidebarWidth(startWidth + (moveEvent.clientX - startX));
+    };
+    const onUp = () => {
+      isResizing = false;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      void persistSettings();
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function handleSplitterKeydown(event: KeyboardEvent): void {
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      sidebarWidth = clampSidebarWidth(sidebarWidth - 16);
+      void persistSettings();
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      sidebarWidth = clampSidebarWidth(sidebarWidth + 16);
+      void persistSettings();
     }
   }
 
@@ -363,175 +604,427 @@
         void reloadFile(doc.fileId, true);
         return;
       }
+      return;
     }
 
-    if (isEditableTarget(event.target)) {
+    if (pendingUrl !== null || isEditableTarget(event.target)) {
       return;
+    }
+
+    if (event.key === "j") {
+      if (visibleFiles.length > 0) {
+        event.preventDefault();
+        selectedIndex = Math.min(visibleFiles.length - 1, selectedIndex + 1);
+      }
+    } else if (event.key === "k") {
+      if (visibleFiles.length > 0) {
+        event.preventDefault();
+        selectedIndex = Math.max(0, selectedIndex - 1);
+      }
+    } else if (event.key === "Enter" && visibleFiles.length > 0) {
+      const focused = document.activeElement;
+      if (focused && (focused.tagName === "BUTTON" || focused.tagName === "A")) {
+        return;
+      }
+      const item = visibleFiles[selectedIndex];
+      if (item) {
+        event.preventDefault();
+        void openIndexedFile(item.id, selectedIndex);
+      }
+    } else if (event.key === "u") {
+      if (activeIndexedFileId !== null || visibleFiles[selectedIndex]) {
+        event.preventDefault();
+        void markCurrentUnread();
+      }
+    } else if (event.key === "e") {
+      if (doc || visibleFiles[selectedIndex]) {
+        event.preventDefault();
+        void openInEditor();
+      }
     }
   }
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
 
-<div class="shell">
-  <header class="toolbar" data-tauri-drag-region>
-    <div class="toolbar-left" data-tauri-drag-region>
-      <span class="doc-title" data-tauri-drag-region>
-        {doc ? doc.fileName : "Unskim"}
-      </span>
-      {#if doc}
-        <span class="meta" data-tauri-drag-region>{formatBytes(doc.byteLen)}</span>
-        {#if doc.mode === "plainText"}
-          <span class="meta-badge">Plain text (&gt; 2 MB)</span>
-        {/if}
-        {#if doc.truncated}
-          <span class="meta-badge">Truncated at 4 MB</span>
-        {/if}
-        {#if doc.blockedRemoteImages > 0}
-          <span class="meta-badge">
-            {doc.blockedRemoteImages} remote {doc.blockedRemoteImages === 1
-              ? "image"
-              : "images"} blocked
-          </span>
-        {/if}
-      {/if}
+<div class={["app-frame", { resizing: isResizing }]}>
+  <aside
+    class="sidebar glass-card"
+    style:width={`${sidebarWidth}px`}
+    aria-label="Inbox and projects"
+  >
+    <div class="sidebar-top-drag" data-tauri-drag-region>
+      <span class="brand-title" data-tauri-drag-region>Unskim</span>
     </div>
 
-    <div class="toolbar-right">
-      <div class="font-controls" role="group" aria-label="Text size">
-        <button
-          type="button"
-          class="tool-btn"
-          onclick={() => setFontSize(fontSize - 1)}
-          disabled={fontSize <= MIN_FONT_SIZE}
-          aria-label="Decrease text size"
-          title="Decrease text size (Cmd+-)"
-        >
-          &minus;
-        </button>
-        <button
-          type="button"
-          class="tool-btn font-readout"
-          onclick={() => setFontSize(DEFAULT_FONT_SIZE)}
-          title="Reset text size (Cmd+0)"
-        >
-          {fontSize}px
-        </button>
-        <button
-          type="button"
-          class="tool-btn"
-          onclick={() => setFontSize(fontSize + 1)}
-          disabled={fontSize >= MAX_FONT_SIZE}
-          aria-label="Increase text size"
-          title="Increase text size (Cmd+=)"
-        >
-          +
-        </button>
-      </div>
-
-      {#if devMode}
-        <button
-          type="button"
-          class="tool-btn"
-          onclick={openEvilFixture}
-          disabled={loading}
-        >
-          Load evil.md
-        </button>
-      {/if}
-
+    <nav class="nav-section" aria-label="Views">
       <button
         type="button"
-        class="tool-btn tool-btn-primary"
-        onclick={openFile}
-        disabled={loading}
-        title="Open Markdown file (Cmd+O)"
+        class={["nav-item", { active: viewMode === "inbox" }]}
+        onclick={() => switchView("inbox")}
       >
-        Open file&hellip;
+        <span>Inbox</span>
+        {#if totalInboxCount > 0}
+          <span class="nav-count">{totalInboxCount}</span>
+        {/if}
       </button>
-    </div>
-  </header>
 
-  <main class="canvas">
-    {#if errorMsg}
-      <div class="banner banner-error" role="alert">
-        <span>{errorMsg}</span>
+      {#if projects.length > 0}
+        <div class="section-label">Projects</div>
+        <div class="projects-list">
+          {#each projects as project (project.id)}
+            <div class={["project-row", { muted: project.muted }]}>
+              <button
+                type="button"
+                class={["nav-item", "project-select", { active: viewMode === project.id }]}
+                onclick={() => switchView(project.id)}
+                title={project.name}
+              >
+                <span class="project-name">{project.name}</span>
+                {#if project.unreadCount + project.changedCount > 0}
+                  <span class="nav-count">
+                    {project.unreadCount + project.changedCount}
+                  </span>
+                {/if}
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => toggleMute(project)}
+                aria-label={project.muted
+                  ? `Unmute ${project.name}`
+                  : `Mute ${project.name}`}
+                title={project.muted ? "Unmute folder" : "Mute folder"}
+              >
+                {project.muted ? "Off" : "On"}
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => removeProject(project)}
+                aria-label={`Remove ${project.name} from inbox`}
+                title="Remove from inbox (keeps files on disk)"
+              >
+                &times;
+              </button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </nav>
+
+    <div class="list-header">
+      <span class="section-label-inline">
+        {viewMode === "inbox" ? "Needs reading" : (activeProject?.name ?? "Files")}
+      </span>
+      {#if totalInboxCount > 0 || (activeProject && activeProject.unreadCount + activeProject.changedCount > 0)}
+        <button type="button" class="link-btn" onclick={markAllRead}>
+          Mark all read
+        </button>
+      {/if}
+    </div>
+
+    {#if projects.length === 0}
+      <div class="sidebar-empty">
+        <p class="sidebar-empty-text">No watched folders yet.</p>
         <button
           type="button"
-          class="tool-btn"
-          onclick={() => (errorMsg = null)}
+          class="pill-btn pill-btn-primary"
+          onclick={addFolder}
         >
-          Dismiss
+          Add a folder
         </button>
-      </div>
-    {/if}
-
-    {#if fileMissing && doc}
-      <div class="banner banner-warning" role="status">
-        <span>File moved or deleted. Open it again or drop a Markdown file here.</span>
-        <button type="button" class="tool-btn" onclick={openFile}>
-          Open file&hellip;
-        </button>
-      </div>
-    {/if}
-
-    {#if !doc}
-      <section class="empty-state glass-sheet" aria-label="No file open">
-        <p class="empty-heading">Open or drop a Markdown file to read it safely.</p>
-        <div class="empty-actions">
+        {#if hasClaudePlans}
           <button
             type="button"
-            class="tool-btn tool-btn-primary"
-            onclick={openFile}
-            disabled={loading}
+            class="pill-btn"
+            onclick={addClaudePlans}
           >
-            Open file&hellip;
+            Watch ~/.claude/plans
           </button>
+        {/if}
+      </div>
+    {:else if visibleFiles.length === 0}
+      <div class="sidebar-empty">
+        <p class="sidebar-empty-text">
+          {viewMode === "inbox" ? "Nothing new" : "No Markdown files found"}
+        </p>
+        <p class="sidebar-empty-hint">
+          {viewMode === "inbox"
+            ? "j/k move · Cmd+O open file"
+            : "Add another folder or open a file."}
+        </p>
+      </div>
+    {:else}
+      <VirtualList
+        items={visibleFiles}
+        {selectedIndex}
+        activeFileId={activeIndexedFileId}
+        showProjectName={viewMode === "inbox"}
+        onSelect={(idx) => (selectedIndex = idx)}
+        onOpen={(fid, idx) => void openIndexedFile(fid, idx)}
+      />
+    {/if}
+
+    <div class="sidebar-footer">
+      <button type="button" class="pill-btn footer-btn" onclick={addFolder}>
+        Add a folder
+      </button>
+      {#if hasClaudePlans && !claudePlansAdded && projects.length > 0}
+        <button
+          type="button"
+          class="pill-btn footer-btn"
+          onclick={addClaudePlans}
+          title="Watch ~/.claude/plans"
+        >
+          Claude plans
+        </button>
+      {/if}
+    </div>
+  </aside>
+
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div
+    class="splitter"
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="Resize sidebar"
+    aria-valuemin={MIN_SIDEBAR_WIDTH}
+    aria-valuemax={MAX_SIDEBAR_WIDTH}
+    aria-valuenow={sidebarWidth}
+    tabindex="0"
+    onpointerdown={startSidebarResize}
+    onkeydown={handleSplitterKeydown}
+  ></div>
+
+  <div class="main-column">
+    <header class="toolbar-shell" data-tauri-drag-region>
+      <div class="floating-toolbar glass-pill" data-tauri-drag-region>
+        <div class="toolbar-left" data-tauri-drag-region>
+          <span class="doc-title" data-tauri-drag-region>
+            {doc ? doc.fileName : viewMode === "inbox" ? "Inbox" : (activeProject?.name ?? "Files")}
+          </span>
+          {#if doc}
+            <span class="meta" data-tauri-drag-region>
+              {formatBytes(doc.byteLen)}
+            </span>
+            {#if doc.mode === "plainText"}
+              <span class="meta-badge">Plain text</span>
+            {/if}
+            {#if doc.truncated}
+              <span class="meta-badge">Truncated 4 MB</span>
+            {/if}
+            {#if doc.blockedRemoteImages > 0}
+              <span class="meta-badge">
+                {doc.blockedRemoteImages} remote blocked
+              </span>
+            {/if}
+          {/if}
+        </div>
+
+        <div class="toolbar-right">
+          {#if activeIndexedFileId !== null}
+            <button
+              type="button"
+              class="pill-btn"
+              onclick={markCurrentUnread}
+              title="Mark unread (u)"
+            >
+              Unread
+            </button>
+          {/if}
+
+          {#if doc}
+            <select
+              class="editor-select"
+              aria-label="Editor"
+              value={editorCommand}
+              onchange={(e) =>
+                setEditor((e.currentTarget as HTMLSelectElement).value)}
+              title="Editor for 'e' shortcut"
+            >
+              <option value="default">Default</option>
+              <option value="code">VS Code</option>
+              <option value="cursor">Cursor</option>
+              <option value="zed">Zed</option>
+              <option value="subl">Sublime</option>
+            </select>
+            <button
+              type="button"
+              class="pill-btn"
+              onclick={openInEditor}
+              title="Open in editor (e)"
+            >
+              Edit
+            </button>
+          {/if}
+
+          <div class="font-controls" role="group" aria-label="Text size">
+            <button
+              type="button"
+              class="pill-btn pill-compact"
+              onclick={() => setFontSize(fontSize - 1)}
+              disabled={fontSize <= MIN_FONT_SIZE}
+              aria-label="Decrease text size"
+              title="Cmd+-"
+            >
+              &minus;
+            </button>
+            <button
+              type="button"
+              class="pill-btn pill-compact font-readout"
+              onclick={() => setFontSize(DEFAULT_FONT_SIZE)}
+              title="Cmd+0"
+            >
+              {fontSize}px
+            </button>
+            <button
+              type="button"
+              class="pill-btn pill-compact"
+              onclick={() => setFontSize(fontSize + 1)}
+              disabled={fontSize >= MAX_FONT_SIZE}
+              aria-label="Increase text size"
+              title="Cmd+="
+            >
+              +
+            </button>
+          </div>
+
           {#if devMode}
             <button
               type="button"
-              class="tool-btn"
+              class="pill-btn"
               onclick={openEvilFixture}
               disabled={loading}
             >
-              Test fixtures/evil.md
+              evil.md
             </button>
           {/if}
+
+          <button
+            type="button"
+            class="pill-btn pill-btn-primary"
+            onclick={openFile}
+            disabled={loading}
+            title="Open Markdown file (Cmd+O)"
+          >
+            Open&hellip;
+          </button>
         </div>
-        <p class="empty-hint">
-          <kbd>&#8984;O</kbd> open &middot; <kbd>&#8984;R</kbd> reload &middot;
-          <kbd>&#8984;=</kbd> / <kbd>&#8984;&minus;</kbd> / <kbd>&#8984;0</kbd> text size
-        </p>
-      </section>
-    {:else if doc.mode === "plainText"}
-      <section
-        class="plain-view glass-sheet"
-        style="--doc-font-size: {fontSize}px"
-        aria-label="Plain text document"
-      >
-        <pre class="plain-text">{doc.plainText}</pre>
-      </section>
-    {:else}
-      <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-      <article
-        class="doc-body glass-sheet"
-        style="--doc-font-size: {fontSize}px"
-        bind:this={docArticleEl}
-        onclick={handleDocumentClick}
-      >
-        {#key doc}
-          <!-- Sanitized in Rust via comrak (unsafe = false) + ammonia strict allowlist -->
-          {@html doc.html}
-        {/key}
-      </article>
-    {/if}
-  </main>
+      </div>
+    </header>
+
+    <main class="reader-pane" bind:this={readerPaneEl}>
+      {#if errorMsg}
+        <div class="banner banner-error glass-card" role="alert">
+          <span>{errorMsg}</span>
+          <button
+            type="button"
+            class="pill-btn"
+            onclick={() => (errorMsg = null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      {/if}
+
+      {#if fileMissing && doc}
+        <div class="banner banner-warning glass-card" role="status">
+          <span>
+            File moved or deleted. Open it again or drop a Markdown file here.
+          </span>
+          <button type="button" class="pill-btn" onclick={openFile}>
+            Open&hellip;
+          </button>
+        </div>
+      {/if}
+
+      {#if !doc}
+        <section class="empty-state glass-card" aria-label="No file open">
+          {#if projects.length === 0}
+            <p class="empty-heading">Add a folder to build your Markdown inbox.</p>
+            <div class="empty-actions">
+              <button
+                type="button"
+                class="pill-btn pill-btn-primary"
+                onclick={addFolder}
+              >
+                Add a folder
+              </button>
+              <button type="button" class="pill-btn" onclick={openFile}>
+                Open file&hellip;
+              </button>
+              {#if devMode}
+                <button
+                  type="button"
+                  class="pill-btn"
+                  onclick={openEvilFixture}
+                >
+                  Test fixtures/evil.md
+                </button>
+              {/if}
+            </div>
+          {:else}
+            <p class="empty-heading">Nothing new</p>
+            <p class="empty-sub">
+              Select a document from the sidebar, press <kbd>Enter</kbd>, or open a file.
+            </p>
+            <div class="empty-actions">
+              <button
+                type="button"
+                class="pill-btn pill-btn-primary"
+                onclick={openFile}
+              >
+                Open file&hellip;
+              </button>
+              {#if devMode}
+                <button
+                  type="button"
+                  class="pill-btn"
+                  onclick={openEvilFixture}
+                >
+                  Test fixtures/evil.md
+                </button>
+              {/if}
+            </div>
+          {/if}
+          <p class="empty-hint">
+            <kbd>j</kbd>/<kbd>k</kbd> move &middot; <kbd>Enter</kbd> open &middot;
+            <kbd>u</kbd> unread &middot; <kbd>e</kbd> edit &middot;
+            <kbd>&#8984;O</kbd> open file &middot; <kbd>&#8984;=</kbd>/<kbd>&#8984;&minus;</kbd> size
+          </p>
+        </section>
+      {:else if doc.mode === "plainText"}
+        <section
+          class="plain-view glass-card"
+          style="--doc-font-size: {fontSize}px"
+          aria-label="Plain text document"
+        >
+          <pre class="plain-text">{doc.plainText}</pre>
+        </section>
+      {:else}
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <article
+          class="doc-body glass-card"
+          style="--doc-font-size: {fontSize}px"
+          bind:this={docArticleEl}
+          onclick={handleDocumentClick}
+        >
+          {#key doc}
+            <!-- Sanitized in Rust via comrak (unsafe = false) + ammonia strict allowlist -->
+            {@html doc.html}
+          {/key}
+        </article>
+      {/if}
+    </main>
+  </div>
 </div>
 
 {#if dragActive}
   <div class="drop-overlay" aria-live="polite">
-    <div class="drop-card">
+    <div class="drop-card glass-card">
       <p class="drop-title">Drop Markdown file to open</p>
       <p class="drop-hint">.md, .markdown, or .mdx</p>
     </div>
@@ -547,7 +1040,7 @@
     }}
   >
     <div
-      class="modal"
+      class="modal glass-modal"
       role="dialog"
       aria-modal="true"
       aria-labelledby="link-dialog-title"
@@ -563,7 +1056,7 @@
       <div class="modal-actions">
         <button
           type="button"
-          class="tool-btn"
+          class="pill-btn"
           bind:this={cancelBtnEl}
           onclick={closeLinkModal}
         >
@@ -571,7 +1064,7 @@
         </button>
         <button
           type="button"
-          class="tool-btn tool-btn-primary"
+          class="pill-btn pill-btn-primary"
           onclick={confirmOpenLink}
         >
           Open link
@@ -583,28 +1076,27 @@
 
 <style>
   :root {
-    /* Core semantic tokens */
     --bg: #ffffff;
     --sidebar: #f3f4f6;
-    --text: #1c1e21;
-    --muted: #525963;
-    --accent: #2456c8;
-    --added: rgba(227, 244, 229, 0.78);
-    --removed: rgba(251, 229, 229, 0.78);
+    --text: #16181d;
+    --muted: #4b525c;
+    --accent: #1d4ed8;
+    --added: rgba(227, 244, 229, 0.88);
+    --removed: rgba(251, 229, 229, 0.88);
 
-    /* Dynamic glass morphism surfaces layered over native macOS Liquid Glass */
-    --glass-canvas: rgba(248, 250, 252, 0.24);
-    --glass-toolbar: rgba(248, 249, 252, 0.44);
-    --glass-sheet: rgba(255, 255, 255, 0.54);
-    --glass-control: rgba(255, 255, 255, 0.52);
-    --glass-control-hover: rgba(255, 255, 255, 0.74);
-    --glass-surface: rgba(243, 245, 249, 0.58);
-    --glass-modal: rgba(252, 253, 255, 0.76);
-    --glass-border: rgba(28, 30, 33, 0.11);
-    --glass-highlight: rgba(255, 255, 255, 0.72);
-    --glass-shadow: 0 8px 32px rgba(15, 23, 42, 0.08);
-    --warning-bg: rgba(255, 244, 214, 0.72);
-    --backdrop-scrim: rgba(15, 23, 42, 0.22);
+    /* Frosted Gaussian blur tokens layered over native macOS hudWindow vibrancy */
+    --glass-sidebar: rgba(246, 247, 250, 0.56);
+    --glass-pill: rgba(252, 253, 255, 0.66);
+    --glass-card: rgba(255, 255, 255, 0.78);
+    --glass-modal: rgba(255, 255, 255, 0.88);
+    --glass-control: rgba(255, 255, 255, 0.62);
+    --glass-control-hover: rgba(255, 255, 255, 0.88);
+    --glass-surface: rgba(241, 243, 247, 0.78);
+    --glass-border: rgba(22, 24, 29, 0.12);
+    --glass-highlight: rgba(255, 255, 255, 0.82);
+    --glass-shadow: 0 10px 28px rgba(15, 23, 42, 0.08);
+    --warning-bg: rgba(255, 244, 214, 0.86);
+    --backdrop-scrim: rgba(15, 23, 42, 0.24);
 
     --syn-keyword: #7c2ae8;
     --syn-string: #1a6f3a;
@@ -621,28 +1113,28 @@
     :root {
       --bg: #1b1d21;
       --sidebar: #23262b;
-      --text: #eef0f3;
-      --muted: #b0b6c0;
+      --text: #f0f2f5;
+      --muted: #b4bac4;
       --accent: #8ab0ff;
-      --added: rgba(31, 58, 39, 0.72);
-      --removed: rgba(68, 38, 42, 0.74);
+      --added: rgba(31, 58, 39, 0.84);
+      --removed: rgba(68, 38, 42, 0.86);
 
-      --glass-canvas: rgba(18, 20, 26, 0.26);
-      --glass-toolbar: rgba(26, 29, 36, 0.44);
-      --glass-sheet: rgba(25, 28, 34, 0.54);
-      --glass-control: rgba(255, 255, 255, 0.08);
-      --glass-control-hover: rgba(255, 255, 255, 0.15);
-      --glass-surface: rgba(255, 255, 255, 0.06);
-      --glass-modal: rgba(28, 31, 38, 0.78);
-      --glass-border: rgba(255, 255, 255, 0.13);
+      --glass-sidebar: rgba(32, 35, 42, 0.58);
+      --glass-pill: rgba(40, 44, 52, 0.64);
+      --glass-card: rgba(28, 31, 37, 0.76);
+      --glass-modal: rgba(32, 35, 42, 0.88);
+      --glass-control: rgba(255, 255, 255, 0.09);
+      --glass-control-hover: rgba(255, 255, 255, 0.16);
+      --glass-surface: rgba(18, 20, 25, 0.56);
+      --glass-border: rgba(255, 255, 255, 0.14);
       --glass-highlight: rgba(255, 255, 255, 0.14);
-      --glass-shadow: 0 12px 36px rgba(0, 0, 0, 0.32);
-      --warning-bg: rgba(94, 68, 20, 0.62);
-      --backdrop-scrim: rgba(0, 0, 0, 0.42);
+      --glass-shadow: 0 14px 34px rgba(0, 0, 0, 0.34);
+      --warning-bg: rgba(94, 68, 20, 0.76);
+      --backdrop-scrim: rgba(0, 0, 0, 0.44);
 
       --syn-keyword: #c792ea;
       --syn-string: #a3be8c;
-      --syn-comment: #959da8;
+      --syn-comment: #9aa2ae;
       --syn-number: #e5a972;
       --syn-title: #8ab0ff;
     }
@@ -650,13 +1142,13 @@
 
   @media (prefers-reduced-transparency: reduce) {
     :root {
-      --glass-canvas: var(--bg);
-      --glass-toolbar: var(--sidebar);
-      --glass-sheet: var(--bg);
+      --glass-sidebar: var(--sidebar);
+      --glass-pill: var(--sidebar);
+      --glass-card: var(--bg);
+      --glass-modal: var(--bg);
       --glass-control: var(--bg);
       --glass-control-hover: var(--sidebar);
       --glass-surface: var(--sidebar);
-      --glass-modal: var(--bg);
     }
   }
 
@@ -670,6 +1162,8 @@
   :global(body) {
     margin: 0;
     padding: 0;
+    height: 100%;
+    overflow: hidden;
     background: transparent;
     color: var(--text);
     font-family: var(--ui-font);
@@ -692,30 +1186,297 @@
     }
   }
 
-  .shell {
-    min-height: 100vh;
+  .app-frame {
+    height: 100vh;
+    width: 100vw;
     display: flex;
-    flex-direction: column;
-    background: var(--glass-canvas);
+    padding: 10px;
+    gap: 0;
+    background: transparent;
     color: var(--text);
   }
 
-  .toolbar {
-    position: sticky;
-    top: 0;
-    z-index: 10;
+  .app-frame.resizing {
+    cursor: col-resize;
+    user-select: none;
+  }
+
+  .glass-card {
+    background: var(--glass-card);
+    backdrop-filter: blur(36px) saturate(180%);
+    -webkit-backdrop-filter: blur(36px) saturate(180%);
+    border: 1px solid var(--glass-border);
+    border-radius: 14px;
+    box-shadow:
+      inset 0 1px 0 var(--glass-highlight),
+      var(--glass-shadow);
+  }
+
+  .glass-pill {
+    background: var(--glass-pill);
+    backdrop-filter: blur(40px) saturate(190%);
+    -webkit-backdrop-filter: blur(40px) saturate(190%);
+    border: 1px solid var(--glass-border);
+    border-radius: 999px;
+    box-shadow:
+      inset 0 1px 0 var(--glass-highlight),
+      var(--glass-shadow);
+  }
+
+  .glass-modal {
+    background: var(--glass-modal);
+    backdrop-filter: blur(42px) saturate(190%);
+    -webkit-backdrop-filter: blur(42px) saturate(190%);
+    border: 1px solid var(--glass-border);
+    border-radius: 16px;
+    box-shadow:
+      inset 0 1px 0 var(--glass-highlight),
+      var(--glass-shadow);
+  }
+
+  .sidebar {
+    background: var(--glass-sidebar);
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    min-width: 200px;
+    max-width: 420px;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  /* Leaves clear headroom for macOS overlay traffic lights inside the sidebar */
+  .sidebar-top-drag {
+    height: 36px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    padding: 0 12px 0 74px;
+    border-bottom: 1px solid var(--glass-border);
+  }
+
+  .brand-title {
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--text);
+  }
+
+  .nav-section {
+    padding: 8px 8px 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .section-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    padding: 8px 8px 2px;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+
+  .section-label-inline {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .projects-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 168px;
+    overflow-y: auto;
+  }
+
+  .project-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .project-row.muted {
+    opacity: 0.6;
+  }
+
+  .nav-item {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 13px;
+    padding: 5px 9px;
+    border-radius: 999px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    min-height: 46px;
-    /* Room for native macOS overlay traffic lights */
-    padding: 8px 14px 8px 80px;
-    background: var(--glass-toolbar);
-    backdrop-filter: blur(28px) saturate(190%);
-    -webkit-backdrop-filter: blur(28px) saturate(190%);
-    border-bottom: 1px solid var(--glass-border);
-    box-shadow: inset 0 1px 0 var(--glass-highlight);
+    gap: 6px;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .project-select {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .project-name {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .nav-item:hover {
+    background: var(--glass-control);
+  }
+
+  .nav-item.active {
+    background: var(--glass-control-hover);
+    border-color: var(--glass-border);
+    font-weight: 600;
+  }
+
+  .nav-count {
+    font-size: 11px;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    padding: 0 6px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  .icon-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--ui-font);
+    font-size: 11px;
+    padding: 3px 5px;
+    border-radius: 6px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .icon-btn:hover {
+    background: var(--glass-control);
+    color: var(--text);
+  }
+
+  .list-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 12px 4px;
+    border-top: 1px solid var(--glass-border);
+    flex-shrink: 0;
+  }
+
+  .link-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    font-family: var(--ui-font);
+    font-size: 11px;
+    padding: 2px 4px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .link-btn:hover {
+    text-decoration: underline;
+  }
+
+  .sidebar-empty {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 20px 14px;
+    text-align: center;
+  }
+
+  .sidebar-empty-text {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .sidebar-empty-hint {
+    margin: 0;
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .sidebar-footer {
+    display: flex;
+    gap: 6px;
+    padding: 8px;
+    border-top: 1px solid var(--glass-border);
+    flex-shrink: 0;
+  }
+
+  .footer-btn {
+    flex: 1;
+    text-align: center;
+    justify-content: center;
+  }
+
+  .splitter {
+    width: 10px;
+    flex-shrink: 0;
+    cursor: col-resize;
+    position: relative;
+  }
+
+  .splitter:focus-visible::after,
+  .splitter:hover::after {
+    content: "";
+    position: absolute;
+    top: 24px;
+    bottom: 24px;
+    left: 4px;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+
+  .main-column {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .toolbar-shell {
+    flex-shrink: 0;
+    display: flex;
+    justify-content: center;
+  }
+
+  .floating-toolbar {
+    width: 100%;
+    min-height: 44px;
+    padding: 5px 8px 5px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
   }
 
   .toolbar-left,
@@ -723,7 +1484,7 @@
   .font-controls {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
   }
 
@@ -741,21 +1502,20 @@
   .meta {
     color: var(--muted);
     white-space: nowrap;
+    font-size: 12px;
   }
 
   .meta-badge {
     color: var(--muted);
     border: 1px solid var(--glass-border);
     background: var(--glass-control);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    padding: 2px 7px;
+    padding: 1px 8px;
     border-radius: 999px;
     font-size: 11px;
     white-space: nowrap;
   }
 
-  .tool-btn {
+  .pill-btn {
     appearance: none;
     background: var(--glass-control);
     color: var(--text);
@@ -763,67 +1523,67 @@
     border-radius: 999px;
     padding: 4px 11px;
     font-family: var(--ui-font);
-    font-size: 13px;
+    font-size: 12.5px;
     line-height: 1.25;
     cursor: pointer;
     white-space: nowrap;
-    backdrop-filter: blur(16px) saturate(160%);
-    -webkit-backdrop-filter: blur(16px) saturate(160%);
     box-shadow: inset 0 1px 0 var(--glass-highlight);
     transition: background 120ms ease, border-color 120ms ease;
   }
 
-  .tool-btn:hover:not(:disabled) {
+  .pill-btn:hover:not(:disabled) {
     background: var(--glass-control-hover);
     border-color: var(--muted);
   }
 
-  .tool-btn:disabled {
+  .pill-btn:disabled {
     opacity: 0.45;
     cursor: default;
   }
 
-  .tool-btn-primary {
+  .pill-btn-primary {
     border-color: color-mix(in srgb, var(--accent) 55%, var(--glass-border));
     color: var(--accent);
-    font-weight: 500;
+    font-weight: 600;
+  }
+
+  .pill-compact {
+    padding: 4px 8px;
   }
 
   .font-controls {
-    gap: 3px;
+    gap: 2px;
   }
 
   .font-readout {
-    min-width: 48px;
+    min-width: 44px;
     text-align: center;
     color: var(--muted);
   }
 
-  .canvas {
-    flex: 1;
-    padding: 24px 24px 64px;
+  .editor-select {
+    appearance: none;
+    background: var(--glass-control);
+    color: var(--text);
+    border: 1px solid var(--glass-border);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-family: var(--ui-font);
+    font-size: 12px;
+    cursor: pointer;
   }
 
-  .glass-sheet {
-    background: var(--glass-sheet);
-    backdrop-filter: blur(22px) saturate(150%);
-    -webkit-backdrop-filter: blur(22px) saturate(150%);
-    border: 1px solid var(--glass-border);
-    border-radius: 14px;
-    box-shadow:
-      inset 0 1px 0 var(--glass-highlight),
-      var(--glass-shadow);
+  .reader-pane {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 2px 2px 28px;
   }
 
   .banner {
     max-width: 78ch;
-    margin: 0 auto 18px;
+    margin: 0 auto 12px;
     padding: 10px 14px;
-    border: 1px solid var(--glass-border);
-    border-radius: 12px;
-    backdrop-filter: blur(20px) saturate(160%);
-    -webkit-backdrop-filter: blur(20px) saturate(160%);
-    box-shadow: inset 0 1px 0 var(--glass-highlight);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -842,24 +1602,30 @@
   }
 
   .empty-state {
-    max-width: 44ch;
-    margin: 16vh auto 0;
+    max-width: 48ch;
+    margin: 14vh auto 0;
     padding: 32px 28px;
     text-align: center;
   }
 
   .empty-heading {
     font-family: var(--doc-font);
-    font-size: 19px;
-    line-height: 1.45;
-    margin: 0 0 20px;
+    font-size: 20px;
+    line-height: 1.4;
+    margin: 0 0 12px;
+  }
+
+  .empty-sub {
+    margin: 0 0 18px;
+    color: var(--muted);
+    font-size: 13px;
   }
 
   .empty-actions {
     display: flex;
     justify-content: center;
     flex-wrap: wrap;
-    gap: 10px;
+    gap: 8px;
     margin-bottom: 18px;
   }
 
@@ -867,6 +1633,7 @@
     color: var(--muted);
     font-size: 12px;
     margin: 0;
+    line-height: 1.7;
   }
 
   kbd {
@@ -874,7 +1641,7 @@
     font-size: 11px;
     padding: 1px 5px;
     border: 1px solid var(--glass-border);
-    border-radius: 4px;
+    border-radius: 5px;
     background: var(--glass-surface);
   }
 
@@ -973,7 +1740,6 @@
     padding: 13px 15px;
     overflow-x: auto;
     line-height: 1.45;
-    box-shadow: inset 0 1px 0 var(--glass-highlight);
   }
 
   .doc-body :global(pre code) {
@@ -1117,19 +1883,14 @@
     justify-content: center;
     padding: 24px;
     background: var(--backdrop-scrim);
-    backdrop-filter: blur(18px) saturate(160%);
-    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    backdrop-filter: blur(22px) saturate(160%);
+    -webkit-backdrop-filter: blur(22px) saturate(160%);
     pointer-events: none;
   }
 
   .drop-card {
     padding: 28px 36px;
-    border-radius: 16px;
     border: 1.5px dashed var(--accent);
-    background: var(--glass-modal);
-    box-shadow:
-      inset 0 1px 0 var(--glass-highlight),
-      var(--glass-shadow);
     text-align: center;
   }
 
@@ -1154,22 +1915,13 @@
     justify-content: center;
     padding: 20px;
     background: var(--backdrop-scrim);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
   }
 
   .modal {
     width: 100%;
     max-width: 520px;
-    background: var(--glass-modal);
-    color: var(--text);
-    backdrop-filter: blur(32px) saturate(185%);
-    -webkit-backdrop-filter: blur(32px) saturate(185%);
-    border: 1px solid var(--glass-border);
-    border-radius: 16px;
-    box-shadow:
-      inset 0 1px 0 var(--glass-highlight),
-      var(--glass-shadow);
     padding: 20px 22px;
   }
 
@@ -1214,17 +1966,14 @@
   }
 
   @media (max-width: 720px) {
-    .toolbar {
+    .floating-toolbar {
       flex-wrap: wrap;
-      padding-left: 76px;
-    }
-
-    .canvas {
-      padding: 16px 14px 48px;
+      border-radius: 16px;
+      padding: 6px 10px;
     }
 
     .doc-body {
-      padding: 22px 20px 30px;
+      padding: 20px 20px 28px;
     }
   }
 </style>

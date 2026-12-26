@@ -88,6 +88,24 @@ impl FileRegistry {
         Ok(id)
     }
 
+    /// Opens, renders, and caches metadata/fingerprint for a file path, scoping local images
+    /// strictly inside `allowed_root` (canonicalized, symlinks included).
+    pub fn open_file_with_root(
+        &mut self,
+        path: &Path,
+        allowed_root: &Path,
+    ) -> Result<RenderedDocument, CoreError> {
+        let canonical_root = fs::canonicalize(allowed_root)?;
+        let id = self.register_path(path)?;
+        if let Some(entry) = self.by_id.get_mut(&id) {
+            if !entry.canonical_path.starts_with(&canonical_root) {
+                return Err(CoreError::PathOutsideRoot);
+            }
+            entry.root_dir = canonical_root;
+        }
+        self.render_registered(id)
+    }
+
     /// Opens, renders, and caches metadata/fingerprint for a file path.
     pub fn open_file(&mut self, path: &Path) -> Result<RenderedDocument, CoreError> {
         let id = self.register_path(path)?;

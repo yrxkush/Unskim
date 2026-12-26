@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::CoreError;
+use crate::indexer::path_has_ignored_dir;
+use crate::registry::is_markdown_path;
 
 /// Default debounce interval per canonical path (300 ms).
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -178,6 +180,176 @@ fn is_relevant_kind(kind: &EventKind) -> bool {
         kind,
         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectFsEvent {
+    pub project_id: i64,
+    pub path: PathBuf,
+}
+
+enum ProjectControlMsg {
+    AddRoot { project_id: i64, root: PathBuf },
+    RemoveRoot { project_id: i64 },
+    FsEvent(Vec<PathBuf>),
+    Stop,
+}
+
+/// Watches multiple non-muted project roots recursively, skips ignored directories and
+/// non-Markdown files, and debounces events by 300 ms per canonical path.
+pub struct ProjectWatcher {
+    watcher: RecommendedWatcher,
+    roots: HashMap<i64, PathBuf>,
+    tx: Sender<ProjectControlMsg>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ProjectWatcher {
+    pub fn new<F>(debounce: Duration, mut on_settled: F) -> Result<Self, CoreError>
+    where
+        F: FnMut(ProjectFsEvent) + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<ProjectControlMsg>();
+        let event_tx = tx.clone();
+
+        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            let Ok(event) = res else {
+                return;
+            };
+            if !is_relevant_kind(&event.kind) || event.paths.is_empty() {
+                return;
+            }
+            let _ = event_tx.send(ProjectControlMsg::FsEvent(event.paths));
+        })
+        .map_err(|err| CoreError::Watch(err.to_string()))?;
+
+        let worker = thread::Builder::new()
+            .name("project-watcher-debounce".to_string())
+            .spawn(move || {
+                let mut roots: Vec<(i64, PathBuf)> = Vec::new();
+                let mut pending: HashMap<(i64, PathBuf), Instant> = HashMap::new();
+
+                loop {
+                    let next_timeout = pending
+                        .values()
+                        .min()
+                        .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+
+                    let msg = match next_timeout {
+                        Some(timeout) => match rx.recv_timeout(timeout) {
+                            Ok(m) => Some(m),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        },
+                        None => match rx.recv() {
+                            Ok(m) => Some(m),
+                            Err(_) => break,
+                        },
+                    };
+
+                    match msg {
+                        Some(ProjectControlMsg::AddRoot { project_id, root }) => {
+                            roots.retain(|(id, _)| *id != project_id);
+                            roots.push((project_id, root));
+                        }
+                        Some(ProjectControlMsg::RemoveRoot { project_id }) => {
+                            roots.retain(|(id, _)| *id != project_id);
+                            pending.retain(|(id, _), _| *id != project_id);
+                        }
+                        Some(ProjectControlMsg::FsEvent(paths)) => {
+                            for raw_path in paths {
+                                if !is_markdown_path(&raw_path) {
+                                    continue;
+                                }
+                                let canonical_path = std::fs::canonicalize(&raw_path)
+                                    .unwrap_or_else(|_| {
+                                        // File may have been deleted; canonicalize its parent when possible.
+                                        match (raw_path.parent(), raw_path.file_name()) {
+                                            (Some(parent), Some(name)) => {
+                                                std::fs::canonicalize(parent)
+                                                    .map(|cp| cp.join(name))
+                                                    .unwrap_or_else(|_| raw_path.clone())
+                                            }
+                                            _ => raw_path.clone(),
+                                        }
+                                    });
+
+                                for (project_id, root) in &roots {
+                                    if canonical_path.starts_with(root)
+                                        && !path_has_ignored_dir(root, &canonical_path)
+                                    {
+                                        pending.insert(
+                                            (*project_id, canonical_path.clone()),
+                                            Instant::now() + debounce,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Some(ProjectControlMsg::Stop) => break,
+                        None => {}
+                    }
+
+                    let now = Instant::now();
+                    let ready: Vec<(i64, PathBuf)> = pending
+                        .iter()
+                        .filter_map(|(key, deadline)| {
+                            if *deadline <= now {
+                                Some(key.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+
+                    for (project_id, path) in ready {
+                        pending.remove(&(project_id, path.clone()));
+                        on_settled(ProjectFsEvent { project_id, path });
+                    }
+                }
+            })
+            .map_err(|err| CoreError::Watch(err.to_string()))?;
+
+        Ok(Self {
+            watcher,
+            roots: HashMap::new(),
+            tx,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn add_root(&mut self, project_id: i64, root: &Path) -> Result<(), CoreError> {
+        let canonical = std::fs::canonicalize(root)?;
+        if let Some(old) = self.roots.insert(project_id, canonical.clone())
+            && old != canonical
+        {
+            let _ = self.watcher.unwatch(&old);
+        }
+        self.watcher
+            .watch(&canonical, RecursiveMode::Recursive)
+            .map_err(|err| CoreError::Watch(err.to_string()))?;
+        let _ = self.tx.send(ProjectControlMsg::AddRoot {
+            project_id,
+            root: canonical,
+        });
+        Ok(())
+    }
+
+    pub fn remove_root(&mut self, project_id: i64) {
+        if let Some(old) = self.roots.remove(&project_id) {
+            let _ = self.watcher.unwatch(&old);
+        }
+        let _ = self.tx.send(ProjectControlMsg::RemoveRoot { project_id });
+    }
+}
+
+impl Drop for ProjectWatcher {
+    fn drop(&mut self) {
+        let _ = self.tx.send(ProjectControlMsg::Stop);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[cfg(test)]
