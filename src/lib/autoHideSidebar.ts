@@ -88,6 +88,8 @@ export function createAutoHideSidebar(
       clearTimer();
       if (!enabled) {
         inEdge = false;
+        inSidebar = false;
+        focusInside = false;
         setVisible(false);
         return;
       }

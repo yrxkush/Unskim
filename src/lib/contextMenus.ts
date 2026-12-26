@@ -16,10 +16,16 @@ type NativeMenuItem = MenuItem | CheckMenuItem | PredefinedMenuItem | Submenu;
 type MenuOpenListener = (open: boolean) => void;
 
 const EDITABLE_SELECTOR =
-  'input, textarea, select, [contenteditable="true"], .cm-editor, .cm-content';
-const DISPOSE_DELAY_MS = 500;
+  'input, textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], .cm-editor, .cm-content';
+
+interface MenuHandles {
+  menu: Menu;
+  items: NativeMenuItem[];
+}
 
 let openMenuCount = 0;
+let previousDisposables: MenuHandles[] = [];
+let unloadCleanupRegistered = false;
 const menuOpenListeners = new Set<MenuOpenListener>();
 
 function updateOpenMenuCount(delta: 1 | -1): void {
@@ -50,25 +56,47 @@ function closeItems(items: NativeMenuItem[]): Promise<void> {
   ).then(() => {});
 }
 
+function disposeHandles(handles: MenuHandles): Promise<void> {
+  return handles.menu
+    .close()
+    .catch(() => {})
+    .finally(() => {
+      if (handles.items.length > 0) {
+        return closeItems(handles.items);
+      }
+      return undefined;
+    });
+}
+
+function flushPreviousDisposables(): void {
+  if (previousDisposables.length === 0) return;
+  const toDispose = previousDisposables;
+  previousDisposables = [];
+  for (const handles of toDispose) {
+    void disposeHandles(handles);
+  }
+}
+
+function ensureUnloadCleanup(): void {
+  if (unloadCleanupRegistered || typeof window === "undefined") return;
+  unloadCleanupRegistered = true;
+  window.addEventListener("beforeunload", () => {
+    flushPreviousDisposables();
+  });
+}
+
 async function popupAndDispose(
   menu: Menu,
-  disposables: NativeMenuItem[] = [],
+  items: NativeMenuItem[] = [],
 ): Promise<void> {
+  ensureUnloadCleanup();
+  flushPreviousDisposables();
   updateOpenMenuCount(1);
   try {
     await menu.popup();
   } finally {
     updateOpenMenuCount(-1);
-    setTimeout(() => {
-      void menu
-        .close()
-        .catch(() => {})
-        .finally(() => {
-          if (disposables.length > 0) {
-            void closeItems(disposables);
-          }
-        });
-    }, DISPOSE_DELAY_MS);
+    previousDisposables.push({ menu, items });
   }
 }
 
@@ -76,31 +104,34 @@ async function createAndPopup(
   build: (factory: MenuFactory) => Promise<NativeMenuItem[]>,
 ): Promise<void> {
   const disposables: NativeMenuItem[] = [];
+  let cancelled = false;
+
+  function track<T extends NativeMenuItem>(created: T): T {
+    if (cancelled) {
+      void created.close().catch(() => {});
+    } else {
+      disposables.push(created);
+    }
+    return created;
+  }
+
   const factory: MenuFactory = {
     async item(opts: MenuItemOptions): Promise<MenuItem> {
-      const created = await MenuItem.new(opts);
-      disposables.push(created);
-      return created;
+      return track(await MenuItem.new(opts));
     },
     async checkItem(opts: CheckMenuItemOptions): Promise<CheckMenuItem> {
-      const created = await CheckMenuItem.new(opts);
-      disposables.push(created);
-      return created;
+      return track(await CheckMenuItem.new(opts));
     },
     async predefined(
       opts: PredefinedMenuItemOptions,
     ): Promise<PredefinedMenuItem> {
-      const created = await PredefinedMenuItem.new(opts);
-      disposables.push(created);
-      return created;
+      return track(await PredefinedMenuItem.new(opts));
     },
     async submenu(
       text: string,
       items: NativeMenuItem[],
     ): Promise<Submenu> {
-      const created = await Submenu.new({ text, items });
-      disposables.push(created);
-      return created;
+      return track(await Submenu.new({ text, items }));
     },
   };
 
@@ -109,6 +140,7 @@ async function createAndPopup(
     const items = await build(factory);
     menu = await Menu.new({ items });
   } catch (err) {
+    cancelled = true;
     await closeItems(disposables);
     throw err;
   }
@@ -129,9 +161,42 @@ function getTargetElement(target: EventTarget | null): Element | null {
   return null;
 }
 
+function isContentEditableValue(value: string | null): boolean {
+  if (value === null) return false;
+  const normalized = value.toLowerCase();
+  return (
+    normalized === "" ||
+    normalized === "true" ||
+    normalized === "plaintext-only"
+  );
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   const el = getTargetElement(target);
   if (!el) return false;
+  if (el.closest("select")) return false;
+  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    return !el.readOnly && !el.disabled;
+  }
+
+  const cmContent = el.closest(".cm-content");
+  if (cmContent) {
+    return cmContent.getAttribute("contenteditable") !== "false";
+  }
+
+  const cmEditor = el.closest(".cm-editor");
+  if (cmEditor) {
+    const content = cmEditor.querySelector(".cm-content");
+    if (content) {
+      return content.getAttribute("contenteditable") !== "false";
+    }
+  }
+
+  const editableAttr = el.closest("[contenteditable]");
+  if (editableAttr) {
+    return isContentEditableValue(editableAttr.getAttribute("contenteditable"));
+  }
+
   return el.closest(EDITABLE_SELECTOR) !== null;
 }
 
