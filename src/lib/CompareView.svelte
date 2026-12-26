@@ -79,6 +79,8 @@
 
   let restoreTarget = $state<VersionMeta | null>(null);
   let deleteModalOpen = $state(false);
+  let restoreDialogEl = $state<HTMLDivElement | null>(null);
+  let deleteDialogEl = $state<HTMLDivElement | null>(null);
   let restoreCancelEl = $state<HTMLButtonElement | null>(null);
   let deleteCancelEl = $state<HTMLButtonElement | null>(null);
   let lastTriggerEl: HTMLElement | null = null;
@@ -125,12 +127,30 @@
     new Map(orderedCards.map((card) => [card.version.id, card.colorSlot])),
   );
 
+  function getLoadedHunks(card: CompareCardData): number[] {
+    const seen = new Set<number>();
+    const result: number[] = [];
+    for (const row of card.rows) {
+      if (row.hunkIndex !== null && !seen.has(row.hunkIndex)) {
+        seen.add(row.hunkIndex);
+        result.push(row.hunkIndex);
+      }
+    }
+    return result;
+  }
+
   let activeCard = $derived(
     orderedCards.find((c) => c.version.id === activeCardId) ?? null,
   );
-  let activeCardHunk = $derived(
-    activeCard ? (activeHunkByCard[activeCard.version.id] ?? 0) : 0,
+  let activeCardLoadedHunks = $derived(
+    activeCard ? getLoadedHunks(activeCard) : [],
   );
+  let activeCardHunk = $derived(
+    activeCard
+      ? (activeHunkByCard[activeCard.version.id] ?? activeCardLoadedHunks[0] ?? -1)
+      : -1,
+  );
+  let activeCardHunkPos = $derived(activeCardLoadedHunks.indexOf(activeCardHunk));
   let activeCardHunkCount = $derived(activeCard?.hunkCount ?? 0);
 
   let visibleNavigableCardIds = $derived(
@@ -184,7 +204,9 @@
       const isActive = activeCardId === card.version.id;
       const cardWidth = getCardWidth(card.version.id);
       const cardHeight = getCardHeight(card.version.id);
-      const cardActiveHunk = activeHunkByCard[card.version.id] ?? 0;
+      const loadedHunks = getLoadedHunks(card);
+      const cardActiveHunk =
+        activeHunkByCard[card.version.id] ?? loadedHunks[0] ?? -1;
       const remainingLines = Math.max(
         0,
         card.totalRows - (card.loadedOffset + card.rows.length),
@@ -306,20 +328,30 @@
       if (selectedIds.length >= MAX_SELECT && !selectedIds.includes(versionId)) {
         return;
       }
-      commitSelection([...selectedIds, versionId]);
+      const next = selectSorted([...selectedIds, versionId]);
+      if (versions.length >= MIN_SELECT && next.length < MIN_SELECT) {
+        selectedIds = next;
+        return;
+      }
+      commitSelection(next);
       return;
     }
-    if (versions.length >= MIN_SELECT && selectedIds.length <= MIN_SELECT) {
+    if (versions.length >= MIN_SELECT && selectedIds.length === MIN_SELECT) {
       return;
     }
-    commitSelection(selectedIds.filter((id) => id !== versionId));
+    const next = selectedIds.filter((id) => id !== versionId);
+    if (versions.length >= MIN_SELECT && next.length < MIN_SELECT) {
+      selectedIds = next;
+      return;
+    }
+    commitSelection(next);
   }
 
   function handleCheckboxDisabled(versionId: number): boolean {
     if (versions.length <= 1) return true;
     const isChecked = selectedIds.includes(versionId);
     if (isChecked) {
-      return selectedIds.length <= MIN_SELECT;
+      return selectedIds.length === MIN_SELECT;
     }
     return selectedIds.length >= MAX_SELECT;
   }
@@ -480,16 +512,26 @@
 
   function jumpHunk(delta: 1 | -1): void {
     const card = activeCard;
-    if (!card || card.hunkCount <= 0) return;
+    if (!card) return;
 
-    const count = card.hunkCount;
-    const current = activeHunkByCard[card.version.id] ?? 0;
-    const next = (current + delta + count) % count;
-    activeHunkByCard = { ...activeHunkByCard, [card.version.id]: next };
+    const loadedHunks = getLoadedHunks(card);
+    if (loadedHunks.length === 0) return;
+
+    const currentHunk = activeHunkByCard[card.version.id];
+    const currentPos =
+      currentHunk !== undefined ? loadedHunks.indexOf(currentHunk) : 0;
+    const nextPos =
+      currentPos === -1
+        ? delta > 0
+          ? 0
+          : loadedHunks.length - 1
+        : (currentPos + delta + loadedHunks.length) % loadedHunks.length;
+    const nextHunk = loadedHunks[nextPos];
+    activeHunkByCard = { ...activeHunkByCard, [card.version.id]: nextHunk };
 
     const bodyEl = cardBodyEls.get(card.version.id);
     if (!bodyEl) return;
-    const targetEl = bodyEl.querySelector<HTMLElement>(`[data-hunk="${next}"]`);
+    const targetEl = bodyEl.querySelector<HTMLElement>(`[data-hunk="${nextHunk}"]`);
     if (!targetEl) return;
 
     const bodyRect = bodyEl.getBoundingClientRect();
@@ -597,6 +639,48 @@
     }
   }
 
+  function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
+    if (!container) return [];
+    const selector =
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+      (el) => el.getClientRects().length > 0,
+    );
+  }
+
+  function trapModalTab(event: KeyboardEvent): void {
+    const dialog = restoreTarget ? restoreDialogEl : deleteDialogEl;
+    const focusables = getFocusableElements(dialog);
+    if (focusables.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!active || !dialog?.contains(active)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+      return;
+    }
+    if (event.shiftKey && active === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  async function restoreTriggerFocus(): Promise<void> {
+    const el = lastTriggerEl;
+    lastTriggerEl = null;
+    await tick();
+    if (el?.isConnected) {
+      el.focus();
+    }
+  }
+
   async function openRestoreModal(version: VersionMeta, event: MouseEvent): Promise<void> {
     lastTriggerEl = event.currentTarget as HTMLElement;
     restoreTarget = version;
@@ -606,10 +690,7 @@
 
   function closeRestoreModal(): void {
     restoreTarget = null;
-    if (lastTriggerEl?.isConnected) {
-      lastTriggerEl.focus();
-    }
-    lastTriggerEl = null;
+    void restoreTriggerFocus();
   }
 
   function confirmRestore(): void {
@@ -617,7 +698,7 @@
     const targetId = restoreTarget.id;
     const expectedHash = payload?.diskHash ?? null;
     restoreTarget = null;
-    lastTriggerEl = null;
+    void restoreTriggerFocus();
     onRestore(targetId, expectedHash);
   }
 
@@ -630,15 +711,12 @@
 
   function closeDeleteModal(): void {
     deleteModalOpen = false;
-    if (lastTriggerEl?.isConnected) {
-      lastTriggerEl.focus();
-    }
-    lastTriggerEl = null;
+    void restoreTriggerFocus();
   }
 
   function confirmDeleteHistory(): void {
     deleteModalOpen = false;
-    lastTriggerEl = null;
+    void restoreTriggerFocus();
     onDeleteFileHistory();
   }
 
@@ -663,6 +741,10 @@
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
   }
 
+  function isResizeSliderTarget(target: EventTarget | null): boolean {
+    return target instanceof Element && target.closest('[role="slider"]') !== null;
+  }
+
   function rowSign(row: CompareLineCell): string {
     if (row.kind === "insert") return "+";
     if (row.kind === "delete") return "-";
@@ -683,9 +765,14 @@
       return;
     }
 
-    if (restoreTarget || deleteModalOpen) return;
+    if (restoreTarget || deleteModalOpen) {
+      if (event.key === "Tab") {
+        trapModalTab(event);
+      }
+      return;
+    }
     if (event.metaKey || event.ctrlKey || event.altKey) return;
-    if (isEditableTarget(event.target)) return;
+    if (isEditableTarget(event.target) || isResizeSliderTarget(event.target)) return;
 
     if (event.key === "ArrowLeft") {
       event.preventDefault();
@@ -912,14 +999,16 @@
             class="icon-btn"
             aria-label="Previous change (p)"
             data-tooltip
-            disabled={activeCardHunkCount === 0}
+            disabled={activeCardLoadedHunks.length === 0}
             onclick={() => jumpHunk(-1)}
           >
             <ChevronUp size={16} strokeWidth={1.75} aria-hidden="true" />
           </button>
           <span class="hunk-status">
-            {#if activeCard && activeCardHunkCount > 0}
-              {activeCardHunk + 1}/{activeCardHunkCount}
+            {#if activeCard && activeCardLoadedHunks.length > 0}
+              {activeCardHunkPos >= 0 ? activeCardHunkPos + 1 : 1}/{activeCardLoadedHunks.length}{#if activeCard.hasMore && activeCardHunkCount > activeCardLoadedHunks.length}+{/if}
+            {:else if activeCard && activeCardHunkCount > 0}
+              0 loaded
             {:else if activeCard}
               0 changes
             {:else}
@@ -931,7 +1020,7 @@
             class="icon-btn"
             aria-label="Next change (n)"
             data-tooltip
-            disabled={activeCardHunkCount === 0}
+            disabled={activeCardLoadedHunks.length === 0}
             onclick={() => jumpHunk(1)}
           >
             <ChevronDown size={16} strokeWidth={1.75} aria-hidden="true" />
@@ -966,6 +1055,8 @@
               No history saved for this file yet.
             {:else if versions.length === 1}
               No earlier version yet. Changes made next will appear here.
+            {:else if selectedIds.length === 1}
+              Select 1 more version from the left rail to compare.
             {:else}
               Select {MIN_SELECT} to {MAX_SELECT} versions from the left rail to compare.
             {/if}
@@ -1184,6 +1275,7 @@
         role="dialog"
         aria-modal="true"
         aria-labelledby="restore-dialog-title"
+        bind:this={restoreDialogEl}
       >
         <h2 id="restore-dialog-title" class="dialog-title">
           Restore v{restoreTarget.versionNumber}?
@@ -1250,6 +1342,7 @@
         role="dialog"
         aria-modal="true"
         aria-labelledby="delete-history-title"
+        bind:this={deleteDialogEl}
       >
         <h2 id="delete-history-title" class="dialog-title">
           Delete history for {fileName}?
