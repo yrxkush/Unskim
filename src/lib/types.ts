@@ -148,6 +148,13 @@ export interface AppearanceCapabilities {
   reduceTransparency: boolean;
 }
 
+export interface DemoState {
+  exists: boolean;
+  edited: boolean;
+  projectId: number | null;
+  fileId: number | null;
+}
+
 export interface AppSettings {
   sidebarWidth: number;
   fontSize: number;

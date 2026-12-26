@@ -17,6 +17,7 @@ use md_core::{
     open_contained_regular_file, read_file_bytes_contained, scan_single_file,
 };
 use serde::Serialize;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
@@ -126,6 +127,214 @@ struct LastFileMeta {
 struct CopiedFeedback {
     count: usize,
     text: String,
+}
+
+const DEMO_DIR_NAME: &str = "sample-demo";
+const DEMO_FILE_NAME: &str = "plan.md";
+const DEMO_V1: &str = "# Plan: add login\n\n- add a users table\n- store hashed passwords\n- issue short-lived session tokens\n";
+const DEMO_V2: &str = "# Plan: add login\n\n- add a users table\n- store argon2id password hashes\n- issue short-lived session tokens\n- rotate refresh tokens on wake\n- also drop the old users table\n";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DemoState {
+    exists: bool,
+    edited: bool,
+    project_id: Option<i64>,
+    file_id: Option<i64>,
+}
+
+fn demo_dir_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Could not locate app data folder: {err}"))?;
+    Ok(data_dir.join(DEMO_DIR_NAME))
+}
+
+fn inspect_demo_state(app: &AppHandle) -> DemoState {
+    let Ok(dir) = demo_dir_path(app) else {
+        return DemoState {
+            exists: false,
+            edited: false,
+            project_id: None,
+            file_id: None,
+        };
+    };
+    let file_path = dir.join(DEMO_FILE_NAME);
+    if !file_path.is_file() {
+        return DemoState {
+            exists: false,
+            edited: false,
+            project_id: None,
+            file_id: None,
+        };
+    }
+    let edited = std::fs::read_to_string(&file_path)
+        .map(|text| text.contains("argon2id"))
+        .unwrap_or(false);
+    let canon_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let canon_file = std::fs::canonicalize(&file_path).unwrap_or(file_path);
+
+    let (project_id, file_id) = app
+        .state::<AppState>()
+        .db
+        .lock()
+        .ok()
+        .map(|db| {
+            let pid = db
+                .list_project_records()
+                .ok()
+                .and_then(|list| list.into_iter().find(|p| p.root == canon_dir).map(|p| p.id));
+            let fid = pid.and_then(|id| db.find_file_id_by_path(id, &canon_file).ok().flatten());
+            (pid, fid)
+        })
+        .unwrap_or((None, None));
+
+    DemoState {
+        exists: true,
+        edited,
+        project_id,
+        file_id,
+    }
+}
+
+#[tauri::command]
+async fn get_demo_state(app: AppHandle) -> Result<DemoState, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(inspect_demo_state(&app)))
+        .await
+        .map_err(|err| format!("Could not check demo state: {err}"))?
+}
+
+#[tauri::command]
+async fn try_demo(app: AppHandle) -> Result<DemoState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = demo_dir_path(&app)?;
+        let file_path = dir.join(DEMO_FILE_NAME);
+        let state = app.state::<AppState>();
+
+        if !file_path.is_file() {
+            // First click: create isolated sample project inside app data dir (never user folders).
+            std::fs::create_dir_all(&dir)
+                .map_err(|err| format!("Could not create demo folder: {err}"))?;
+            std::fs::write(&file_path, DEMO_V1)
+                .map_err(|err| format!("Could not write demo file: {err}"))?;
+
+            let summary = add_folder_inner(&app, &dir)?;
+            let canon_file = std::fs::canonicalize(&file_path).unwrap_or(file_path.clone());
+            let existing = HashMap::new();
+            let entries = collect_scan_entries(&dir, &existing)
+                .map_err(|err| format!("Could not index demo file: {err}"))?;
+            let fid = {
+                let mut db = state
+                    .db
+                    .lock()
+                    .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+                let _ = db.apply_scan_batch_with_existing(
+                    summary.id, &existing, &entries, true, true, true,
+                );
+                let fid = db
+                    .find_file_id_by_path(summary.id, &canon_file)
+                    .ok()
+                    .flatten();
+                if let Some(id) = fid {
+                    let _ = db.mark_read_with_snapshot(id, Some(DEMO_V1.as_bytes()));
+                }
+                fid
+            };
+            if let Some(id) = fid
+                && let Ok(mut baselines) = state.session_baselines.lock()
+            {
+                baselines.insert(id, DEMO_V1.as_bytes().to_vec());
+            }
+        } else {
+            // Second click: edit the sample file inside app data dir so diff lights up.
+            std::fs::write(&file_path, DEMO_V2)
+                .map_err(|err| format!("Could not update demo file: {err}"))?;
+
+            let canon_dir = std::fs::canonicalize(&dir).unwrap_or(dir.clone());
+            let canon_file = std::fs::canonicalize(&file_path).unwrap_or(file_path.clone());
+            let project_id = {
+                let db = state
+                    .db
+                    .lock()
+                    .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+                db.list_project_records()
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|p| p.root == canon_dir).map(|p| p.id))
+            };
+            let pid = match project_id {
+                Some(id) => id,
+                None => add_folder_inner(&app, &dir)?.id,
+            };
+            let existing = state
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| db.find_existing_file_meta(pid, &canon_file).ok().flatten());
+            if let Ok(Some(entry)) = scan_single_file(&canon_dir, &canon_file, existing.as_ref()) {
+                let (added, removed) = diff_stats(DEMO_V1.as_bytes(), DEMO_V2.as_bytes());
+                if let Ok(db) = state.db.lock()
+                    && let Ok((fid, _)) = db.upsert_watched_file(pid, &entry, false)
+                {
+                    let _ = db.set_file_diff_counts(fid, added, removed);
+                    let _ = db.upsert_search_doc(fid, &entry.file_name, &entry.rel_path, DEMO_V2);
+                }
+            }
+        }
+
+        let _ = app.emit("inbox-updated", ());
+        sync_dock_badge(&app);
+        Ok(inspect_demo_state(&app))
+    })
+    .await
+    .map_err(|err| format!("Could not run demo: {err}"))?
+}
+
+#[tauri::command]
+async fn remove_demo(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = demo_dir_path(&app)?;
+        let canon_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let state = app.state::<AppState>();
+
+        let project_id = state.db.lock().ok().and_then(|db| {
+            db.list_project_records()
+                .ok()
+                .and_then(|list| list.into_iter().find(|p| p.root == canon_dir).map(|p| p.id))
+        });
+
+        if let Some(pid) = project_id {
+            if let Ok(mut guard) = state.project_watcher.lock()
+                && let Some(watcher) = guard.as_mut()
+            {
+                watcher.remove_root(pid);
+            }
+            let removed_ids = state
+                .db
+                .lock()
+                .ok()
+                .map(|db| {
+                    let ids = db.list_file_ids_for_project(pid).unwrap_or_default();
+                    let _ = db.remove_project(pid);
+                    ids
+                })
+                .unwrap_or_default();
+            if let Ok(mut baselines) = state.session_baselines.lock() {
+                baselines.remove_many(&removed_ids);
+            }
+        }
+
+        // Only ever delete app_data_dir()/sample-demo.
+        if dir.is_dir() && dir.file_name().and_then(|n| n.to_str()) == Some(DEMO_DIR_NAME) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        let _ = app.emit("inbox-updated", ());
+        sync_dock_badge(&app);
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("Could not remove demo: {err}"))?
 }
 
 #[tauri::command]
@@ -1687,6 +1896,26 @@ pub fn run() {
             restore_window_size(app.handle());
             sync_dock_badge(app.handle());
 
+            if let Ok(menu) = Menu::default(app.handle()) {
+                let help_menu = Submenu::with_items(
+                    app.handle(),
+                    "Help",
+                    true,
+                    &[
+                        &MenuItem::with_id(
+                            app.handle(),
+                            "open-guide",
+                            "Open Guide",
+                            true,
+                            None::<&str>,
+                        )?,
+                        &PredefinedMenuItem::separator(app.handle())?,
+                    ],
+                )?;
+                let _ = menu.append(&help_menu);
+                let _ = app.set_menu(menu);
+            }
+
             // Reconcile existing watched folders off the main thread at startup.
             for project in projects {
                 if !project.muted && project.root.is_dir() {
@@ -1695,6 +1924,11 @@ pub fn run() {
             }
 
             Ok(())
+        })
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == "open-guide" {
+                let _ = app.emit("open-guide", ());
+            }
         })
         .on_window_event(|window, event| {
             let app = window.app_handle();
@@ -1727,6 +1961,9 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_demo_state,
+            try_demo,
+            remove_demo,
             get_appearance_capabilities,
             set_window_appearance,
             is_dev_mode,

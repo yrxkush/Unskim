@@ -5,6 +5,7 @@
   import ALargeSmall from "@lucide/svelte/icons/a-large-small";
   import Bell from "@lucide/svelte/icons/bell";
   import BellOff from "@lucide/svelte/icons/bell-off";
+  import BookOpen from "@lucide/svelte/icons/book-open";
   import Check from "@lucide/svelte/icons/check";
   import CheckCheck from "@lucide/svelte/icons/check-check";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
@@ -27,6 +28,7 @@
   import SquarePen from "@lucide/svelte/icons/square-pen";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import X from "@lucide/svelte/icons/x";
+  import Guide from "$lib/Guide.svelte";
   import Tooltip from "$lib/Tooltip.svelte";
   import VirtualList from "$lib/VirtualList.svelte";
   import type {
@@ -34,6 +36,7 @@
     AppSettings,
     CommentRow,
     CopiedFeedback,
+    DemoState,
     DocumentDiff,
     ExternalUrlInfo,
     FileEventPayload,
@@ -74,6 +77,7 @@
   const DEFAULT_LIST_WIDTH = 280;
   const NARROW_BREAKPOINT = 900;
   const UI_PREFS_KEY = "ui-prefs-v1";
+  const GUIDE_SEEN_KEY = "guide-seen-v1";
   const SAFE_DATA_URI = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
   const ALLOWED_LINK_SCHEME = /^(https?:\/\/|mailto:)/i;
   const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -162,6 +166,14 @@
   let surfaceControlsDisabled = $derived(effectiveSurface === "solid");
 
   let settingsOpen = $state(false);
+  let guideOpen = $state(false);
+  let demoState = $state<DemoState>({
+    exists: false,
+    edited: false,
+    projectId: null,
+    fileId: null,
+  });
+  let demoBusy = $state(false);
   let textPopoverOpen = $state(false);
   let paletteOpen = $state(false);
   let paletteQuery = $state("");
@@ -356,10 +368,11 @@
 
     void (async () => {
       try {
-        const [hasPlans, saved, caps] = await Promise.all([
+        const [hasPlans, saved, caps, demo] = await Promise.all([
           invoke<boolean>("has_claude_plans_folder"),
           invoke<AppSettings>("get_settings"),
           invoke<AppearanceCapabilities>("get_appearance_capabilities"),
+          invoke<DemoState>("get_demo_state"),
         ]);
         if (disposed) return;
         hasClaudePlans = hasPlans;
@@ -367,9 +380,18 @@
         editorCommand = saved.editorCommand;
         blurAvailable = caps.blurAvailable;
         reduceTransparency = caps.reduceTransparency;
+        demoState = demo;
         await syncWindowAppearance();
       } catch {
         // Keep safe defaults if startup metadata load fails.
+      }
+
+      try {
+        if (!localStorage.getItem(GUIDE_SEEN_KEY)) {
+          guideOpen = true;
+        }
+      } catch {
+        // Ignore storage errors.
       }
 
       await refreshLists();
@@ -391,6 +413,9 @@
         }),
         listen("inbox-updated", () => {
           scheduleRefreshLists();
+        }),
+        listen("open-guide", () => {
+          openGuide();
         }),
       ]);
 
@@ -663,6 +688,71 @@
     void syncWindowAppearance();
     if (doc?.hasMermaid) {
       void rerenderForTheme();
+    }
+  }
+
+  function openGuide(): void {
+    textPopoverOpen = false;
+    paletteOpen = false;
+    settingsOpen = false;
+    guideOpen = true;
+  }
+
+  function closeGuide(): void {
+    guideOpen = false;
+    try {
+      localStorage.setItem(GUIDE_SEEN_KEY, "1");
+    } catch {
+      // Ignore storage quota errors.
+    }
+  }
+
+  async function runTryDemo(): Promise<void> {
+    if (demoBusy) return;
+    demoBusy = true;
+    errorMsg = null;
+    try {
+      const next = await invoke<DemoState>("try_demo");
+      demoState = next;
+      await refreshLists();
+      if (next.fileId !== null) {
+        await openIndexedFile(next.fileId, undefined, {
+          projectName: "sample-demo",
+          relPath: "plan.md",
+        }, next.edited);
+      }
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      demoBusy = false;
+    }
+  }
+
+  async function runRemoveDemo(): Promise<void> {
+    if (demoBusy) return;
+    demoBusy = true;
+    errorMsg = null;
+    try {
+      const oldPid = demoState.projectId;
+      const oldFid = demoState.fileId;
+      await invoke("remove_demo");
+      demoState = { exists: false, edited: false, projectId: null, fileId: null };
+      if (oldPid !== null && viewMode === oldPid) {
+        viewMode = "inbox";
+        projectFiles = [];
+      }
+      if (oldFid !== null && activeIndexedFileId === oldFid) {
+        activeIndexedFileId = null;
+        activeFileMeta = null;
+        activeDiff = null;
+        showDiff = false;
+        doc = null;
+      }
+      await refreshLists();
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      demoBusy = false;
     }
   }
 
@@ -1712,6 +1802,7 @@
     }
 
     if (
+      guideOpen ||
       paletteOpen ||
       settingsOpen ||
       pendingUrl !== null ||
@@ -2011,6 +2102,19 @@
       </div>
 
       <div class="reader-actions">
+        <button
+          type="button"
+          class="guide-launch-btn"
+          onclick={openGuide}
+          aria-label="Open Guide"
+          data-tooltip
+        >
+          <span class="guide-launch-box" aria-hidden="true">
+            <BookOpen size={14} strokeWidth={1.75} />
+          </span>
+          <span>Open Guide</span>
+        </button>
+
         <button
           type="button"
           class="icon-btn"
@@ -3092,6 +3196,17 @@
   </div>
 {/if}
 
+{#if guideOpen}
+  <Guide
+    themeMode={theme}
+    {demoState}
+    {demoBusy}
+    onClose={closeGuide}
+    onTryDemo={() => void runTryDemo()}
+    onRemoveDemo={() => void runRemoveDemo()}
+  />
+{/if}
+
 <Tooltip />
 
 <style>
@@ -3319,6 +3434,40 @@
     display: flex;
     align-items: center;
     gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .guide-launch-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 12px;
+    font-weight: 500;
+    height: 28px;
+    padding: 0 8px 0 4px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .guide-launch-btn:hover {
+    background: var(--list);
+  }
+
+  .guide-launch-box {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: var(--accent);
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     flex-shrink: 0;
   }
 
