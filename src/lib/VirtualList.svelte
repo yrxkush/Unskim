@@ -71,14 +71,21 @@
     }
   });
 
+  function relPathParts(item: FileRow): string[] {
+    return item.relPath.split("/").filter(Boolean);
+  }
+
   function parentFolder(item: FileRow): string {
-    const parts = item.relPath.split("/").filter(Boolean);
+    const parts = relPathParts(item);
     if (parts.length <= 1) return item.projectName;
     return parts[parts.length - 2];
   }
 
   function displayTitle(item: FileRow): string {
-    if (SPECIAL_NAMES.has(item.fileName.toLowerCase())) {
+    if (
+      SPECIAL_NAMES.has(item.fileName.toLowerCase()) &&
+      relPathParts(item).length > 1
+    ) {
       return `${parentFolder(item)} / ${item.fileName}`;
     }
     return item.fileName;
