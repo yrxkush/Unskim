@@ -477,8 +477,10 @@ export async function showReaderMenu(
 
 export interface PaneToolbarMenuOptions {
   sameWidth: boolean;
+  showPaneNavigator: boolean;
   paneCount: number;
   onToggleSameWidth: (next: boolean) => void;
+  onTogglePaneNavigator: (next: boolean) => void;
   onClosePane: () => void;
   onCloseOthers: () => void;
 }
@@ -495,6 +497,11 @@ export async function showPaneToolbarMenu(
       checked: opts.sameWidth,
       action: () => opts.onToggleSameWidth(!opts.sameWidth),
     }),
+    f.checkItem({
+      text: "Show pane navigator",
+      checked: opts.showPaneNavigator,
+      action: () => opts.onTogglePaneNavigator(!opts.showPaneNavigator),
+    }),
     f.separator(),
     f.item({
       text: "Close pane",
@@ -504,6 +511,26 @@ export async function showPaneToolbarMenu(
       text: "Close others",
       enabled: opts.paneCount > 1,
       action: () => opts.onCloseOthers(),
+    }),
+  ]);
+}
+
+export interface PaneNavigatorMenuOptions {
+  showPaneNavigator: boolean;
+  onTogglePaneNavigator: (next: boolean) => void;
+}
+
+export async function showPaneNavigatorMenu(
+  event: MouseEvent,
+  opts: PaneNavigatorMenuOptions,
+): Promise<void> {
+  event.preventDefault();
+  event.stopPropagation();
+  await createAndPopup((f) => [
+    f.checkItem({
+      text: "Show pane navigator",
+      checked: opts.showPaneNavigator,
+      action: () => opts.onTogglePaneNavigator(!opts.showPaneNavigator),
     }),
   ]);
 }

@@ -10,6 +10,7 @@
   import Folder from "@lucide/svelte/icons/folder";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
   import Inbox from "@lucide/svelte/icons/inbox";
+  import LayoutGrid from "@lucide/svelte/icons/layout-grid";
   import Minus from "@lucide/svelte/icons/minus";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
   import Pin from "@lucide/svelte/icons/pin";
@@ -22,6 +23,8 @@
   import CompareView from "$lib/CompareView.svelte";
   import DocumentPane from "$lib/DocumentPane.svelte";
   import Guide from "$lib/Guide.svelte";
+  import PaneNavigator from "$lib/PaneNavigator.svelte";
+  import TaskView from "$lib/TaskView.svelte";
   import TiledStrip, { type TiledHeaderContext } from "$lib/TiledStrip.svelte";
   import Tooltip from "$lib/Tooltip.svelte";
   import VirtualList from "$lib/VirtualList.svelte";
@@ -32,6 +35,7 @@
   import {
     isNativeMenuOpen,
     showFileListMenu,
+    showPaneNavigatorMenu,
     showPaneToolbarMenu,
     showProjectMenu,
     showReaderMenu,
@@ -120,7 +124,10 @@
   let focusedPaneId = $state<string | null>(null);
   let minimizedPaneIds = $state<string[]>([]);
   let maximizedPaneId = $state<string | null>(null);
+  let visiblePaneIds = $state<string[]>([]);
+  let taskViewOpen = $state(false);
   let panesSameWidth = $state(false);
+  let tiledStripRef = $state<{ focusItem: (id: string) => void } | null>(null);
   let paneCounter = 0;
   let docRenderKey = $state(0);
   let stripHostEl = $state<HTMLDivElement | null>(null);
@@ -138,6 +145,7 @@
   let fontSize = $state(DEFAULT_FONT_SIZE);
   let editorCommand = $state("default");
   let autoHideSidebar = $state(false);
+  let showPaneNavigator = $state(true);
   let sortBy = $state<SortMode>("date");
   let docFont = $state<DocFont>("serif");
   let lineWidth = $state<LineWidth>(72);
@@ -287,6 +295,121 @@
       ? "Charter, ui-serif, Georgia, serif"
       : '-apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif',
   );
+
+  let modifiedAtByFileId = $derived.by(() => {
+    const map: Record<number, number> = {};
+    for (const row of allFiles) map[row.id] = row.modifiedAt;
+    for (const row of inboxFiles) map[row.id] = row.modifiedAt;
+    for (const row of projectFiles) map[row.id] = row.modifiedAt;
+    return map;
+  });
+
+  let stripObserverRaf: number | null = null;
+
+  function recomputeVisiblePanes(): void {
+    if (taskViewOpen || compareOpen) return;
+    const host = stripHostEl;
+    const stage = host?.querySelector<HTMLElement>(".cards-stage") ?? null;
+    if (!stage) {
+      if (visiblePaneIds.length > 0) visiblePaneIds = [];
+      return;
+    }
+    const sr = stage.getBoundingClientRect();
+    if (sr.width <= 0) return;
+    const ids: string[] = [];
+    for (const el of stage.querySelectorAll<HTMLElement>(
+      ".document-pane[data-pane-id]",
+    )) {
+      const r = el.getBoundingClientRect();
+      const overlap = Math.min(r.right, sr.right) - Math.max(r.left, sr.left);
+      if (r.width > 0 && overlap >= Math.min(r.width * 0.25, sr.width * 0.5)) {
+        const id = el.dataset.paneId;
+        if (id) ids.push(id);
+      }
+    }
+    const same =
+      ids.length === visiblePaneIds.length &&
+      ids.every((id, i) => id === visiblePaneIds[i]);
+    if (!same) {
+      visiblePaneIds = ids;
+    }
+  }
+
+  function scheduleRecomputeVisiblePanes(): void {
+    if (typeof requestAnimationFrame !== "function") {
+      recomputeVisiblePanes();
+      return;
+    }
+    if (stripObserverRaf !== null) return;
+    stripObserverRaf = requestAnimationFrame(() => {
+      stripObserverRaf = null;
+      recomputeVisiblePanes();
+    });
+  }
+
+  $effect(() => {
+    const _len = panes.length;
+    const _order = panes.map((p) => p.paneId).join(",");
+    const _min = minimizedPaneIds.join(",");
+    const _max = maximizedPaneId;
+    const _pinned = drawerPinned;
+    const _auto = autoHideSidebar;
+    const _task = taskViewOpen;
+    const _cmp = compareOpen;
+    const host = stripHostEl;
+    void _len;
+    void _order;
+    void _min;
+    void _max;
+    void _pinned;
+    void _auto;
+    if (_task || _cmp || !host) return;
+    let disposed = false;
+    let boundStage: HTMLElement | null = null;
+    let ro: ResizeObserver | null = null;
+    const onScroll = () => scheduleRecomputeVisiblePanes();
+
+    const bind = () => {
+      if (disposed) return;
+      const stage = host.querySelector<HTMLElement>(".cards-stage");
+      if (stage && stage !== boundStage) {
+        boundStage?.removeEventListener("scroll", onScroll);
+        ro?.disconnect();
+        boundStage = stage;
+        stage.addEventListener("scroll", onScroll, { passive: true });
+        if (typeof ResizeObserver !== "undefined") {
+          ro = new ResizeObserver(() => scheduleRecomputeVisiblePanes());
+          ro.observe(stage);
+        }
+      }
+      recomputeVisiblePanes();
+    };
+
+    void tick().then(bind);
+    scheduleRecomputeVisiblePanes();
+    return () => {
+      disposed = true;
+      boundStage?.removeEventListener("scroll", onScroll);
+      ro?.disconnect();
+      if (stripObserverRaf !== null) {
+        cancelAnimationFrame(stripObserverRaf);
+        stripObserverRaf = null;
+      }
+    };
+  });
+
+  $effect(() => {
+    if (taskViewOpen && panes.length < 3) {
+      taskViewOpen = false;
+    }
+  });
+
+  $effect(() => {
+    const live = new Set(panes.map((p) => p.paneId));
+    if (visiblePaneIds.some((id) => !live.has(id))) {
+      visiblePaneIds = visiblePaneIds.filter((id) => live.has(id));
+    }
+  });
 
   $effect(() => {
     if (typeof document !== "undefined") {
@@ -477,6 +600,7 @@
     fontSize = clampFontSize(s.fontSize);
     editorCommand = s.editorCommand;
     autoHideSidebar = s.autoHideSidebar;
+    showPaneNavigator = s.showPaneNavigator !== false;
     sortBy = s.sortBy === "name" ? "name" : "date";
     docFont = s.docFont === "sans" ? "sans" : "serif";
     lineWidth = s.lineWidth === 60 || s.lineWidth === 84 ? s.lineWidth : 72;
@@ -488,6 +612,7 @@
       fontSize: clampFontSize(fontSize),
       editorCommand,
       autoHideSidebar,
+      showPaneNavigator,
       sortBy,
       docFont,
       lineWidth,
@@ -638,6 +763,25 @@
     drawerPinned = next;
     saveUiPrefs();
     autoHideCtrl?.setPinned(next);
+  }
+
+  function setShowPaneNavigator(next: boolean): void {
+    showPaneNavigator = next;
+    void persistCoreSettings();
+  }
+
+  function jumpToPane(paneId: string): void {
+    if (!panes.some((p) => p.paneId === paneId)) return;
+    taskViewOpen = false;
+    if (minimizedPaneIds.includes(paneId)) {
+      minimizedPaneIds = minimizedPaneIds.filter((id) => id !== paneId);
+    }
+    if (maximizedPaneId !== null && maximizedPaneId !== paneId) {
+      maximizedPaneId = null;
+    }
+    focusedPaneId = paneId;
+    schedulePersistOpenPanes();
+    void tick().then(() => tiledStripRef?.focusItem(paneId));
   }
 
   async function setSortBy(next: SortMode): Promise<void> {
@@ -2118,19 +2262,17 @@
     const seq = ++listSeq;
     const targetMode = viewMode;
     try {
-      const [nextProjects, nextInbox] = await Promise.all([
+      const [nextProjects, nextInbox, nextAll] = await Promise.all([
         invoke<ProjectSummary[]>("list_projects"),
         invoke<FileRow[]>("list_inbox"),
+        invoke<FileRow[]>("list_all_files"),
       ]);
       if (seq !== listSeq) return;
       projects = nextProjects;
       inboxFiles = nextInbox;
+      allFiles = nextAll;
 
-      if (targetMode === "all") {
-        const nextAll = await invoke<FileRow[]>("list_all_files");
-        if (seq !== listSeq) return;
-        allFiles = nextAll;
-      } else if (typeof targetMode === "number") {
+      if (typeof targetMode === "number") {
         if (!nextProjects.some((p) => p.id === targetMode)) {
           viewMode = "inbox";
           projectFiles = [];
@@ -2505,12 +2647,21 @@
   ): void {
     void showPaneToolbarMenu(event, {
       sameWidth: panesSameWidth,
+      showPaneNavigator,
       paneCount: panes.length,
       onToggleSameWidth: (next) => {
         panesSameWidth = next;
       },
+      onTogglePaneNavigator: (next) => setShowPaneNavigator(next),
       onClosePane: () => requestClosePane(paneId),
       onCloseOthers: () => requestCloseOtherPanes(paneId),
+    });
+  }
+
+  function handlePaneNavigatorContextMenu(event: MouseEvent): void {
+    void showPaneNavigatorMenu(event, {
+      showPaneNavigator,
+      onTogglePaneNavigator: (next) => setShowPaneNavigator(next),
     });
   }
 
@@ -2784,6 +2935,11 @@
         settingsOpen = false;
         return;
       }
+      if (taskViewOpen) {
+        event.preventDefault();
+        taskViewOpen = false;
+        return;
+      }
       if (focusedPane?.editMode) {
         event.preventDefault();
         void togglePaneEdit(focusedPane.paneId);
@@ -2869,6 +3025,22 @@
       if (key.toLowerCase() === "o" && !event.shiftKey) {
         event.preventDefault();
         void openFile();
+        return;
+      }
+      if (key.toLowerCase() === "o" && event.shiftKey && !event.altKey) {
+        if (panes.length >= 3 && !compareOpen) {
+          event.preventDefault();
+          taskViewOpen = !taskViewOpen;
+        }
+        return;
+      }
+      if (!event.shiftKey && !event.altKey && key >= "1" && key <= "8") {
+        const idx = Number(key) - 1;
+        const target = panes[idx];
+        if (target && !compareOpen) {
+          event.preventDefault();
+          jumpToPane(target.paneId);
+        }
         return;
       }
       if (
@@ -3500,6 +3672,20 @@
       </div>
 
       <div class="reader-actions">
+        {#if panes.length >= 3}
+          <button
+            type="button"
+            class={["icon-btn", { active: taskViewOpen }]}
+            onclick={() => (taskViewOpen = !taskViewOpen)}
+            aria-label="Task view"
+            aria-pressed={taskViewOpen}
+            title="Task view (⇧⌘O)"
+            data-tooltip
+          >
+            <LayoutGrid size={16} strokeWidth={1.75} />
+          </button>
+        {/if}
+
         <button
           type="button"
           class="guide-launch-btn"
@@ -3555,7 +3741,12 @@
       </div>
     {/if}
 
-    <div class="reader-strip-wrap" bind:this={stripHostEl}>
+    <div
+      class={["reader-strip-wrap", { hidden: taskViewOpen }]}
+      aria-hidden={taskViewOpen}
+      inert={taskViewOpen}
+      bind:this={stripHostEl}
+    >
       {#if panes.length === 0}
         {#if projects.length === 0}
           <section class="empty-state" aria-label="Welcome">
@@ -3578,6 +3769,7 @@
         {/if}
       {:else}
         <TiledStrip
+          bind:this={tiledStripRef}
           items={panes}
           getId={(p) => p.paneId}
           storageKey="document-pane-widths-v1"
@@ -3606,6 +3798,32 @@
         />
       {/if}
     </div>
+
+    {#if taskViewOpen && panes.length >= 3}
+      <TaskView
+        {panes}
+        {focusedPaneId}
+        {modifiedAtByFileId}
+        translucent={readerTranslucent}
+        onOpenPane={jumpToPane}
+        onClosePane={requestClosePane}
+        onReorder={handleReorderPanes}
+        onCloseView={() => (taskViewOpen = false)}
+      />
+    {/if}
+
+    {#if panes.length >= 2 && showPaneNavigator && !taskViewOpen}
+      <PaneNavigator
+        {panes}
+        {focusedPaneId}
+        {visiblePaneIds}
+        {minimizedPaneIds}
+        translucent={readerTranslucent}
+        onSelectPane={jumpToPane}
+        onReorder={handleReorderPanes}
+        onContextMenu={handlePaneNavigatorContextMenu}
+      />
+    {/if}
   </main>
 </div>
 
@@ -3894,6 +4112,26 @@
                 type="button"
                 class={["seg-opt", { active: autoHideSidebar }]}
                 onclick={() => setAutoHideSidebar(true)}
+              >
+                On
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <span>Pane navigator</span>
+            <div class="segmented" role="group" aria-label="Pane navigator">
+              <button
+                type="button"
+                class={["seg-opt", { active: !showPaneNavigator }]}
+                onclick={() => setShowPaneNavigator(false)}
+              >
+                Off
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: showPaneNavigator }]}
+                onclick={() => setShowPaneNavigator(true)}
               >
                 On
               </button>
@@ -4513,9 +4751,9 @@
   }
 
   .col-drawer.drawer-overlay.translucent {
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    background: color-mix(in srgb, var(--sidebar) var(--bg-alpha, 80%), transparent);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    background: color-mix(in srgb, var(--sidebar) 94%, transparent);
   }
 
   .col-drawer.drawer-overlay.shown {
@@ -4952,6 +5190,10 @@
     min-height: 0;
     display: flex;
     overflow: hidden;
+  }
+
+  .reader-strip-wrap.hidden {
+    display: none;
   }
 
   .minimized-label {

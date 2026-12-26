@@ -249,6 +249,7 @@ export interface AppSettings {
   fontSize: number;
   editorCommand: string;
   autoHideSidebar: boolean;
+  showPaneNavigator: boolean;
   sortBy: SortMode;
   docFont: DocFont;
   lineWidth: LineWidth;

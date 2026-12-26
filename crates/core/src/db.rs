@@ -135,6 +135,10 @@ pub struct ScanStats {
     pub marked_missing: usize,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -143,6 +147,8 @@ pub struct AppSettings {
     pub editor_command: String,
     #[serde(default)]
     pub auto_hide_sidebar: bool,
+    #[serde(default = "default_true")]
+    pub show_pane_navigator: bool,
     #[serde(default = "default_sort_by")]
     pub sort_by: String,
     #[serde(default = "default_doc_font")]
@@ -158,6 +164,7 @@ impl Default for AppSettings {
             font_size: DEFAULT_FONT_SIZE,
             editor_command: "default".to_string(),
             auto_hide_sidebar: false,
+            show_pane_navigator: true,
             sort_by: default_sort_by(),
             doc_font: default_doc_font(),
             line_width: DEFAULT_LINE_WIDTH,
@@ -1270,6 +1277,9 @@ impl Database {
                 "auto_hide_sidebar" => {
                     settings.auto_hide_sidebar = matches!(value.as_str(), "true" | "1");
                 }
+                "show_pane_navigator" => {
+                    settings.show_pane_navigator = !matches!(value.as_str(), "false" | "0");
+                }
                 "sort_by" => {
                     settings.sort_by = value;
                 }
@@ -1300,6 +1310,14 @@ impl Database {
         stmt.execute(params![
             "auto_hide_sidebar",
             if clean.auto_hide_sidebar {
+                "true"
+            } else {
+                "false"
+            }
+        ])?;
+        stmt.execute(params![
+            "show_pane_navigator",
+            if clean.show_pane_navigator {
                 "true"
             } else {
                 "false"
@@ -1648,6 +1666,7 @@ mod tests {
         let defaults = db.get_settings().unwrap();
         assert_eq!(defaults, AppSettings::default());
         assert!(!defaults.auto_hide_sidebar);
+        assert!(defaults.show_pane_navigator);
         assert_eq!(defaults.sort_by, "date");
         assert_eq!(defaults.doc_font, "serif");
         assert_eq!(defaults.line_width, 72);
@@ -1657,6 +1676,7 @@ mod tests {
             font_size: 20,
             editor_command: "cursor".to_string(),
             auto_hide_sidebar: true,
+            show_pane_navigator: false,
             sort_by: "name".to_string(),
             doc_font: "sans".to_string(),
             line_width: 84,
@@ -1669,6 +1689,7 @@ mod tests {
             font_size: 5,
             editor_command: "invalid-editor".to_string(),
             auto_hide_sidebar: true,
+            show_pane_navigator: false,
             sort_by: "size".to_string(),
             doc_font: "mono".to_string(),
             line_width: 99,
@@ -1678,6 +1699,7 @@ mod tests {
         assert_eq!(sanitized.font_size, MIN_FONT_SIZE);
         assert_eq!(sanitized.editor_command, "default");
         assert!(sanitized.auto_hide_sidebar);
+        assert!(!sanitized.show_pane_navigator);
         assert_eq!(sanitized.sort_by, "date");
         assert_eq!(sanitized.doc_font, "serif");
         assert_eq!(sanitized.line_width, 72);
