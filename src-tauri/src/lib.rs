@@ -16,7 +16,7 @@ use md_core::{
     scan_single_file,
 };
 use serde::Serialize;
-use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 struct AppState {
@@ -191,6 +191,7 @@ fn toggle_project_muted(
     }
 
     let _ = app.emit("inbox-updated", ());
+    sync_dock_badge(&app);
     Ok(())
 }
 
@@ -216,6 +217,7 @@ fn remove_project(
     }
 
     let _ = app.emit("inbox-updated", ());
+    sync_dock_badge(&app);
     Ok(())
 }
 
@@ -286,11 +288,16 @@ async fn open_indexed_file(
         }
     }
 
+    if let Ok(db) = state.db.lock() {
+        let _ = db.set_raw_setting("last_indexed_file_id", &file_id.to_string());
+    }
+
     if let Ok(mut active_idx) = state.active_indexed_file.lock() {
         *active_idx = Some(file_id);
     }
     activate_single_watch(&app, FileId(doc.file_id), &canonical_path)?;
     let _ = app.emit("inbox-updated", ());
+    sync_dock_badge(&app);
 
     Ok(IndexedOpenResult {
         indexed_file_id: file_id,
@@ -408,6 +415,7 @@ fn mark_read(app: AppHandle, state: State<'_, AppState>, file_id: i64) -> Result
         .map_err(|err| format!("Could not mark file read: {err}"))?;
     drop(db);
     let _ = app.emit("inbox-updated", ());
+    sync_dock_badge(&app);
     Ok(())
 }
 
@@ -421,6 +429,7 @@ fn mark_unread(app: AppHandle, state: State<'_, AppState>, file_id: i64) -> Resu
         .map_err(|err| format!("Could not mark file unread: {err}"))?;
     drop(db);
     let _ = app.emit("inbox-updated", ());
+    sync_dock_badge(&app);
     Ok(())
 }
 
@@ -438,7 +447,53 @@ fn mark_all_read(
         .map_err(|err| format!("Could not mark all read: {err}"))?;
     drop(db);
     let _ = app.emit("inbox-updated", ());
+    sync_dock_badge(&app);
     Ok(())
+}
+
+#[tauri::command]
+fn get_last_file_meta(state: State<'_, AppState>) -> Result<Option<LastFileMeta>, String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+    let Some(raw_id) = db
+        .get_raw_setting("last_indexed_file_id")
+        .map_err(|err| format!("Could not read last file setting: {err}"))?
+    else {
+        return Ok(None);
+    };
+    let Ok(file_id) = raw_id.parse::<i64>() else {
+        return Ok(None);
+    };
+    let Some(target) = db
+        .get_file_target(file_id)
+        .map_err(|err| format!("Could not look up last file: {err}"))?
+    else {
+        return Ok(None);
+    };
+    if !target.canonical_path.is_file() {
+        return Ok(None);
+    }
+    let project_name = db
+        .get_project(target.project_id)
+        .ok()
+        .flatten()
+        .map(|p| p.name)
+        .unwrap_or_default();
+    Ok(Some(LastFileMeta {
+        file_id,
+        project_name,
+        rel_path: target.rel_path,
+    }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LastFileMeta {
+    file_id: i64,
+    project_name: String,
+    rel_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -970,6 +1025,7 @@ fn spawn_project_scan(app: AppHandle, project_id: i64) {
             }
 
             let _ = app.emit("inbox-updated", ());
+            sync_dock_badge(&app);
         })
         .ok();
 }
@@ -1046,6 +1102,7 @@ fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Pat
 
     if changed {
         let _ = app.emit("inbox-updated", ());
+        sync_dock_badge(app);
     }
 }
 
@@ -1094,6 +1151,58 @@ fn activate_single_watch(
         }
     }
     Ok(())
+}
+
+fn sync_dock_badge(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let count = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.inbox_count().ok())
+        .unwrap_or(0);
+    if let Some(window) = app.get_webview_window("main") {
+        let badge = if count > 0 { Some(count) } else { None };
+        let _ = window.set_badge_count(badge);
+    }
+}
+
+fn save_window_size(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(phys) = window.inner_size() else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    let width = (phys.width as f64 / scale).round().clamp(560.0, 4000.0) as u32;
+    let height = (phys.height as f64 / scale).round().clamp(420.0, 3000.0) as u32;
+    if let Ok(db) = app.state::<AppState>().db.lock() {
+        let _ = db.set_raw_setting("window_width", &width.to_string());
+        let _ = db.set_raw_setting("window_height", &height.to_string());
+    }
+}
+
+fn restore_window_size(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let dims = app.state::<AppState>().db.lock().ok().and_then(|db| {
+        let w = db
+            .get_raw_setting("window_width")
+            .ok()??
+            .parse::<f64>()
+            .ok()?;
+        let h = db
+            .get_raw_setting("window_height")
+            .ok()??
+            .parse::<f64>()
+            .ok()?;
+        Some((w.clamp(560.0, 4000.0), h.clamp(420.0, 3000.0)))
+    });
+    if let Some((w, h)) = dims {
+        let _ = window.set_size(LogicalSize::new(w, h));
+    }
 }
 
 fn focus_main_window(app: &AppHandle) {
@@ -1183,6 +1292,9 @@ pub fn run() {
                 session_baselines: Mutex::new(HashMap::new()),
             });
 
+            restore_window_size(app.handle());
+            sync_dock_badge(app.handle());
+
             // Reconcile existing watched folders off the main thread at startup.
             for project in projects {
                 if !project.muted && project.root.is_dir() {
@@ -1193,9 +1305,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::DragDrop(drag_event) = event {
-                let app = window.app_handle();
-                match drag_event {
+            let app = window.app_handle();
+            match event {
+                WindowEvent::CloseRequested { .. } => {
+                    save_window_size(app);
+                }
+                WindowEvent::DragDrop(drag_event) => match drag_event {
                     DragDropEvent::Enter { .. } => {
                         let _ = app.emit("drag-state", true);
                     }
@@ -1217,7 +1332,8 @@ pub fn run() {
                         }
                     }
                     _ => {}
-                }
+                },
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1243,6 +1359,7 @@ pub fn run() {
             mark_read,
             mark_unread,
             mark_all_read,
+            get_last_file_meta,
             get_settings,
             update_settings,
             open_in_editor,
@@ -1257,6 +1374,9 @@ pub fn run() {
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { .. } = event {
+            save_window_size(app_handle);
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { urls } = event {
             for url in urls {

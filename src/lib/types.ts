@@ -110,6 +110,12 @@ export interface SearchHit {
   snippet: string;
 }
 
+export interface LastFileMeta {
+  fileId: number;
+  projectName: string;
+  relPath: string;
+}
+
 export interface AppSettings {
   sidebarWidth: number;
   fontSize: number;

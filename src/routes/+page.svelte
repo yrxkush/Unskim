@@ -6,6 +6,7 @@
   import Bell from "@lucide/svelte/icons/bell";
   import BellOff from "@lucide/svelte/icons/bell-off";
   import Check from "@lucide/svelte/icons/check";
+  import CheckCheck from "@lucide/svelte/icons/check-check";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronUp from "@lucide/svelte/icons/chevron-up";
   import Copy from "@lucide/svelte/icons/copy";
@@ -36,6 +37,7 @@
     FileRow,
     IndexedOpenResult,
     IndexedReloadResult,
+    LastFileMeta,
     PendingStartup,
     ProjectSummary,
     ReloadResult,
@@ -255,6 +257,15 @@
         }
         if (startup.fileIds.length > 0) {
           await openBySessionFileId(startup.fileIds[startup.fileIds.length - 1]);
+        } else {
+          // Restore last opened indexed file on regular launch.
+          const last = await invoke<LastFileMeta | null>("get_last_file_meta");
+          if (last) {
+            await openIndexedFile(last.fileId, undefined, {
+              projectName: last.projectName,
+              relPath: last.relPath,
+            });
+          }
         }
       } catch (err) {
         errorMsg = String(err);
@@ -490,6 +501,17 @@
         viewMode = "inbox";
         projectFiles = [];
       }
+      await refreshLists();
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function markAllRead(): Promise<void> {
+    try {
+      await invoke("mark_all_read", {
+        projectId: typeof viewMode === "number" ? viewMode : null,
+      });
       await refreshLists();
     } catch (err) {
       errorMsg = String(err);
@@ -848,6 +870,12 @@
       { id: "act-inbox", label: "Go to Inbox", hint: "", run: () => void switchView("inbox") },
       { id: "act-all", label: "Go to All files", hint: "", run: () => void switchView("all") },
       { id: "act-add", label: "Add a folder", hint: "", run: () => void addFolder() },
+      {
+        id: "act-mark-all-read",
+        label: "Mark all read",
+        hint: "",
+        run: () => void markAllRead(),
+      },
       { id: "act-open", label: "Open file…", hint: "⌘O", run: () => void openFile() },
       {
         id: "act-sidebar",
@@ -940,11 +968,10 @@
     if (item.kind === "action") {
       item.run();
     } else {
-      activeFileMeta = {
+      void openIndexedFile(item.hit.fileId, undefined, {
         projectName: item.hit.projectName,
         relPath: item.hit.relPath,
-      };
-      void openIndexedFile(item.hit.fileId);
+      });
     }
   }
 
@@ -999,7 +1026,11 @@
     win.find?.(q, false, backwards, true);
   }
 
-  async function openIndexedFile(fileId: number, index?: number): Promise<void> {
+  async function openIndexedFile(
+    fileId: number,
+    index?: number,
+    fallbackMeta?: { projectName: string; relPath: string },
+  ): Promise<void> {
     if (typeof index === "number") selectedIndex = index;
     const row = visibleFiles.find((f) => f.id === fileId) ?? null;
     loading = true;
@@ -1011,7 +1042,7 @@
       activeIndexedFileId = result.indexedFileId;
       activeFileMeta = row
         ? { projectName: row.projectName, relPath: row.relPath }
-        : null;
+        : (fallbackMeta ?? null);
       activeDiff = result.diff;
       showDiff = !!(result.diff && result.diff.hunkCount > 0);
       activeHunk = 0;
@@ -1528,6 +1559,17 @@
         <span class="top-count" data-tauri-drag-region>
           {visibleFiles.length}
         </span>
+      {/if}
+      {#if totalInboxCount > 0 && viewMode !== "all"}
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => void markAllRead()}
+          aria-label="Mark all read"
+          title="Mark all read"
+        >
+          <CheckCheck size={16} strokeWidth={1.75} />
+        </button>
       {/if}
     </div>
 

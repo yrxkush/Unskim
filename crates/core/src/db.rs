@@ -1065,6 +1065,41 @@ impl Database {
         Ok(clean)
     }
 
+    /// Returns total unread + changed count across non-muted, non-missing files (for Dock badge).
+    pub fn inbox_count(&self) -> Result<i64, CoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM files f
+             JOIN projects p ON p.id = f.project_id
+             WHERE f.missing = 0
+               AND p.muted = 0
+               AND (f.read_hash IS NULL OR f.read_hash != f.current_hash)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
+    pub fn get_raw_setting(&self, key: &str) -> Result<Option<String>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn set_raw_setting(&self, key: &str, value: &str) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn list_comments(&self, file_id: i64) -> Result<Vec<CommentRow>, CoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, file_id, quote, heading, line_start, line_end, body, status, created_at
