@@ -5,23 +5,31 @@
   import ALargeSmall from "@lucide/svelte/icons/a-large-small";
   import Bell from "@lucide/svelte/icons/bell";
   import BellOff from "@lucide/svelte/icons/bell-off";
+  import Check from "@lucide/svelte/icons/check";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import Copy from "@lucide/svelte/icons/copy";
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import Files from "@lucide/svelte/icons/files";
   import Folder from "@lucide/svelte/icons/folder";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
   import Inbox from "@lucide/svelte/icons/inbox";
   import Mail from "@lucide/svelte/icons/mail";
+  import MessageSquare from "@lucide/svelte/icons/message-square";
+  import MessageSquarePlus from "@lucide/svelte/icons/message-square-plus";
   import Minus from "@lucide/svelte/icons/minus";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
   import Plus from "@lucide/svelte/icons/plus";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Settings from "@lucide/svelte/icons/settings";
   import SquarePen from "@lucide/svelte/icons/square-pen";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
   import X from "@lucide/svelte/icons/x";
   import VirtualList from "$lib/VirtualList.svelte";
   import type {
     AppSettings,
+    CommentRow,
+    CopiedFeedback,
     DocumentDiff,
     FileEventPayload,
     FileRow,
@@ -76,6 +84,22 @@
   let activeDiff = $state<DocumentDiff | null>(null);
   let showDiff = $state(false);
   let activeHunk = $state(0);
+
+  // Comments state (Phase 7)
+  let comments = $state<CommentRow[]>([]);
+  let showComments = $state(false);
+  let commentDraft = $state<{
+    quote: string;
+    lineStart: number | null;
+    lineEnd: number | null;
+    body: string;
+  } | null>(null);
+  let selectedDiffRange = $state<{ startIdx: number; endIdx: number } | null>(
+    null,
+  );
+  let copiedFeedback = $state(false);
+  let commentTextareaEl = $state<HTMLTextAreaElement | null>(null);
+  let commentsSectionEl = $state<HTMLElement | null>(null);
   let errorMsg = $state<string | null>(null);
   let fileMissing = $state(false);
   let loading = $state(false);
@@ -122,6 +146,9 @@
     typeof viewMode === "number"
       ? (projects.find((p) => p.id === viewMode) ?? null)
       : null,
+  );
+  let openCommentCount = $derived(
+    comments.filter((c) => c.status !== "resolved").length,
   );
   let listHeaderTitle = $derived(
     viewMode === "inbox"
@@ -641,6 +668,159 @@
     return idx === 0 || diff.lines[idx - 1]?.hunkIndex !== hunk;
   }
 
+  async function loadComments(fileId: number | null): Promise<void> {
+    if (fileId === null) {
+      comments = [];
+      commentDraft = null;
+      selectedDiffRange = null;
+      return;
+    }
+    try {
+      comments = await invoke<CommentRow[]>("list_comments", { fileId });
+    } catch {
+      comments = [];
+    }
+  }
+
+  function handleDiffLineClick(idx: number, event: MouseEvent): void {
+    if (event.shiftKey && selectedDiffRange !== null) {
+      selectedDiffRange = {
+        startIdx: Math.min(selectedDiffRange.startIdx, idx),
+        endIdx: Math.max(selectedDiffRange.startIdx, idx),
+      };
+    } else if (
+      selectedDiffRange &&
+      selectedDiffRange.startIdx === idx &&
+      selectedDiffRange.endIdx === idx
+    ) {
+      selectedDiffRange = null;
+    } else {
+      selectedDiffRange = { startIdx: idx, endIdx: idx };
+    }
+  }
+
+  function openCommentComposer(): void {
+    if (activeIndexedFileId === null) {
+      errorMsg = "Comments are saved for indexed project files. Add this folder first.";
+      return;
+    }
+
+    const selection = window.getSelection()?.toString().trim() ?? "";
+    let quote = selection;
+    let lineStart: number | null = null;
+    let lineEnd: number | null = null;
+
+    if (!quote && showDiff && activeDiff && selectedDiffRange) {
+      const slice = activeDiff.lines.slice(
+        selectedDiffRange.startIdx,
+        selectedDiffRange.endIdx + 1,
+      );
+      quote = slice.map((l) => l.text).join("\n").trim();
+      const nums = slice
+        .map((l) => (l.kind === "delete" ? l.oldLine : l.newLine))
+        .filter((n): n is number => n !== null);
+      if (nums.length > 0) {
+        lineStart = Math.min(...nums);
+        lineEnd = Math.max(...nums);
+      }
+    }
+
+    if (!quote && showDiff && activeDiff) {
+      const hunkLines = activeDiff.lines.filter((l) => l.hunkIndex === activeHunk);
+      if (hunkLines.length > 0) {
+        quote = hunkLines.map((l) => l.text).join("\n").trim();
+        const nums = hunkLines
+          .map((l) => (l.kind === "delete" ? l.oldLine : l.newLine))
+          .filter((n): n is number => n !== null);
+        if (nums.length > 0) {
+          lineStart = Math.min(...nums);
+          lineEnd = Math.max(...nums);
+        }
+      }
+    }
+
+    if (!quote) {
+      errorMsg = "Select lines or text first, then press c to comment.";
+      return;
+    }
+
+    errorMsg = null;
+    showComments = true;
+    commentDraft = { quote, lineStart, lineEnd, body: "" };
+    void tick().then(() => {
+      commentsSectionEl?.scrollIntoView({ block: "nearest" });
+      commentTextareaEl?.focus();
+    });
+  }
+
+  async function submitComment(): Promise<void> {
+    if (!commentDraft || activeIndexedFileId === null) return;
+    if (!commentDraft.body.trim()) return;
+    errorMsg = null;
+    try {
+      await invoke<CommentRow>("add_comment", {
+        fileId: activeIndexedFileId,
+        quote: commentDraft.quote,
+        heading: null,
+        lineStart: commentDraft.lineStart,
+        lineEnd: commentDraft.lineEnd,
+        body: commentDraft.body,
+      });
+      commentDraft = null;
+      selectedDiffRange = null;
+      await loadComments(activeIndexedFileId);
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function toggleCommentResolved(comment: CommentRow): Promise<void> {
+    const next = comment.status === "resolved" ? "open" : "resolved";
+    try {
+      await invoke("set_comment_status", { commentId: comment.id, status: next });
+      await loadComments(activeIndexedFileId);
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function removeComment(commentId: number): Promise<void> {
+    try {
+      await invoke("delete_comment", { commentId });
+      await loadComments(activeIndexedFileId);
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function copyCommentsForAgent(): Promise<void> {
+    if (activeIndexedFileId === null) return;
+    errorMsg = null;
+    try {
+      await invoke<CopiedFeedback>("copy_comments_for_agent", {
+        fileId: activeIndexedFileId,
+      });
+      copiedFeedback = true;
+      setTimeout(() => {
+        copiedFeedback = false;
+      }, 1800);
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  function formatCommentLocation(comment: CommentRow): string {
+    const lines =
+      comment.lineStart !== null && comment.lineEnd !== null
+        ? comment.lineStart === comment.lineEnd
+          ? `Line ${comment.lineStart}`
+          : `Lines ${comment.lineStart}-${comment.lineEnd}`
+        : comment.lineStart !== null
+          ? `Line ${comment.lineStart}`
+          : "Selection";
+    return comment.heading ? `${lines} · ${comment.heading}` : lines;
+  }
+
   async function openIndexedFile(fileId: number, index?: number): Promise<void> {
     if (typeof index === "number") selectedIndex = index;
     const row = visibleFiles.find((f) => f.id === fileId) ?? null;
@@ -657,7 +837,13 @@
       activeDiff = result.diff;
       showDiff = !!(result.diff && result.diff.hunkCount > 0);
       activeHunk = 0;
+      commentDraft = null;
+      selectedDiffRange = null;
       await applyDocument(result.document, false);
+      await loadComments(result.indexedFileId);
+      if (comments.some((c) => c.status !== "resolved")) {
+        showComments = true;
+      }
       if (showDiff) {
         await scrollToHunk(0);
       }
@@ -679,6 +865,8 @@
       activeDiff = null;
       showDiff = false;
       activeHunk = 0;
+      showComments = false;
+      await loadComments(null);
       await applyDocument(next, false);
     } catch (err) {
       errorMsg = String(err);
@@ -709,6 +897,7 @@
             activeHunk = 0;
           }
           await applyDocument(result.document, preserveScroll);
+          await loadComments(activeIndexedFileId);
         } else if (result.status === "unchanged" && fileMissing) {
           fileMissing = false;
         }
@@ -742,6 +931,8 @@
         activeDiff = null;
         showDiff = false;
         activeHunk = 0;
+        showComments = false;
+        await loadComments(null);
         await applyDocument(picked, false);
       }
     } catch (err) {
@@ -861,6 +1052,11 @@
         settingsOpen = false;
         return;
       }
+      if (commentDraft !== null) {
+        event.preventDefault();
+        commentDraft = null;
+        return;
+      }
     }
 
     if (event.metaKey || event.ctrlKey) {
@@ -952,6 +1148,16 @@
       if (activeDiff && activeDiff.hunkCount > 0) {
         event.preventDefault();
         void jumpHunk(-1);
+      }
+    } else if (event.key === "c" && !event.shiftKey) {
+      if (doc && activeIndexedFileId !== null) {
+        event.preventDefault();
+        openCommentComposer();
+      }
+    } else if (event.key === "C" && event.shiftKey) {
+      if (doc && activeIndexedFileId !== null) {
+        event.preventDefault();
+        showComments = !showComments;
       }
     }
   }
@@ -1179,6 +1385,31 @@
             </button>
           {/if}
 
+          {#if activeIndexedFileId !== null}
+            <button
+              type="button"
+              class="icon-btn"
+              onclick={openCommentComposer}
+              aria-label="Add comment"
+              title="Comment on selection (c)"
+            >
+              <MessageSquarePlus size={16} strokeWidth={1.75} />
+            </button>
+
+            <button
+              type="button"
+              class={["icon-btn", { "icon-btn-active": showComments }]}
+              onclick={() => (showComments = !showComments)}
+              aria-label="Toggle comments"
+              aria-expanded={showComments}
+              title={openCommentCount > 0
+                ? `${openCommentCount} comments (Shift+C)`
+                : "Comments (Shift+C)"}
+            >
+              <MessageSquare size={16} strokeWidth={1.75} />
+            </button>
+          {/if}
+
           <button
             type="button"
             class="icon-btn"
@@ -1373,6 +1604,8 @@
 
           <div class="diff-lines" role="region" aria-label="Diff lines">
             {#each activeDiff.lines as line, idx (idx)}
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div
                 class={[
                   "diff-line",
@@ -1381,11 +1614,16 @@
                     "diff-del": line.kind === "delete",
                     "hunk-active":
                       line.hunkIndex !== null && line.hunkIndex === activeHunk,
+                    "diff-selected":
+                      selectedDiffRange !== null &&
+                      idx >= selectedDiffRange.startIdx &&
+                      idx <= selectedDiffRange.endIdx,
                   },
                 ]}
                 data-hunk-start={isFirstLineOfHunk(activeDiff, idx)
                   ? line.hunkIndex
                   : undefined}
+                onclick={(e) => handleDiffLineClick(idx, e)}
               >
                 <span class="diff-lineno">
                   {line.kind === "delete"
@@ -1426,6 +1664,144 @@
             {@html doc.html}
           {/key}
         </article>
+      {/if}
+
+      {#if doc && activeIndexedFileId !== null && (showComments || commentDraft !== null)}
+        <section
+          class="comments-panel"
+          style={`--doc-max-width: ${lineWidth}ch;`}
+          aria-label="Review comments"
+          bind:this={commentsSectionEl}
+        >
+          <div class="comments-header">
+            <span class="comments-title">
+              Comments{#if openCommentCount > 0} ({openCommentCount}){/if}
+            </span>
+            <div class="comments-header-actions">
+              {#if openCommentCount > 0}
+                <button
+                  type="button"
+                  class="btn btn-inline"
+                  onclick={() => void copyCommentsForAgent()}
+                >
+                  {#if copiedFeedback}
+                    <Check size={16} strokeWidth={1.75} />
+                    <span>Copied</span>
+                  {:else}
+                    <Copy size={16} strokeWidth={1.75} />
+                    <span>Copy for agent</span>
+                  {/if}
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => {
+                  showComments = false;
+                  commentDraft = null;
+                }}
+                aria-label="Close comments"
+                title="Close comments (Shift+C)"
+              >
+                <X size={16} strokeWidth={1.75} />
+              </button>
+            </div>
+          </div>
+
+          {#if commentDraft}
+            <div class="comment-composer">
+              <blockquote class="comment-quote">{commentDraft.quote}</blockquote>
+              <textarea
+                class="comment-input"
+                rows="3"
+                placeholder="Write feedback for the agent (⌘Enter to save)…"
+                bind:this={commentTextareaEl}
+                bind:value={commentDraft.body}
+                onkeydown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    void submitComment();
+                  }
+                }}
+              ></textarea>
+              <div class="composer-actions">
+                <button
+                  type="button"
+                  class="btn"
+                  onclick={() => (commentDraft = null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  class="btn"
+                  disabled={!commentDraft.body.trim()}
+                  onclick={() => void submitComment()}
+                >
+                  Save comment
+                </button>
+              </div>
+            </div>
+          {/if}
+
+          {#if comments.length === 0 && !commentDraft}
+            <p class="muted-text">
+              Select text or diff lines and press c to add a comment.
+            </p>
+          {:else}
+            <div class="comments-list">
+              {#each comments as comment (comment.id)}
+                <div
+                  class={[
+                    "comment-card",
+                    { resolved: comment.status === "resolved" },
+                  ]}
+                >
+                  <div class="comment-card-top">
+                    <span class="comment-meta">
+                      {formatCommentLocation(comment)}
+                      {#if comment.status === "outdated"}
+                        <span class="comment-tag">Outdated</span>
+                      {:else if comment.status === "resolved"}
+                        <span class="comment-tag">Resolved</span>
+                      {/if}
+                    </span>
+                    <div class="comment-card-actions">
+                      <button
+                        type="button"
+                        class="icon-btn"
+                        onclick={() => void toggleCommentResolved(comment)}
+                        aria-label={comment.status === "resolved"
+                          ? "Reopen comment"
+                          : "Resolve comment"}
+                        title={comment.status === "resolved"
+                          ? "Reopen comment"
+                          : "Resolve comment"}
+                      >
+                        {#if comment.status === "resolved"}
+                          <RotateCcw size={16} strokeWidth={1.75} />
+                        {:else}
+                          <Check size={16} strokeWidth={1.75} />
+                        {/if}
+                      </button>
+                      <button
+                        type="button"
+                        class="icon-btn"
+                        onclick={() => void removeComment(comment.id)}
+                        aria-label="Delete comment"
+                        title="Delete comment"
+                      >
+                        <Trash2 size={16} strokeWidth={1.75} />
+                      </button>
+                    </div>
+                  </div>
+                  <blockquote class="comment-quote">{comment.quote}</blockquote>
+                  <p class="comment-body">{comment.body}</p>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </section>
       {/if}
     </div>
   </main>
@@ -2147,6 +2523,130 @@
 
   .diff-line.hunk-active {
     border-left-color: var(--accent);
+  }
+
+  .diff-line.diff-selected {
+    background: var(--selected);
+  }
+
+  /* Review comments panel (Phase 7) */
+  .comments-panel {
+    max-width: var(--doc-max-width, 72ch);
+    margin: 32px auto 0;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .comments-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .comments-title {
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .comments-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .btn-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .comment-composer,
+  .comment-card {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .comment-card.resolved {
+    opacity: 0.6;
+  }
+
+  .comment-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .comment-meta {
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .comment-tag {
+    font-size: 11px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 0 4px;
+    color: var(--muted);
+  }
+
+  .comment-card-actions,
+  .composer-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .comment-quote {
+    margin: 0;
+    padding: 4px 12px;
+    border-left: 2px solid var(--line);
+    font-family: var(--mono-font);
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--muted);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .comment-body {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .comment-input {
+    width: 100%;
+    resize: vertical;
+    font-family: var(--ui-font);
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text);
+    background: var(--reader);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 8px 12px;
+  }
+
+  .comments-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
 
   .diff-lineno {

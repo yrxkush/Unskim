@@ -81,6 +81,25 @@ export interface IndexedReloadResult {
   diff: DocumentDiff | null;
 }
 
+export type CommentStatus = "open" | "outdated" | "resolved";
+
+export interface CommentRow {
+  id: number;
+  fileId: number;
+  quote: string;
+  heading: string | null;
+  lineStart: number | null;
+  lineEnd: number | null;
+  body: string;
+  status: CommentStatus;
+  createdAt: number;
+}
+
+export interface CopiedFeedback {
+  count: number;
+  text: string;
+}
+
 export interface AppSettings {
   sidebarWidth: number;
   fontSize: number;

@@ -6,9 +6,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
+use crate::comments::{CommentRow, CommentStatus, find_quote_anchor};
 use crate::render::MAX_RENDER_BYTES;
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 pub const DEFAULT_SIDEBAR_WIDTH: u32 = 260;
 pub const MIN_SIDEBAR_WIDTH: u32 = 200;
@@ -211,20 +212,55 @@ impl Database {
                     content BLOB NOT NULL
                 );
 
-                PRAGMA user_version = 2;",
+                CREATE TABLE IF NOT EXISTS comments (
+                    id INTEGER PRIMARY KEY,
+                    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                    quote TEXT NOT NULL,
+                    heading TEXT,
+                    line_start INTEGER,
+                    line_end INTEGER,
+                    body TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_comments_file
+                    ON comments(file_id, status, id);
+
+                PRAGMA user_version = 3;",
             )?;
             tx.commit()?;
         } else if version < SCHEMA_VERSION {
             let tx = self.conn.unchecked_transaction()?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS snapshots (
-                    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
-                    content BLOB NOT NULL
-                );
-                ALTER TABLE files ADD COLUMN diff_added INTEGER NOT NULL DEFAULT 0;
-                ALTER TABLE files ADD COLUMN diff_removed INTEGER NOT NULL DEFAULT 0;
-                PRAGMA user_version = 2;",
-            )?;
+            if version < 2 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS snapshots (
+                        file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                        content BLOB NOT NULL
+                    );
+                    ALTER TABLE files ADD COLUMN diff_added INTEGER NOT NULL DEFAULT 0;
+                    ALTER TABLE files ADD COLUMN diff_removed INTEGER NOT NULL DEFAULT 0;
+                    PRAGMA user_version = 2;",
+                )?;
+            }
+            if version < 3 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS comments (
+                        id INTEGER PRIMARY KEY,
+                        file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                        quote TEXT NOT NULL,
+                        heading TEXT,
+                        line_start INTEGER,
+                        line_end INTEGER,
+                        body TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'open',
+                        created_at INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_comments_file
+                        ON comments(file_id, status, id);
+                    PRAGMA user_version = 3;",
+                )?;
+            }
             tx.commit()?;
         }
 
@@ -852,6 +888,132 @@ impl Database {
         tx.commit()?;
         Ok(clean)
     }
+
+    pub fn list_comments(&self, file_id: i64) -> Result<Vec<CommentRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_id, quote, heading, line_start, line_end, body, status, created_at
+             FROM comments
+             WHERE file_id = ?1
+             ORDER BY COALESCE(line_start, 999999999) ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![file_id], |row| {
+                Ok(CommentRow {
+                    id: row.get(0)?,
+                    file_id: row.get(1)?,
+                    quote: row.get(2)?,
+                    heading: row.get(3)?,
+                    line_start: row.get::<_, Option<i64>>(4)?.map(|v| v as usize),
+                    line_end: row.get::<_, Option<i64>>(5)?.map(|v| v as usize),
+                    body: row.get(6)?,
+                    status: CommentStatus::parse(&row.get::<_, String>(7)?),
+                    created_at: row.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_comment(
+        &self,
+        file_id: i64,
+        quote: &str,
+        heading: Option<&str>,
+        line_start: Option<usize>,
+        line_end: Option<usize>,
+        body: &str,
+    ) -> Result<CommentRow, CoreError> {
+        let now = unix_now_secs();
+        let trimmed_quote = quote.trim();
+        let trimmed_body = body.trim();
+        self.conn.execute(
+            "INSERT INTO comments (file_id, quote, heading, line_start, line_end, body, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7)",
+            params![
+                file_id,
+                trimmed_quote,
+                heading,
+                line_start.map(|v| v as i64),
+                line_end.map(|v| v as i64),
+                trimmed_body,
+                now,
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(CommentRow {
+            id,
+            file_id,
+            quote: trimmed_quote.to_string(),
+            heading: heading.map(ToString::to_string),
+            line_start,
+            line_end,
+            body: trimmed_body.to_string(),
+            status: CommentStatus::Open,
+            created_at: now,
+        })
+    }
+
+    pub fn set_comment_status(
+        &self,
+        comment_id: i64,
+        status: CommentStatus,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE comments SET status = ?1 WHERE id = ?2",
+            params![status.as_str(), comment_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_comment(&self, comment_id: i64) -> Result<(), CoreError> {
+        self.conn
+            .execute("DELETE FROM comments WHERE id = ?1", params![comment_id])?;
+        Ok(())
+    }
+
+    /// Re-anchors open/outdated comments against `source`. Missing quotes become `outdated`
+    /// (kept, never deleted); reappearing quotes return to `open`. Resolved stays resolved.
+    pub fn reanchor_comments(&self, file_id: i64, source: &str) -> Result<usize, CoreError> {
+        let comments = self.list_comments(file_id)?;
+        let mut updated = 0usize;
+        for comment in comments {
+            if comment.status == CommentStatus::Resolved {
+                continue;
+            }
+            match find_quote_anchor(source, &comment.quote) {
+                Some(anchor) => {
+                    let changed = comment.status != CommentStatus::Open
+                        || comment.line_start != Some(anchor.line_start)
+                        || comment.line_end != Some(anchor.line_end)
+                        || comment.heading != anchor.heading;
+                    if changed {
+                        self.conn.execute(
+                            "UPDATE comments
+                             SET status = 'open', line_start = ?1, line_end = ?2, heading = ?3
+                             WHERE id = ?4",
+                            params![
+                                anchor.line_start as i64,
+                                anchor.line_end as i64,
+                                anchor.heading.as_deref(),
+                                comment.id
+                            ],
+                        )?;
+                        updated += 1;
+                    }
+                }
+                None => {
+                    if comment.status != CommentStatus::Outdated {
+                        self.conn.execute(
+                            "UPDATE comments SET status = 'outdated' WHERE id = ?1",
+                            params![comment.id],
+                        )?;
+                        updated += 1;
+                    }
+                }
+            }
+        }
+        Ok(updated)
+    }
 }
 
 fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
@@ -898,4 +1060,59 @@ fn unix_now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn comments_persist_reanchor_and_mark_outdated() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("plan.md");
+        std::fs::write(&file, "# Plan\n- keep me\n- drop table\n").unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        let (project, _) = db.add_or_get_project(dir.path()).unwrap();
+        crate::indexer::scan_project(&mut db, project.id).unwrap();
+        let file_id = db.list_project_files(project.id).unwrap()[0].id;
+
+        let c1 = db
+            .add_comment(
+                file_id,
+                "- drop table",
+                Some("Plan"),
+                Some(3),
+                Some(3),
+                "Wait",
+            )
+            .unwrap();
+        let c2 = db
+            .add_comment(file_id, "- keep me", Some("Plan"), Some(2), Some(2), "Good")
+            .unwrap();
+        db.set_comment_status(c2.id, CommentStatus::Resolved)
+            .unwrap();
+
+        // Remove the quoted line: c1 becomes outdated, c2 stays resolved.
+        db.reanchor_comments(file_id, "# Plan\n- keep me\n- archive table\n")
+            .unwrap();
+        let after_edit = db.list_comments(file_id).unwrap();
+        let got_c1 = after_edit.iter().find(|c| c.id == c1.id).unwrap();
+        let got_c2 = after_edit.iter().find(|c| c.id == c2.id).unwrap();
+        assert_eq!(got_c1.status, CommentStatus::Outdated);
+        assert_eq!(got_c2.status, CommentStatus::Resolved);
+
+        // Re-introducing the quote on a new line re-anchors c1 as open.
+        db.reanchor_comments(file_id, "# Plan\n\n## Steps\n- keep me\n- drop table\n")
+            .unwrap();
+        let restored = db.list_comments(file_id).unwrap();
+        let got_c1_again = restored.iter().find(|c| c.id == c1.id).unwrap();
+        assert_eq!(got_c1_again.status, CommentStatus::Open);
+        assert_eq!(got_c1_again.line_start, Some(5));
+        assert_eq!(got_c1_again.heading.as_deref(), Some("Steps"));
+
+        db.delete_comment(c1.id).unwrap();
+        assert_eq!(db.list_comments(file_id).unwrap().len(), 1);
+    }
 }

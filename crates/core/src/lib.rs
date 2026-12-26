@@ -1,3 +1,4 @@
+pub mod comments;
 pub mod db;
 pub mod diff;
 pub mod error;
@@ -8,6 +9,9 @@ pub mod registry;
 pub mod render;
 pub mod watcher;
 
+pub use comments::{
+    CommentRow, CommentStatus, QuoteAnchor, find_quote_anchor, format_comments_for_agent,
+};
 pub use db::{
     ALLOWED_EDITORS, AppSettings, DEFAULT_FONT_SIZE, DEFAULT_SIDEBAR_WIDTH, Database, FileRow,
     FileStatus, IndexedFileTarget, MAX_FONT_SIZE, MAX_SIDEBAR_WIDTH, MIN_FONT_SIZE,

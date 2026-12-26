@@ -1,18 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use md_core::links::validate_external_url;
 use md_core::{
-    AppSettings, DEFAULT_DEBOUNCE, Database, DocumentDiff, FileId, FileRegistry, FileRow,
-    MAX_RENDER_BYTES, ProjectFsEvent, ProjectSummary, ProjectWatcher, ReloadResult,
-    RenderedDocument, SingleFileWatcher, collect_scan_entries, compute_diff, diff_stats,
-    is_markdown_path, scan_single_file,
+    AppSettings, CommentRow, CommentStatus, DEFAULT_DEBOUNCE, Database, DocumentDiff, FileId,
+    FileRegistry, FileRow, MAX_RENDER_BYTES, ProjectFsEvent, ProjectSummary, ProjectWatcher,
+    ReloadResult, RenderedDocument, SingleFileWatcher, collect_scan_entries, compute_diff,
+    diff_stats, find_quote_anchor, format_comments_for_agent, is_markdown_path, scan_single_file,
 };
 use serde::Serialize;
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WindowEvent};
@@ -271,6 +271,9 @@ async fn open_indexed_file(
         };
         db.mark_read_with_snapshot(file_id, current_bytes.as_deref())
             .map_err(|err| format!("Could not mark file read: {err}"))?;
+        if let Some(bytes) = &current_bytes {
+            let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(bytes));
+        }
         (computed, baseline)
     };
 
@@ -435,6 +438,171 @@ fn mark_all_read(
     drop(db);
     let _ = app.emit("inbox-updated", ());
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CopiedFeedback {
+    count: usize,
+    text: String,
+}
+
+#[tauri::command]
+fn list_comments(state: State<'_, AppState>, file_id: i64) -> Result<Vec<CommentRow>, String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+    db.list_comments(file_id)
+        .map_err(|err| format!("Could not load comments: {err}"))
+}
+
+#[tauri::command]
+fn add_comment(
+    state: State<'_, AppState>,
+    file_id: i64,
+    quote: String,
+    heading: Option<String>,
+    line_start: Option<usize>,
+    line_end: Option<usize>,
+    body: String,
+) -> Result<CommentRow, String> {
+    if quote.trim().is_empty() {
+        return Err("Select text or a line first, then press c to comment.".to_string());
+    }
+    if body.trim().is_empty() {
+        return Err("Enter a comment before saving.".to_string());
+    }
+
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+
+    let (resolved_start, resolved_end, resolved_heading) =
+        if let (Some(s), Some(e)) = (line_start, line_end) {
+            let h = heading.or_else(|| {
+                db.get_file_target(file_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| read_file_for_diff(&t.canonical_path))
+                    .and_then(|bytes| {
+                        find_quote_anchor(&String::from_utf8_lossy(&bytes), &quote)
+                            .and_then(|a| a.heading)
+                    })
+            });
+            (Some(s), Some(e), h)
+        } else {
+            let anchor = db
+                .get_file_target(file_id)
+                .ok()
+                .flatten()
+                .and_then(|t| read_file_for_diff(&t.canonical_path))
+                .and_then(|bytes| find_quote_anchor(&String::from_utf8_lossy(&bytes), &quote));
+            match anchor {
+                Some(a) => (Some(a.line_start), Some(a.line_end), a.heading.or(heading)),
+                None => (line_start, line_end, heading),
+            }
+        };
+
+    db.add_comment(
+        file_id,
+        &quote,
+        resolved_heading.as_deref(),
+        resolved_start,
+        resolved_end,
+        &body,
+    )
+    .map_err(|err| format!("Could not save comment: {err}"))
+}
+
+#[tauri::command]
+fn set_comment_status(
+    state: State<'_, AppState>,
+    comment_id: i64,
+    status: String,
+) -> Result<(), String> {
+    let parsed = CommentStatus::parse(&status);
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+    db.set_comment_status(comment_id, parsed)
+        .map_err(|err| format!("Could not update comment: {err}"))
+}
+
+#[tauri::command]
+fn delete_comment(state: State<'_, AppState>, comment_id: i64) -> Result<(), String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+    db.delete_comment(comment_id)
+        .map_err(|err| format!("Could not delete comment: {err}"))
+}
+
+#[tauri::command]
+fn copy_comments_for_agent(
+    state: State<'_, AppState>,
+    file_id: i64,
+) -> Result<CopiedFeedback, String> {
+    let (file_path, comments) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        let target = db
+            .get_file_target(file_id)
+            .map_err(|err| format!("Could not look up file: {err}"))?
+            .ok_or_else(|| "File is no longer indexed. Reopen it first.".to_string())?;
+        let comments = db
+            .list_comments(file_id)
+            .map_err(|err| format!("Could not load comments: {err}"))?;
+        (
+            target.canonical_path.to_string_lossy().into_owned(),
+            comments,
+        )
+    };
+
+    let active_count = comments
+        .iter()
+        .filter(|c| c.status != CommentStatus::Resolved)
+        .count();
+    let text = format_comments_for_agent(&file_path, &comments)
+        .ok_or_else(|| "No open comments to copy. Add a comment first.".to_string())?;
+
+    copy_to_clipboard(&text)?;
+    Ok(CopiedFeedback {
+        count: active_count,
+        text,
+    })
+}
+
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|err| format!("Could not start pbcopy: {err}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|err| format!("Could not write clipboard text: {err}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|err| format!("Clipboard copy failed: {err}"))?;
+        if !status.success() {
+            return Err("Clipboard copy failed. Try again.".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -837,10 +1005,12 @@ fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Pat
                 if !mark_read_if_new
                     && let Some(new_bytes) = read_file_for_diff(&entry.canonical_path)
                     && let Ok(db) = state.db.lock()
-                    && let Ok(Some(snapshot)) = db.get_snapshot(file_id)
                 {
-                    let (added, removed) = diff_stats(&snapshot, &new_bytes);
-                    let _ = db.set_file_diff_counts(file_id, added, removed);
+                    if let Ok(Some(snapshot)) = db.get_snapshot(file_id) {
+                        let (added, removed) = diff_stats(&snapshot, &new_bytes);
+                        let _ = db.set_file_diff_counts(file_id, added, removed);
+                    }
+                    let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(&new_bytes));
                 }
                 true
             } else {
@@ -1046,6 +1216,11 @@ pub fn run() {
             open_indexed_file,
             get_indexed_diff,
             reload_indexed_document,
+            list_comments,
+            add_comment,
+            set_comment_status,
+            delete_comment,
+            copy_comments_for_agent,
             mark_read,
             mark_unread,
             mark_all_read,
