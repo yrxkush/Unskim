@@ -44,6 +44,7 @@
     historyBackupAvailable?: boolean;
     docRenderKey?: number;
     copiedFeedback?: boolean;
+    translucent?: boolean;
     onDragPointerDown?: (event: PointerEvent) => void;
     onDragPointerMove?: (event: PointerEvent) => void;
     onDragPointerUp?: (event: PointerEvent) => void;
@@ -102,6 +103,7 @@
     historyBackupAvailable = true,
     docRenderKey = 0,
     copiedFeedback = false,
+    translucent = false,
     onDragPointerDown,
     onDragPointerMove,
     onDragPointerUp,
@@ -466,7 +468,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <section
-  class={["document-pane", { focused: isFocused }]}
+  class={["document-pane", { focused: isFocused, translucent }]}
   aria-label={displayName}
   data-pane-id={pane.paneId}
   bind:this={paneEl}
@@ -691,6 +693,7 @@
             source={pane.editorSource}
             saving={pane.editorSaving}
             {historyBackupAvailable}
+            {translucent}
             conflict={pane.editorConflict}
             saveError={pane.editorSaveError}
             previewDoc={pane.editorPreviewDoc}
@@ -1119,6 +1122,39 @@
     flex-direction: column;
     background: var(--reader);
     color: var(--text);
+  }
+
+  .document-pane.translucent {
+    background: transparent;
+  }
+
+  .document-pane.translucent .pane-toolbar {
+    background: color-mix(in srgb, var(--list) 32%, transparent);
+  }
+
+  .document-pane.translucent .pane-toolbar.focused,
+  .document-pane.translucent .pane-body,
+  .document-pane.translucent .diff-view,
+  .document-pane.translucent .diff-split,
+  .document-pane.translucent .diff-lines {
+    background: transparent;
+  }
+
+  .document-pane.translucent .diff-bar,
+  .document-pane.translucent .diff-split-head,
+  .document-pane.translucent .diff-empty,
+  .document-pane.translucent .diff-collapse-row,
+  .document-pane.translucent .banner {
+    background: color-mix(in srgb, var(--list) 42%, transparent);
+  }
+
+  .document-pane.translucent .diff-chip-btn,
+  .document-pane.translucent .comment-input {
+    background: color-mix(in srgb, var(--reader) 35%, transparent);
+  }
+
+  .document-pane.translucent .missing-tag {
+    background: color-mix(in srgb, var(--sidebar) 45%, transparent);
   }
 
   .pane-toolbar {

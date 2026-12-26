@@ -59,6 +59,7 @@
     getAccent?: (item: T) => string | null | undefined;
     getMinimizedLabel?: (item: T) => string | undefined;
     ariaLabel?: string;
+    translucent?: boolean;
     header: Snippet<[TiledHeaderContext<T, Id>]>;
     body: Snippet<[TiledBodyContext<T, Id>]>;
     minimizedContent?: Snippet<[TiledMinimizedContext<T, Id>]>;
@@ -85,6 +86,7 @@
     getAccent,
     getMinimizedLabel,
     ariaLabel = "Open cards",
+    translucent = false,
     header,
     body,
     minimizedContent,
@@ -700,6 +702,7 @@
 <div
   class={[
     "cards-stage",
+    translucent && "translucent",
     resizeState !== null && "is-resizing",
     dragState !== null && "is-dragging",
   ]}
@@ -843,6 +846,23 @@
     background: var(--sidebar);
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-x: contain;
+  }
+
+  .cards-stage.translucent {
+    background: transparent;
+  }
+
+  .cards-stage.translucent .stage-empty,
+  .cards-stage.translucent .tiled-card {
+    background: transparent;
+  }
+
+  .cards-stage.translucent .card-minimized {
+    background: color-mix(in srgb, var(--reader) 28%, transparent);
+  }
+
+  .cards-stage.translucent .card-minimized:hover {
+    background: color-mix(in srgb, var(--selected) 45%, transparent);
   }
 
   .cards-stage.is-resizing {

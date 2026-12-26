@@ -3031,6 +3031,7 @@
     historyBackupAvailable={historyStatus.enabled && historyStatus.healthy}
     {docRenderKey}
     {copiedFeedback}
+    translucent={readerTranslucent}
     onDragPointerDown={ctx.startDragReorder}
     onDragPointerMove={ctx.moveDragReorder}
     onDragPointerUp={ctx.endDragReorder}
@@ -3381,6 +3382,7 @@
           onReorder={handleReorderPanes}
           getMinimizedLabel={(p) => p.fileName}
           ariaLabel="Open documents"
+          translucent={readerTranslucent}
           header={paneCardHeader}
           body={paneCardBody}
           minimizedContent={paneMinimizedContent}

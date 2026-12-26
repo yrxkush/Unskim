@@ -327,6 +327,14 @@ mod macos {
             .unwrap_or(0.0)
     }
 
+    fn resolved_blur_radius(active_translucent: bool, blur_radius: u32) -> c_int {
+        if active_translucent {
+            blur_radius.clamp(MIN_BLUR_RADIUS, MAX_BLUR_RADIUS) as c_int
+        } else {
+            0
+        }
+    }
+
     pub fn apply(
         window: &WebviewWindow,
         translucent: bool,
@@ -336,7 +344,7 @@ mod macos {
         let active_translucent = translucent && !reduce;
         // Disable WindowServer background blur completely (0) when solid so no blurred
         // rectangle or rim peeks past the rounded window corners.
-        let safe_radius = blur_radius.clamp(MIN_BLUR_RADIUS, MAX_BLUR_RADIUS) as c_int;
+        let radius = resolved_blur_radius(active_translucent, blur_radius);
         let ns_win = window.ns_window().ok();
 
         if let Some(syms) = load_symbols() {
@@ -345,7 +353,6 @@ mod macos {
             let corner_radius = if let Some(ns_win) = ns_win {
                 let clipped_radius = apply_content_corner_clip(ns_win);
                 if let Some(win_id) = ns_window_number(ns_win) {
-                    let radius = if active_translucent { safe_radius } else { 0 };
                     unsafe {
                         let cid = (syms.main_connection_id)();
                         let _ = (syms.set_background_blur_radius)(cid, win_id, radius);
@@ -380,6 +387,20 @@ mod macos {
             blur_available: false,
             reduce_transparency: reduce,
             corner_radius: applied_radius,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn resolved_blur_radius_respects_mode_and_bounds() {
+            assert_eq!(resolved_blur_radius(false, 20), 0);
+            assert_eq!(resolved_blur_radius(true, 20), 20);
+            assert_eq!(resolved_blur_radius(true, 0), MIN_BLUR_RADIUS as c_int);
+            assert_eq!(resolved_blur_radius(true, 128), MAX_BLUR_RADIUS as c_int);
+            assert!(load_symbols().is_some());
         }
     }
 }

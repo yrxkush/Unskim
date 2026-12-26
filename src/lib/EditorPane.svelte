@@ -24,6 +24,7 @@
     source: EditableSource;
     saving: boolean;
     historyBackupAvailable: boolean;
+    translucent?: boolean;
     conflict: { diskHash: string; diskContent: string | null } | null;
     saveError: string | null;
     previewDoc: RenderedDocument | null;
@@ -42,6 +43,7 @@
     source,
     saving,
     historyBackupAvailable,
+    translucent = false,
     conflict,
     saveError,
     previewDoc,
@@ -303,7 +305,7 @@
   });
 </script>
 
-<div class="editor-shell">
+<div class={["editor-shell", { translucent }]}>
   <header class="editor-header" data-tauri-drag-region>
     <div class="header-title-group" data-tauri-drag-region>
       <span class="header-file-name">{fileName}</span>
@@ -467,6 +469,23 @@
     flex-direction: column;
     background: var(--reader);
     color: var(--text);
+  }
+
+  .editor-shell.translucent,
+  .editor-shell.translucent .editor-header,
+  .editor-shell.translucent .editor-pane-wrap,
+  .editor-shell.translucent .preview-pane,
+  .editor-shell.translucent :global(.cm-editor) {
+    background: transparent;
+  }
+
+  .editor-shell.translucent :global(.cm-gutters),
+  .editor-shell.translucent .editor-banner {
+    background: color-mix(in srgb, var(--list) 38%, transparent);
+  }
+
+  .editor-shell.translucent .confirm-strip {
+    background: color-mix(in srgb, var(--reader) 40%, transparent);
   }
 
   .editor-header {
