@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -9,6 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::CoreError;
 use crate::images::load_local_image_data_uri;
 use crate::render::{LocalImageRef, MAX_PLAIN_TEXT_BYTES, RenderedDocument, render_document_bytes};
+
+#[cfg(target_os = "macos")]
+const MACOS_O_NONBLOCK: i32 = 0x0004;
+#[cfg(target_os = "macos")]
+const MACOS_O_NOFOLLOW: i32 = 0x0100;
 
 /// Opaque identifier for an opened file so UI commands never pass filesystem paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,8 +31,17 @@ struct RegisteredFile {
     canonical_path: PathBuf,
     root_dir: PathBuf,
     base_dir: PathBuf,
+    constrain_to_root: bool,
     local_images: Vec<LocalImageRef>,
     fingerprint: Option<FileFingerprint>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenWithBytesResult {
+    pub document: RenderedDocument,
+    pub canonical_path: PathBuf,
+    /// Raw file bytes when the document fits within `MAX_RENDER_BYTES` (single-read reuse).
+    pub raw_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +50,66 @@ pub enum ReloadResult {
     Unchanged,
     Updated { document: RenderedDocument },
     Missing,
+}
+
+/// Opens a regular file without following a final symlink and without blocking on FIFOs.
+/// Validates `is_file()` via `fstat` on the opened descriptor to prevent TOCTOU races.
+pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, Metadata), CoreError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(MACOS_O_NOFOLLOW | MACOS_O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(CoreError::NotAFile);
+    }
+    Ok((file, metadata))
+}
+
+/// Canonicalizes `path`, enforces optional `allowed_root` containment and optional Markdown
+/// extension check, then opens the resolved regular file using `open_regular_file_nofollow`.
+pub fn open_contained_regular_file(
+    path: &Path,
+    allowed_root: Option<&Path>,
+    require_markdown: bool,
+) -> Result<(PathBuf, File, Metadata), CoreError> {
+    let canonical_path = fs::canonicalize(path)?;
+    if let Some(root) = allowed_root {
+        let canonical_root = fs::canonicalize(root)?;
+        if !canonical_path.starts_with(&canonical_root) {
+            return Err(CoreError::PathOutsideRoot);
+        }
+    }
+    let (file, metadata) = open_regular_file_nofollow(&canonical_path)?;
+    if require_markdown && !is_markdown_path(&canonical_path) {
+        return Err(CoreError::UnsupportedFileType);
+    }
+    Ok((canonical_path, file, metadata))
+}
+
+/// Reads a contained regular file up to `max_bytes`. Returns `Ok(None)` if the file exceeds
+/// `max_bytes`; returns an error if missing, symlink-escaped, non-regular, or disallowed type.
+pub fn read_file_bytes_contained(
+    path: &Path,
+    allowed_root: Option<&Path>,
+    require_markdown: bool,
+    max_bytes: u64,
+) -> Result<Option<(PathBuf, Vec<u8>)>, CoreError> {
+    let (canonical_path, file, metadata) =
+        open_contained_regular_file(path, allowed_root, require_markdown)?;
+    if metadata.len() > max_bytes {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity((metadata.len() as usize).min(max_bytes as usize));
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some((canonical_path, bytes)))
 }
 
 /// Session-scoped in-memory registry mapping opaque `FileId`s to canonical file paths.
@@ -63,14 +137,22 @@ impl FileRegistry {
     /// Validates, canonicalizes, and registers a Markdown file path without rendering it yet.
     /// Useful for cold-start `RunEvent::Opened` queues before the UI is ready.
     pub fn register_path(&mut self, path: &Path) -> Result<FileId, CoreError> {
-        let canonical_path = fs::canonicalize(path)?;
-        let metadata = fs::metadata(&canonical_path)?;
-        if !metadata.is_file() {
-            return Err(CoreError::NotAFile);
-        }
-        if !is_markdown_path(&canonical_path) {
-            return Err(CoreError::UnsupportedFileType);
-        }
+        self.register_path_with_root(path, None)
+    }
+
+    /// Validates, canonicalizes, checks optional `allowed_root` containment, and verifies the
+    /// target is a regular Markdown file *before* inserting anything into the registry maps.
+    pub fn register_path_with_root(
+        &mut self,
+        path: &Path,
+        allowed_root: Option<&Path>,
+    ) -> Result<FileId, CoreError> {
+        let canonical_root = match allowed_root {
+            Some(root) => Some(fs::canonicalize(root)?),
+            None => None,
+        };
+        let (canonical_path, _file, _metadata) =
+            open_contained_regular_file(path, canonical_root.as_deref(), true)?;
 
         let base_dir = canonical_path
             .parent()
@@ -78,13 +160,31 @@ impl FileRegistry {
             .to_path_buf();
 
         let id = self.get_or_insert_id(&canonical_path);
-        self.by_id.entry(id).or_insert_with(|| RegisteredFile {
-            canonical_path,
-            root_dir: base_dir.clone(),
-            base_dir,
-            local_images: Vec::new(),
-            fingerprint: None,
-        });
+        match self.by_id.get_mut(&id) {
+            Some(entry) => {
+                if let Some(root) = canonical_root {
+                    entry.root_dir = root;
+                    entry.constrain_to_root = true;
+                }
+            }
+            None => {
+                let (root_dir, constrain_to_root) = match canonical_root {
+                    Some(root) => (root, true),
+                    None => (base_dir.clone(), false),
+                };
+                self.by_id.insert(
+                    id,
+                    RegisteredFile {
+                        canonical_path,
+                        root_dir,
+                        base_dir,
+                        constrain_to_root,
+                        local_images: Vec::new(),
+                        fingerprint: None,
+                    },
+                );
+            }
+        }
         Ok(id)
     }
 
@@ -95,15 +195,32 @@ impl FileRegistry {
         path: &Path,
         allowed_root: &Path,
     ) -> Result<RenderedDocument, CoreError> {
-        let canonical_root = fs::canonicalize(allowed_root)?;
-        let id = self.register_path(path)?;
-        if let Some(entry) = self.by_id.get_mut(&id) {
-            if !entry.canonical_path.starts_with(&canonical_root) {
-                return Err(CoreError::PathOutsideRoot);
-            }
-            entry.root_dir = canonical_root;
-        }
+        let id = self.register_path_with_root(path, Some(allowed_root))?;
         self.render_registered(id)
+    }
+
+    /// Single-read variant of `open_file_with_root` that also returns raw bytes when the file
+    /// fits within `MAX_RENDER_BYTES`, avoiding duplicate disk reads for diffing and snapshots.
+    pub fn open_file_with_root_and_bytes(
+        &mut self,
+        path: &Path,
+        allowed_root: &Path,
+    ) -> Result<OpenWithBytesResult, CoreError> {
+        let id = self.register_path_with_root(path, Some(allowed_root))?;
+        let (canonical_path, root_dir) = {
+            let entry = self.by_id.get(&id).ok_or(CoreError::UnknownFileId(id.0))?;
+            (entry.canonical_path.clone(), entry.root_dir.clone())
+        };
+        let (doc, fingerprint, raw_bytes) = read_and_render(id, &canonical_path, Some(&root_dir))?;
+        if let Some(entry) = self.by_id.get_mut(&id) {
+            entry.local_images = doc.local_images.clone();
+            entry.fingerprint = Some(fingerprint);
+        }
+        Ok(OpenWithBytesResult {
+            document: doc,
+            canonical_path,
+            raw_bytes,
+        })
     }
 
     /// Opens, renders, and caches metadata/fingerprint for a file path.
@@ -114,14 +231,17 @@ impl FileRegistry {
 
     /// Renders a previously registered `FileId` and updates its fingerprint and image slots.
     pub fn render_registered(&mut self, file_id: FileId) -> Result<RenderedDocument, CoreError> {
-        let canonical_path = self
-            .by_id
-            .get(&file_id)
-            .ok_or(CoreError::UnknownFileId(file_id.0))?
-            .canonical_path
-            .clone();
+        let (canonical_path, allowed_root) = {
+            let entry = self
+                .by_id
+                .get(&file_id)
+                .ok_or(CoreError::UnknownFileId(file_id.0))?;
+            let root = entry.constrain_to_root.then(|| entry.root_dir.clone());
+            (entry.canonical_path.clone(), root)
+        };
 
-        let (doc, fingerprint) = read_and_render(file_id, &canonical_path)?;
+        let (doc, fingerprint, _raw) =
+            read_and_render(file_id, &canonical_path, allowed_root.as_deref())?;
         if let Some(entry) = self.by_id.get_mut(&file_id) {
             entry.local_images = doc.local_images.clone();
             entry.fingerprint = Some(fingerprint);
@@ -130,24 +250,61 @@ impl FileRegistry {
     }
 
     /// Re-reads and re-renders only if file `(size, mtime)` changed and content hash differs.
-    /// Reports `Missing` if the file was moved or deleted.
+    /// Reports `Missing` if the file was moved or deleted. Re-verifies containment if scoped.
     pub fn reload_if_changed(&mut self, file_id: FileId) -> Result<ReloadResult, CoreError> {
-        let (canonical_path, previous) = {
+        let (result, _raw) = self.reload_if_changed_with_bytes(file_id, None)?;
+        Ok(result)
+    }
+
+    /// Single-read reload helper that re-verifies optional `extra_root` containment and returns
+    /// raw bytes when the document updated and fits within `MAX_RENDER_BYTES`.
+    pub fn reload_if_changed_with_bytes(
+        &mut self,
+        file_id: FileId,
+        extra_root: Option<&Path>,
+    ) -> Result<(ReloadResult, Option<Vec<u8>>), CoreError> {
+        let (canonical_path, allowed_root, previous) = {
             let entry = self
                 .by_id
                 .get(&file_id)
                 .ok_or(CoreError::UnknownFileId(file_id.0))?;
-            (entry.canonical_path.clone(), entry.fingerprint.clone())
+            let root = match extra_root {
+                Some(r) => Some(r.to_path_buf()),
+                None => entry.constrain_to_root.then(|| entry.root_dir.clone()),
+            };
+            (
+                entry.canonical_path.clone(),
+                root,
+                entry.fingerprint.clone(),
+            )
         };
 
-        let metadata = match fs::metadata(&canonical_path) {
-            Ok(meta) if meta.is_file() => meta,
-            Ok(_) => return Ok(ReloadResult::Missing),
+        let metadata = match fs::symlink_metadata(&canonical_path) {
+            Ok(meta) if meta.file_type().is_file() => meta,
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // Reject post-index symlink replacement outright.
+                return Err(CoreError::PathOutsideRoot);
+            }
+            Ok(_) => return Ok((ReloadResult::Missing, None)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ReloadResult::Missing);
+                return Ok((ReloadResult::Missing, None));
             }
             Err(err) => return Err(CoreError::Io(err)),
         };
+
+        if let Some(root) = allowed_root.as_deref() {
+            let re_canon = match fs::canonicalize(&canonical_path) {
+                Ok(p) => p,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok((ReloadResult::Missing, None));
+                }
+                Err(err) => return Err(CoreError::Io(err)),
+            };
+            let canon_root = fs::canonicalize(root)?;
+            if !re_canon.starts_with(&canon_root) || !is_markdown_path(&re_canon) {
+                return Err(CoreError::PathOutsideRoot);
+            }
+        }
 
         let (size, mtime_secs, mtime_nanos) = extract_stat(&metadata);
         if let Some(prev) = &previous
@@ -155,10 +312,11 @@ impl FileRegistry {
             && prev.mtime_secs == mtime_secs
             && prev.mtime_nanos == mtime_nanos
         {
-            return Ok(ReloadResult::Unchanged);
+            return Ok((ReloadResult::Unchanged, None));
         }
 
-        let (doc, fingerprint) = read_and_render(file_id, &canonical_path)?;
+        let (doc, fingerprint, raw_bytes) =
+            read_and_render(file_id, &canonical_path, allowed_root.as_deref())?;
         if let Some(prev) = &previous
             && prev.size == fingerprint.size
             && prev.hash == fingerprint.hash
@@ -166,14 +324,14 @@ impl FileRegistry {
             if let Some(entry) = self.by_id.get_mut(&file_id) {
                 entry.fingerprint = Some(fingerprint);
             }
-            return Ok(ReloadResult::Unchanged);
+            return Ok((ReloadResult::Unchanged, None));
         }
 
         if let Some(entry) = self.by_id.get_mut(&file_id) {
             entry.local_images = doc.local_images.clone();
             entry.fingerprint = Some(fingerprint);
         }
-        Ok(ReloadResult::Updated { document: doc })
+        Ok((ReloadResult::Updated { document: doc }, raw_bytes))
     }
 
     /// Returns an owned lookup handle so image I/O can run outside a registry mutex.
@@ -245,14 +403,12 @@ pub fn is_markdown_path(path: &Path) -> bool {
 fn read_and_render(
     file_id: FileId,
     canonical_path: &Path,
-) -> Result<(RenderedDocument, FileFingerprint), CoreError> {
-    let metadata = fs::metadata(canonical_path)?;
-    if !metadata.is_file() {
-        return Err(CoreError::NotAFile);
-    }
+    allowed_root: Option<&Path>,
+) -> Result<(RenderedDocument, FileFingerprint, Option<Vec<u8>>), CoreError> {
+    let (resolved_path, file, metadata) =
+        open_contained_regular_file(canonical_path, allowed_root, true)?;
 
     let (total_len, mtime_secs, mtime_nanos) = extract_stat(&metadata);
-    let file = File::open(canonical_path)?;
     let mut bytes = Vec::new();
     file.take(MAX_PLAIN_TEXT_BYTES + 1)
         .read_to_end(&mut bytes)?;
@@ -262,19 +418,24 @@ fn read_and_render(
     }
 
     let hash = blake3::hash(&bytes).to_hex().to_string();
-    let file_name = canonical_path
+    let file_name = resolved_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "document.md".to_string());
 
     let doc = render_document_bytes(file_id.0, file_name, &bytes, total_len, truncated);
+    let raw_bytes = if doc.mode == crate::render::RenderMode::Markdown && !truncated {
+        Some(bytes)
+    } else {
+        None
+    };
     let fingerprint = FileFingerprint {
         size: total_len,
         mtime_secs,
         mtime_nanos,
         hash,
     };
-    Ok((doc, fingerprint))
+    Ok((doc, fingerprint, raw_bytes))
 }
 
 fn extract_stat(metadata: &Metadata) -> (u64, i64, u32) {

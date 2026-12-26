@@ -116,6 +116,12 @@ export interface LastFileMeta {
   relPath: string;
 }
 
+export interface ExternalUrlInfo {
+  url: string;
+  host: string | null;
+  hasUserinfo: boolean;
+}
+
 export interface AppSettings {
   sidebarWidth: number;
   fontSize: number;

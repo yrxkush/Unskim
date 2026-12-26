@@ -1,7 +1,14 @@
 use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
 
-use md_core::{FileRegistry, RenderMode, render_markdown};
+use md_core::images::load_local_image_data_uri;
+use md_core::links::{validate_external_url, validate_external_url_info};
+use md_core::{
+    CommentRow, CommentStatus, CoreError, Database, FileId, FileRegistry, RenderMode,
+    find_quote_anchor, format_comments_for_agent, render_markdown, scan_project,
+};
+use tempfile::TempDir;
 
 fn evil_fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -18,10 +25,14 @@ fn evil_fixture_neutralizes_every_attack_vector() {
     let rendered = render_markdown(&source);
     let lower = rendered.html.to_ascii_lowercase();
 
-    // Mermaid block stays escaped inert code text before Mermaid strict rendering.
+    // Mermaid block stays escaped inert code text before Mermaid strict + DOM sanitizer rendering.
     assert!(rendered.has_mermaid);
     assert!(rendered.html.contains("class=\"language-mermaid\""));
     assert!(rendered.html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    assert!(
+        rendered.html.contains("&lt;foreignobject&gt;")
+            || rendered.html.contains("&lt;foreignObject&gt;")
+    );
 
     // Verify no forbidden tags or scheme attributes exist anywhere in the full HTML.
     for forbidden in [
@@ -41,6 +52,7 @@ fn evil_fixture_neutralizes_every_attack_vector() {
         "href=\"//",
         "tracker.png",
         "pixel.gif",
+        "pixel.png",
         "etc/passwd",
         "vector.svg",
     ] {
@@ -73,11 +85,16 @@ fn evil_fixture_neutralizes_every_attack_vector() {
         );
     }
 
-    // Remote images must be blocked and counted (Markdown remote image).
-    assert_eq!(rendered.blocked_remote_images, 1);
+    // Both https:// and schemeless-slash http: remote images must be blocked and counted.
+    assert_eq!(rendered.blocked_remote_images, 2);
     assert!(rendered.html.contains("[remote image blocked: remote]"));
+    assert!(
+        rendered
+            .html
+            .contains("[remote image blocked: remote-no-slashes]")
+    );
 
-    // Traversal, absolute, SVG, and javascript: images must never register as local images.
+    // Traversal, absolute, query-trick, SVG, and javascript: images must never register.
     assert!(
         rendered.local_images.is_empty(),
         "unexpected local_images registered: {:?}",
@@ -119,4 +136,150 @@ fn evil_fixture_opens_cleanly_through_file_registry() {
     // Re-opening returns the same opaque FileId.
     let doc2 = registry.open_file(&evil_fixture_path()).unwrap();
     assert_eq!(doc2.file_id, doc.file_id);
+}
+
+#[test]
+fn external_url_validation_blocks_bidi_and_flags_userinfo() {
+    for bad in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "data:text/html,<script>alert(1)</script>",
+        "https://example.com/\u{202E}txt.exe",
+        "https://example.com/\u{200B}path",
+        "https://example.com/\u{FEFF}path",
+        "https://example.com/\u{061C}path",
+    ] {
+        assert!(
+            validate_external_url(bad).is_err(),
+            "expected rejection for {bad:?}"
+        );
+    }
+
+    let spoof = validate_external_url_info("https://github.com@evil.example/repo").unwrap();
+    assert_eq!(spoof.host.as_deref(), Some("evil.example"));
+    assert!(spoof.has_userinfo);
+}
+
+#[test]
+fn local_image_loader_rejects_traversal_query_and_svg() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("vector.svg"),
+        b"<svg onload=alert(1)></svg>",
+    )
+    .unwrap();
+
+    assert!(matches!(
+        load_local_image_data_uri(dir.path(), dir.path(), "../../etc/passwd"),
+        Err(CoreError::PathOutsideRoot)
+    ));
+    assert!(matches!(
+        load_local_image_data_uri(dir.path(), dir.path(), "./ok.png?x=1"),
+        Err(CoreError::InvalidImagePath(_))
+    ));
+    assert!(matches!(
+        load_local_image_data_uri(dir.path(), dir.path(), "vector.svg"),
+        Err(CoreError::UnsupportedImageFormat)
+    ));
+}
+
+#[test]
+fn open_file_with_root_does_not_register_outside_paths() {
+    let root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let secret = outside.path().join("secret.md");
+    fs::write(&secret, "# Secret").unwrap();
+
+    let mut registry = FileRegistry::new();
+    let err = registry
+        .open_file_with_root(&secret, root.path())
+        .unwrap_err();
+    assert!(matches!(err, CoreError::PathOutsideRoot));
+    assert!(registry.canonical_path(FileId(1)).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn reload_rejects_post_index_symlink_swap() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let doc_path = root.path().join("plan.md");
+    let secret = outside.path().join("secret.md");
+    fs::write(&doc_path, "# Safe").unwrap();
+    fs::write(&secret, "# Outside").unwrap();
+
+    let mut registry = FileRegistry::new();
+    let opened = registry
+        .open_file_with_root_and_bytes(&doc_path, root.path())
+        .unwrap();
+
+    fs::remove_file(&doc_path).unwrap();
+    symlink(&secret, &doc_path).unwrap();
+
+    let err = registry
+        .reload_if_changed_with_bytes(FileId(opened.document.file_id), Some(root.path()))
+        .unwrap_err();
+    assert!(matches!(err, CoreError::PathOutsideRoot | CoreError::Io(_)));
+}
+
+#[test]
+fn comments_skip_code_fence_headings_stay_linear_and_escape_fences() {
+    let doc = "# Real heading\n\n```bash\n# shell comment not heading\necho hi\n```\n\nTarget line here.\n";
+    let anchor = find_quote_anchor(doc, "Target line here.").unwrap();
+    assert_eq!(anchor.heading.as_deref(), Some("Real heading"));
+
+    // Large doc outdated quote must stay fast (linear normalized scan).
+    let mut big = String::new();
+    for i in 0..4000 {
+        big.push_str(&format!("line {i} sample words for anchor scan\n"));
+    }
+    let t0 = Instant::now();
+    assert!(find_quote_anchor(&big, "missing quote\nspanning\nseveral\nlines").is_none());
+    assert!(t0.elapsed().as_millis() < 250);
+
+    let formatted = format_comments_for_agent(
+        "/repo/`weird`\npath.md",
+        &[CommentRow {
+            id: 1,
+            file_id: 1,
+            quote: "hello\nworld".to_string(),
+            heading: Some("H1\nFake line".to_string()),
+            line_start: Some(1),
+            line_end: Some(2),
+            body: "Check this.".to_string(),
+            status: CommentStatus::Open,
+            created_at: 0,
+        }],
+    )
+    .unwrap();
+    assert!(formatted.contains("``/repo/`weird` path.md``"));
+    assert!(!formatted.contains("Fake line\n"));
+    assert!(formatted.contains("> hello\n> world\n"));
+}
+
+#[test]
+fn search_excludes_muted_projects_and_uses_rowid_index() {
+    let active = TempDir::new().unwrap();
+    let muted = TempDir::new().unwrap();
+    fs::write(active.path().join("live.md"), "# Active\nsharedneedle\n").unwrap();
+    fs::write(muted.path().join("quiet.md"), "# Muted\nsharedneedle\n").unwrap();
+
+    let mut db = Database::open_in_memory().unwrap();
+    let (p_active, _) = db.add_or_get_project(active.path()).unwrap();
+    let (p_muted, _) = db.add_or_get_project(muted.path()).unwrap();
+    scan_project(&mut db, p_active.id).unwrap();
+    scan_project(&mut db, p_muted.id).unwrap();
+    db.backfill_search_for_project(p_active.id).unwrap();
+    db.backfill_search_for_project(p_muted.id).unwrap();
+    db.set_project_muted(p_muted.id, true).unwrap();
+
+    let hits = db.search_files("sharedneedle", 20).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].file_name, "live.md");
+
+    let recent = db.search_files("", 20).unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].file_name, "live.md");
 }

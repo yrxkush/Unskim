@@ -1,25 +1,74 @@
-use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Write};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use md_core::links::validate_external_url;
+use md_core::links::{ExternalUrlInfo, validate_external_url, validate_external_url_info};
 use md_core::{
     AppSettings, CommentRow, CommentStatus, DEFAULT_DEBOUNCE, Database, DocumentDiff, FileId,
     FileRegistry, FileRow, MAX_RENDER_BYTES, ProjectFsEvent, ProjectSummary, ProjectWatcher,
     ReloadResult, RenderedDocument, SearchHit, SingleFileWatcher, collect_scan_entries,
     compute_diff, diff_stats, find_quote_anchor, format_comments_for_agent, is_markdown_path,
-    scan_single_file,
+    open_contained_regular_file, read_file_bytes_contained, scan_single_file,
 };
 use serde::Serialize;
-use tauri::{AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, State, WindowEvent};
+use tauri::{AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
+const MAX_PENDING_ITEMS: usize = 100;
+const MAX_SESSION_BASELINES: usize = 8;
+const MAX_COMMENT_TEXT_BYTES: usize = 16 * 1024;
+
+#[derive(Default)]
+struct ScanCoord {
+    scanning: HashSet<i64>,
+    buffered: HashMap<i64, Vec<PathBuf>>,
+}
+
+#[derive(Default)]
+struct BaselineCache {
+    order: VecDeque<i64>,
+    entries: HashMap<i64, Vec<u8>>,
+}
+
+impl BaselineCache {
+    fn get(&self, file_id: i64) -> Option<Vec<u8>> {
+        self.entries.get(&file_id).cloned()
+    }
+
+    fn insert(&mut self, file_id: i64, bytes: Vec<u8>) {
+        self.order.retain(|&id| id != file_id);
+        self.order.push_back(file_id);
+        self.entries.insert(file_id, bytes);
+        while self.order.len() > MAX_SESSION_BASELINES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            }
+        }
+    }
+
+    fn remove(&mut self, file_id: i64) {
+        self.order.retain(|&id| id != file_id);
+        self.entries.remove(&file_id);
+    }
+
+    fn remove_many(&mut self, file_ids: &[i64]) {
+        if file_ids.is_empty() {
+            return;
+        }
+        let drop_set: HashSet<i64> = file_ids.iter().copied().collect();
+        self.order.retain(|id| !drop_set.contains(id));
+        self.entries.retain(|id, _| !drop_set.contains(id));
+    }
+}
+
 struct AppState {
+    // Watchers are declared before `db` so they stop before DB teardown.
+    single_watcher: Mutex<Option<SingleFileWatcher>>,
+    project_watcher: Mutex<Option<ProjectWatcher>>,
     db: Arc<Mutex<Database>>,
     registry: Mutex<FileRegistry>,
     pending_opens: Mutex<Vec<u64>>,
@@ -27,13 +76,10 @@ struct AppState {
     frontend_ready: AtomicBool,
     active_session_file: Mutex<Option<FileId>>,
     active_indexed_file: Mutex<Option<i64>>,
-    single_watcher: Mutex<Option<SingleFileWatcher>>,
-    project_watcher: Mutex<Option<ProjectWatcher>>,
-    scanning_projects: Mutex<HashSet<i64>>,
-    buffered_events: Mutex<HashMap<i64, Vec<PathBuf>>>,
-    /// Last-read snapshot bytes for the active viewing session so `d` toggle and live reload
+    scan_coord: Mutex<ScanCoord>,
+    /// Last-read snapshot bytes for recent viewing sessions so `d` toggle and live reload
     /// keep diffing against the version the user actually last read.
-    session_baselines: Mutex<HashMap<i64, Vec<u8>>>,
+    session_baselines: Mutex<BaselineCache>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,6 +111,21 @@ struct IndexedReloadResult {
     diff: Option<DocumentDiff>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LastFileMeta {
+    file_id: i64,
+    project_name: String,
+    rel_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CopiedFeedback {
+    count: usize,
+    text: String,
+}
+
 #[tauri::command]
 fn is_dev_mode() -> bool {
     cfg!(debug_assertions)
@@ -76,7 +137,8 @@ fn has_claude_plans_folder(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
-fn take_pending_opens(state: State<'_, AppState>) -> PendingStartup {
+fn take_pending_opens(app: AppHandle) -> PendingStartup {
+    let state = app.state::<AppState>();
     state.frontend_ready.store(true, Ordering::SeqCst);
     let file_ids = state
         .pending_opens
@@ -92,33 +154,63 @@ fn take_pending_opens(state: State<'_, AppState>) -> PendingStartup {
 }
 
 #[tauri::command]
-fn list_inbox(state: State<'_, AppState>) -> Result<Vec<FileRow>, String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    db.list_inbox()
-        .map_err(|err| format!("Could not load inbox: {err}"))
+async fn list_inbox(app: AppHandle) -> Result<Vec<FileRow>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.list_inbox()
+            .map_err(|err| format!("Could not load inbox: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Could not load inbox: {err}"))?
 }
 
 #[tauri::command]
-fn list_projects(state: State<'_, AppState>) -> Result<Vec<ProjectSummary>, String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    db.list_projects()
-        .map_err(|err| format!("Could not load projects: {err}"))
+async fn list_all_files(app: AppHandle) -> Result<Vec<FileRow>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.list_all_files()
+            .map_err(|err| format!("Could not load files: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Could not load files: {err}"))?
 }
 
 #[tauri::command]
-fn list_project_files(state: State<'_, AppState>, project_id: i64) -> Result<Vec<FileRow>, String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    db.list_project_files(project_id)
-        .map_err(|err| format!("Could not load project files: {err}"))
+async fn list_projects(app: AppHandle) -> Result<Vec<ProjectSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.list_projects()
+            .map_err(|err| format!("Could not load projects: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Could not load projects: {err}"))?
+}
+
+#[tauri::command]
+async fn list_project_files(app: AppHandle, project_id: i64) -> Result<Vec<FileRow>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.list_project_files(project_id)
+            .map_err(|err| format!("Could not load project files: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Could not load project files: {err}"))?
 }
 
 #[tauri::command]
@@ -141,391 +233,445 @@ async fn add_project_folder(app: AppHandle) -> Result<Option<ProjectSummary>, St
         format!("Selected item is not a local folder: {err}. Pick a local folder.")
     })?;
 
-    add_folder_inner(&app, &path).map(Some)
+    tauri::async_runtime::spawn_blocking(move || add_folder_inner(&app, &path).map(Some))
+        .await
+        .map_err(|err| format!("Could not add folder: {err}"))?
 }
 
 #[tauri::command]
-fn add_claude_plans_folder(app: AppHandle) -> Result<ProjectSummary, String> {
-    let path = claude_plans_path(&app)
-        .ok_or_else(|| "Could not locate your home folder. Add the folder manually.".to_string())?;
-    if !path.is_dir() {
-        return Err(
-            "~/.claude/plans does not exist yet. Run Claude Code once or add another folder."
-                .to_string(),
-        );
-    }
-    add_folder_inner(&app, &path)
-}
-
-#[tauri::command]
-fn toggle_project_muted(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    project_id: i64,
-    muted: bool,
-) -> Result<(), String> {
-    let root = {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-        db.set_project_muted(project_id, muted)
-            .map_err(|err| format!("Could not update project mute state: {err}"))?;
-        db.get_project(project_id)
-            .map_err(|err| format!("Could not read project: {err}"))?
-            .map(|p| p.root)
-    };
-
-    if let Ok(mut guard) = state.project_watcher.lock()
-        && let Some(watcher) = guard.as_mut()
-    {
-        if muted {
-            watcher.remove_root(project_id);
-        } else if let Some(path) = root {
-            let _ = watcher.add_root(project_id, &path);
+async fn add_claude_plans_folder(app: AppHandle) -> Result<ProjectSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = claude_plans_path(&app).ok_or_else(|| {
+            "Could not locate your home folder. Add the folder manually.".to_string()
+        })?;
+        if !path.is_dir() {
+            return Err(
+                "~/.claude/plans does not exist yet. Run Claude Code once or add another folder."
+                    .to_string(),
+            );
         }
-    }
-
-    if !muted {
-        spawn_project_scan(app.clone(), project_id);
-    }
-
-    let _ = app.emit("inbox-updated", ());
-    sync_dock_badge(&app);
-    Ok(())
+        add_folder_inner(&app, &path)
+    })
+    .await
+    .map_err(|err| format!("Could not add folder: {err}"))?
 }
 
 #[tauri::command]
-fn remove_project(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    project_id: i64,
-) -> Result<(), String> {
-    if let Ok(mut guard) = state.project_watcher.lock()
-        && let Some(watcher) = guard.as_mut()
-    {
-        watcher.remove_root(project_id);
-    }
+async fn toggle_project_muted(app: AppHandle, project_id: i64, muted: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let root = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.set_project_muted(project_id, muted)
+                .map_err(|err| format!("Could not update project mute state: {err}"))?;
+            db.get_project(project_id)
+                .map_err(|err| format!("Could not read project: {err}"))?
+                .map(|p| p.root)
+        };
 
-    {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-        db.remove_project(project_id)
-            .map_err(|err| format!("Could not remove project: {err}"))?;
-    }
+        if let Ok(mut guard) = state.project_watcher.lock()
+            && let Some(watcher) = guard.as_mut()
+        {
+            if muted {
+                watcher.remove_root(project_id);
+            } else if let Some(path) = root {
+                let _ = watcher.add_root(project_id, &path);
+            }
+        }
 
-    let _ = app.emit("inbox-updated", ());
-    sync_dock_badge(&app);
-    Ok(())
+        if !muted {
+            spawn_project_scan(app.clone(), project_id);
+        }
+
+        let _ = app.emit("inbox-updated", ());
+        sync_dock_badge(&app);
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("Could not update project mute state: {err}"))?
 }
 
 #[tauri::command]
-async fn open_indexed_file(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    file_id: i64,
-) -> Result<IndexedOpenResult, String> {
-    let target = {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-        db.get_file_target(file_id)
-            .map_err(|err| format!("Could not look up file: {err}"))?
-            .ok_or_else(|| "File is no longer in the inbox. Refresh the list.".to_string())?
-    };
+async fn remove_project(app: AppHandle, project_id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if let Ok(mut guard) = state.project_watcher.lock()
+            && let Some(watcher) = guard.as_mut()
+        {
+            watcher.remove_root(project_id);
+        }
 
-    let (doc, canonical_path) = {
-        let mut registry = state
-            .registry
-            .lock()
-            .map_err(|_| "Internal state lock failed. Restart the app.".to_string())?;
-        let doc = registry
-            .open_file_with_root(&target.canonical_path, &target.project_root)
-            .map_err(|err| format!("Could not open file: {err}"))?;
-        let canonical = registry
-            .canonical_path(FileId(doc.file_id))
-            .map(Path::to_path_buf)
-            .ok_or_else(|| "File registration failed. Try again.".to_string())?;
-        (doc, canonical)
-    };
+        let removed_file_ids = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            let ids = db.list_file_ids_for_project(project_id).unwrap_or_default();
+            db.remove_project(project_id)
+                .map_err(|err| format!("Could not remove project: {err}"))?;
+            ids
+        };
 
-    let current_bytes = read_file_for_diff(&target.canonical_path);
-    let (diff, baseline_to_store) = {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-        let previous = db
-            .get_snapshot(file_id)
-            .map_err(|err| format!("Could not read previous snapshot: {err}"))?;
-        let computed = match (&previous, &current_bytes) {
+        if let Ok(mut coord) = state.scan_coord.lock() {
+            coord.scanning.remove(&project_id);
+            coord.buffered.remove(&project_id);
+        }
+        if let Ok(mut baselines) = state.session_baselines.lock() {
+            baselines.remove_many(&removed_file_ids);
+        }
+
+        let _ = app.emit("inbox-updated", ());
+        sync_dock_badge(&app);
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("Could not remove project: {err}"))?
+}
+
+#[tauri::command]
+async fn open_indexed_file(app: AppHandle, file_id: i64) -> Result<IndexedOpenResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer in the inbox. Refresh the list.".to_string())?
+        };
+
+        // Single-read open with containment enforced before registry mutation.
+        let opened = {
+            let mut registry = state
+                .registry
+                .lock()
+                .map_err(|_| "Internal state lock failed. Restart the app.".to_string())?;
+            registry
+                .open_file_with_root_and_bytes(&target.canonical_path, &target.project_root)
+                .map_err(|err| format!("Could not open file: {err}"))?
+        };
+
+        let previous = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_snapshot(file_id)
+                .map_err(|err| format!("Could not read previous snapshot: {err}"))?
+        };
+
+        let current_bytes = opened.raw_bytes;
+        let diff = match (&previous, &current_bytes) {
             (Some(old_bytes), Some(new_bytes)) if old_bytes != new_bytes => {
                 compute_diff(old_bytes, new_bytes).filter(|d| d.hunk_count > 0)
             }
             _ => None,
         };
-        let baseline = if computed.is_some() {
+        let baseline_to_store = if diff.is_some() {
             previous
         } else {
             current_bytes.clone()
         };
-        db.mark_read_with_snapshot(file_id, current_bytes.as_deref())
-            .map_err(|err| format!("Could not mark file read: {err}"))?;
-        if let Some(bytes) = &current_bytes {
-            let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(bytes));
+
+        {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.mark_read_with_snapshot(file_id, current_bytes.as_deref())
+                .map_err(|err| format!("Could not mark file read: {err}"))?;
+            if current_bytes.is_none() {
+                let _ = db.clear_snapshot(file_id);
+            }
+            if let Some(bytes) = &current_bytes {
+                let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(bytes));
+            }
+            let _ = db.set_raw_setting("last_indexed_file_id", &file_id.to_string());
         }
-        (computed, baseline)
-    };
 
-    if let Ok(mut baselines) = state.session_baselines.lock() {
-        if let Some(bytes) = baseline_to_store {
-            baselines.insert(file_id, bytes);
-        } else {
-            baselines.remove(&file_id);
+        if let Ok(mut baselines) = state.session_baselines.lock() {
+            if let Some(bytes) = baseline_to_store {
+                baselines.insert(file_id, bytes);
+            } else {
+                baselines.remove(file_id);
+            }
         }
-    }
 
-    if let Ok(db) = state.db.lock() {
-        let _ = db.set_raw_setting("last_indexed_file_id", &file_id.to_string());
-    }
+        if let Ok(mut active_idx) = state.active_indexed_file.lock() {
+            *active_idx = Some(file_id);
+        }
+        activate_single_watch(
+            &app,
+            FileId(opened.document.file_id),
+            &opened.canonical_path,
+        )?;
+        let _ = app.emit("inbox-updated", ());
+        sync_dock_badge(&app);
 
-    if let Ok(mut active_idx) = state.active_indexed_file.lock() {
-        *active_idx = Some(file_id);
-    }
-    activate_single_watch(&app, FileId(doc.file_id), &canonical_path)?;
-    let _ = app.emit("inbox-updated", ());
-    sync_dock_badge(&app);
-
-    Ok(IndexedOpenResult {
-        indexed_file_id: file_id,
-        document: doc,
-        diff,
+        Ok(IndexedOpenResult {
+            indexed_file_id: file_id,
+            document: opened.document,
+            diff,
+        })
     })
+    .await
+    .map_err(|err| format!("Could not open file: {err}"))?
 }
 
 #[tauri::command]
-async fn get_indexed_diff(
-    state: State<'_, AppState>,
-    file_id: i64,
-) -> Result<Option<DocumentDiff>, String> {
-    let target = {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-        db.get_file_target(file_id)
-            .map_err(|err| format!("Could not look up file: {err}"))?
-    };
-    let Some(target) = target else {
-        return Ok(None);
-    };
-    let Some(current_bytes) = read_file_for_diff(&target.canonical_path) else {
-        return Ok(None);
-    };
-    let baseline = state
-        .session_baselines
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&file_id).cloned())
-        .or_else(|| {
-            state
+async fn get_indexed_diff(app: AppHandle, file_id: i64) -> Result<Option<DocumentDiff>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
                 .db
                 .lock()
-                .ok()
-                .and_then(|db| db.get_snapshot(file_id).ok().flatten())
-        });
-    let Some(old_bytes) = baseline else {
-        return Ok(None);
-    };
-    if old_bytes == current_bytes {
-        return Ok(None);
-    }
-    Ok(compute_diff(&old_bytes, &current_bytes).filter(|d| d.hunk_count > 0))
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+        };
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let Some(current_bytes) =
+            read_contained_bytes_for_diff(&target.canonical_path, &target.project_root)
+        else {
+            return Ok(None);
+        };
+        let baseline = state
+            .session_baselines
+            .lock()
+            .ok()
+            .and_then(|map| map.get(file_id))
+            .or_else(|| {
+                state
+                    .db
+                    .lock()
+                    .ok()
+                    .and_then(|db| db.get_snapshot(file_id).ok().flatten())
+            });
+        let Some(old_bytes) = baseline else {
+            return Ok(None);
+        };
+        if old_bytes == current_bytes {
+            return Ok(None);
+        }
+        Ok(compute_diff(&old_bytes, &current_bytes).filter(|d| d.hunk_count > 0))
+    })
+    .await
+    .map_err(|err| format!("Could not compute diff: {err}"))?
 }
 
 #[tauri::command]
 async fn reload_indexed_document(
-    state: State<'_, AppState>,
+    app: AppHandle,
     file_id: u64,
     indexed_file_id: i64,
 ) -> Result<IndexedReloadResult, String> {
-    let reload = {
-        let mut registry = state
-            .registry
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = state
+            .db
             .lock()
-            .map_err(|_| "Internal state lock failed. Restart the app.".to_string())?;
-        registry
-            .reload_if_changed(FileId(file_id))
-            .map_err(|err| format!("Could not reload file: {err}"))?
-    };
+            .ok()
+            .and_then(|db| db.get_file_target(indexed_file_id).ok().flatten())
+            .ok_or_else(|| "File is no longer in the inbox. Refresh the list.".to_string())?;
 
-    match reload {
-        ReloadResult::Unchanged => Ok(IndexedReloadResult {
-            status: "unchanged",
-            document: None,
-            diff: None,
-        }),
-        ReloadResult::Missing => Ok(IndexedReloadResult {
-            status: "missing",
-            document: None,
-            diff: None,
-        }),
-        ReloadResult::Updated { document } => {
-            let target = state
-                .db
+        // Ensure the session FileId matches the indexed file row and stays inside project_root.
+        let (reload, raw_bytes) = {
+            let mut registry = state
+                .registry
                 .lock()
-                .ok()
-                .and_then(|db| db.get_file_target(indexed_file_id).ok().flatten());
-            let baseline = state
-                .session_baselines
-                .lock()
-                .ok()
-                .and_then(|map| map.get(&indexed_file_id).cloned());
-            let diff = match (target, baseline) {
-                (Some(t), Some(old_bytes)) => {
-                    read_file_for_diff(&t.canonical_path).and_then(|new_bytes| {
-                        if old_bytes != new_bytes {
-                            compute_diff(&old_bytes, &new_bytes).filter(|d| d.hunk_count > 0)
-                        } else {
-                            None
-                        }
-                    })
-                }
-                _ => None,
-            };
-            Ok(IndexedReloadResult {
-                status: "updated",
-                document: Some(document),
-                diff,
-            })
+                .map_err(|_| "Internal state lock failed. Restart the app.".to_string())?;
+            let registered_path = registry
+                .canonical_path(FileId(file_id))
+                .map(Path::to_path_buf)
+                .ok_or_else(|| "File is no longer registered. Reopen it.".to_string())?;
+            if registered_path != target.canonical_path {
+                return Err("File reference mismatch. Reopen the file.".to_string());
+            }
+            registry
+                .reload_if_changed_with_bytes(FileId(file_id), Some(&target.project_root))
+                .map_err(|err| format!("Could not reload file: {err}"))?
+        };
+
+        match reload {
+            ReloadResult::Unchanged => Ok(IndexedReloadResult {
+                status: "unchanged",
+                document: None,
+                diff: None,
+            }),
+            ReloadResult::Missing => Ok(IndexedReloadResult {
+                status: "missing",
+                document: None,
+                diff: None,
+            }),
+            ReloadResult::Updated { document } => {
+                let baseline = state
+                    .session_baselines
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(indexed_file_id));
+                let diff = match (baseline, raw_bytes) {
+                    (Some(old_bytes), Some(new_bytes)) if old_bytes != new_bytes => {
+                        compute_diff(&old_bytes, &new_bytes).filter(|d| d.hunk_count > 0)
+                    }
+                    _ => None,
+                };
+                Ok(IndexedReloadResult {
+                    status: "updated",
+                    document: Some(document),
+                    diff,
+                })
+            }
         }
-    }
+    })
+    .await
+    .map_err(|err| format!("Could not reload file: {err}"))?
 }
 
 #[tauri::command]
-fn mark_read(app: AppHandle, state: State<'_, AppState>, file_id: i64) -> Result<(), String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    db.mark_read(file_id)
-        .map_err(|err| format!("Could not mark file read: {err}"))?;
-    drop(db);
-    let _ = app.emit("inbox-updated", ());
-    sync_dock_badge(&app);
-    Ok(())
+async fn mark_read(app: AppHandle, file_id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.mark_read(file_id)
+            .map_err(|err| format!("Could not mark file read: {err}"))?;
+        drop(db);
+        let _ = app.emit("inbox-updated", ());
+        sync_dock_badge(&app);
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("Could not mark file read: {err}"))?
 }
 
 #[tauri::command]
-fn mark_unread(app: AppHandle, state: State<'_, AppState>, file_id: i64) -> Result<(), String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    db.mark_unread(file_id)
-        .map_err(|err| format!("Could not mark file unread: {err}"))?;
-    drop(db);
-    let _ = app.emit("inbox-updated", ());
-    sync_dock_badge(&app);
-    Ok(())
+async fn mark_unread(app: AppHandle, file_id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.mark_unread(file_id)
+            .map_err(|err| format!("Could not mark file unread: {err}"))?;
+        drop(db);
+        let _ = app.emit("inbox-updated", ());
+        sync_dock_badge(&app);
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("Could not mark file unread: {err}"))?
 }
 
 #[tauri::command]
-fn mark_all_read(
+async fn mark_all_read(app: AppHandle, project_id: Option<i64>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.mark_all_read(project_id)
+            .map_err(|err| format!("Could not mark all read: {err}"))?;
+        drop(db);
+        let _ = app.emit("inbox-updated", ());
+        sync_dock_badge(&app);
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("Could not mark all read: {err}"))?
+}
+
+#[tauri::command]
+async fn get_last_file_meta(app: AppHandle) -> Result<Option<LastFileMeta>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        let Some(raw_id) = db
+            .get_raw_setting("last_indexed_file_id")
+            .map_err(|err| format!("Could not read last file setting: {err}"))?
+        else {
+            return Ok(None);
+        };
+        let Ok(file_id) = raw_id.parse::<i64>() else {
+            return Ok(None);
+        };
+        let Some(target) = db
+            .get_file_target(file_id)
+            .map_err(|err| format!("Could not look up last file: {err}"))?
+        else {
+            return Ok(None);
+        };
+        let project_name = db
+            .get_project(target.project_id)
+            .ok()
+            .flatten()
+            .map(|p| p.name)
+            .unwrap_or_default();
+        drop(db);
+
+        if open_contained_regular_file(&target.canonical_path, Some(&target.project_root), true)
+            .is_err()
+        {
+            return Ok(None);
+        }
+
+        Ok(Some(LastFileMeta {
+            file_id,
+            project_name,
+            rel_path: target.rel_path,
+        }))
+    })
+    .await
+    .map_err(|err| format!("Could not look up last file: {err}"))?
+}
+
+#[tauri::command]
+async fn search_files(app: AppHandle, query: String) -> Result<Vec<SearchHit>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.search_files(&query, 40)
+            .map_err(|err| format!("Search failed: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Search failed: {err}"))?
+}
+
+#[tauri::command]
+async fn list_comments(app: AppHandle, file_id: i64) -> Result<Vec<CommentRow>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.list_comments(file_id)
+            .map_err(|err| format!("Could not load comments: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Could not load comments: {err}"))?
+}
+
+#[tauri::command]
+async fn add_comment(
     app: AppHandle,
-    state: State<'_, AppState>,
-    project_id: Option<i64>,
-) -> Result<(), String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    db.mark_all_read(project_id)
-        .map_err(|err| format!("Could not mark all read: {err}"))?;
-    drop(db);
-    let _ = app.emit("inbox-updated", ());
-    sync_dock_badge(&app);
-    Ok(())
-}
-
-#[tauri::command]
-fn get_last_file_meta(state: State<'_, AppState>) -> Result<Option<LastFileMeta>, String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    let Some(raw_id) = db
-        .get_raw_setting("last_indexed_file_id")
-        .map_err(|err| format!("Could not read last file setting: {err}"))?
-    else {
-        return Ok(None);
-    };
-    let Ok(file_id) = raw_id.parse::<i64>() else {
-        return Ok(None);
-    };
-    let Some(target) = db
-        .get_file_target(file_id)
-        .map_err(|err| format!("Could not look up last file: {err}"))?
-    else {
-        return Ok(None);
-    };
-    if !target.canonical_path.is_file() {
-        return Ok(None);
-    }
-    let project_name = db
-        .get_project(target.project_id)
-        .ok()
-        .flatten()
-        .map(|p| p.name)
-        .unwrap_or_default();
-    Ok(Some(LastFileMeta {
-        file_id,
-        project_name,
-        rel_path: target.rel_path,
-    }))
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LastFileMeta {
-    file_id: i64,
-    project_name: String,
-    rel_path: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CopiedFeedback {
-    count: usize,
-    text: String,
-}
-
-#[tauri::command]
-fn search_files(state: State<'_, AppState>, query: String) -> Result<Vec<SearchHit>, String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    db.search_files(&query, 40)
-        .map_err(|err| format!("Search failed: {err}"))
-}
-
-#[tauri::command]
-fn list_comments(state: State<'_, AppState>, file_id: i64) -> Result<Vec<CommentRow>, String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    db.list_comments(file_id)
-        .map_err(|err| format!("Could not load comments: {err}"))
-}
-
-#[tauri::command]
-fn add_comment(
-    state: State<'_, AppState>,
     file_id: i64,
     quote: String,
     heading: Option<String>,
@@ -539,115 +685,140 @@ fn add_comment(
     if body.trim().is_empty() {
         return Err("Enter a comment before saving.".to_string());
     }
+    if quote.len() > MAX_COMMENT_TEXT_BYTES {
+        return Err("Selected quote is too long (max 16 KB). Select fewer lines.".to_string());
+    }
+    if body.len() > MAX_COMMENT_TEXT_BYTES {
+        return Err("Comment is too long (max 16 KB). Shorten it and try again.".to_string());
+    }
 
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-
-    let (resolved_start, resolved_end, resolved_heading) =
-        if let (Some(s), Some(e)) = (line_start, line_end) {
-            let h = heading.or_else(|| {
-                db.get_file_target(file_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|t| read_file_for_diff(&t.canonical_path))
-                    .and_then(|bytes| {
-                        find_quote_anchor(&String::from_utf8_lossy(&bytes), &quote)
-                            .and_then(|a| a.heading)
-                    })
-            });
-            (Some(s), Some(e), h)
-        } else {
-            let anchor = db
-                .get_file_target(file_id)
-                .ok()
-                .flatten()
-                .and_then(|t| read_file_for_diff(&t.canonical_path))
-                .and_then(|bytes| find_quote_anchor(&String::from_utf8_lossy(&bytes), &quote));
-            match anchor {
-                Some(a) => (Some(a.line_start), Some(a.line_end), a.heading.or(heading)),
-                None => (line_start, line_end, heading),
-            }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
         };
 
-    db.add_comment(
-        file_id,
-        &quote,
-        resolved_heading.as_deref(),
-        resolved_start,
-        resolved_end,
-        &body,
-    )
-    .map_err(|err| format!("Could not save comment: {err}"))
-}
+        // Read contained file and search anchor outside db.lock().
+        let anchor = if heading.is_none() || line_start.is_none() || line_end.is_none() {
+            target
+                .and_then(|t| read_contained_bytes_for_diff(&t.canonical_path, &t.project_root))
+                .and_then(|bytes| find_quote_anchor(&String::from_utf8_lossy(&bytes), &quote))
+        } else {
+            None
+        };
 
-#[tauri::command]
-fn set_comment_status(
-    state: State<'_, AppState>,
-    comment_id: i64,
-    status: String,
-) -> Result<(), String> {
-    let parsed = CommentStatus::parse(&status);
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    db.set_comment_status(comment_id, parsed)
-        .map_err(|err| format!("Could not update comment: {err}"))
-}
+        let (resolved_start, resolved_end, resolved_heading) =
+            if let (Some(s), Some(e)) = (line_start, line_end) {
+                (
+                    Some(s),
+                    Some(e),
+                    heading.or_else(|| anchor.and_then(|a| a.heading)),
+                )
+            } else {
+                match anchor {
+                    Some(a) => (Some(a.line_start), Some(a.line_end), a.heading.or(heading)),
+                    None => (line_start, line_end, heading),
+                }
+            };
 
-#[tauri::command]
-fn delete_comment(state: State<'_, AppState>, comment_id: i64) -> Result<(), String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    db.delete_comment(comment_id)
-        .map_err(|err| format!("Could not delete comment: {err}"))
-}
-
-#[tauri::command]
-fn copy_comments_for_agent(
-    state: State<'_, AppState>,
-    file_id: i64,
-) -> Result<CopiedFeedback, String> {
-    let (file_path, comments) = {
         let db = state
             .db
             .lock()
             .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-        let target = db
-            .get_file_target(file_id)
-            .map_err(|err| format!("Could not look up file: {err}"))?
-            .ok_or_else(|| "File is no longer indexed. Reopen it first.".to_string())?;
-        let comments = db
-            .list_comments(file_id)
-            .map_err(|err| format!("Could not load comments: {err}"))?;
-        (
-            target.canonical_path.to_string_lossy().into_owned(),
-            comments,
+        db.add_comment(
+            file_id,
+            &quote,
+            resolved_heading.as_deref(),
+            resolved_start,
+            resolved_end,
+            &body,
         )
-    };
-
-    let active_count = comments
-        .iter()
-        .filter(|c| c.status != CommentStatus::Resolved)
-        .count();
-    let text = format_comments_for_agent(&file_path, &comments)
-        .ok_or_else(|| "No open comments to copy. Add a comment first.".to_string())?;
-
-    copy_to_clipboard(&text)?;
-    Ok(CopiedFeedback {
-        count: active_count,
-        text,
+        .map_err(|err| format!("Could not save comment: {err}"))
     })
+    .await
+    .map_err(|err| format!("Could not save comment: {err}"))?
+}
+
+#[tauri::command]
+async fn set_comment_status(app: AppHandle, comment_id: i64, status: String) -> Result<(), String> {
+    let parsed = CommentStatus::parse_strict(&status)
+        .ok_or_else(|| "Invalid comment status. Use open, outdated, or resolved.".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.set_comment_status(comment_id, parsed)
+            .map_err(|err| format!("Could not update comment: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Could not update comment: {err}"))?
+}
+
+#[tauri::command]
+async fn delete_comment(app: AppHandle, comment_id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.delete_comment(comment_id)
+            .map_err(|err| format!("Could not delete comment: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Could not delete comment: {err}"))?
+}
+
+#[tauri::command]
+async fn copy_comments_for_agent(app: AppHandle, file_id: i64) -> Result<CopiedFeedback, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (file_path, comments) = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            let target = db
+                .get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer indexed. Reopen it first.".to_string())?;
+            let comments = db
+                .list_comments(file_id)
+                .map_err(|err| format!("Could not load comments: {err}"))?;
+            (
+                target.canonical_path.to_string_lossy().into_owned(),
+                comments,
+            )
+        };
+
+        let active_count = comments
+            .iter()
+            .filter(|c| c.status != CommentStatus::Resolved)
+            .count();
+        let text = format_comments_for_agent(&file_path, &comments)
+            .ok_or_else(|| "No open comments to copy. Add a comment first.".to_string())?;
+
+        copy_to_clipboard(&text)?;
+        Ok(CopiedFeedback {
+            count: active_count,
+            text,
+        })
+    })
+    .await
+    .map_err(|err| format!("Clipboard copy failed: {err}"))?
 }
 
 fn copy_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let mut child = Command::new("pbcopy")
+        let mut child = Command::new("/usr/bin/pbcopy")
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|err| format!("Could not start pbcopy: {err}"))?;
@@ -672,124 +843,155 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    db.get_settings()
-        .map_err(|err| format!("Could not load settings: {err}"))
-}
-
-#[tauri::command]
-fn update_settings(
-    state: State<'_, AppState>,
-    settings: AppSettings,
-) -> Result<AppSettings, String> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-    db.update_settings(&settings)
-        .map_err(|err| format!("Could not save settings: {err}"))
-}
-
-#[tauri::command]
-fn open_in_editor(
-    state: State<'_, AppState>,
-    indexed_file_id: Option<i64>,
-    session_file_id: Option<u64>,
-) -> Result<(), String> {
-    let path = if let Some(db_id) = indexed_file_id {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
-        db.get_file_target(db_id)
-            .map_err(|err| format!("Could not look up file: {err}"))?
-            .map(|t| t.canonical_path)
-            .ok_or_else(|| "File is no longer registered. Reopen it first.".to_string())?
-    } else if let Some(fid) = session_file_id {
-        let registry = state
-            .registry
-            .lock()
-            .map_err(|_| "Internal state lock failed. Restart the app.".to_string())?;
-        registry
-            .canonical_path(FileId(fid))
-            .map(Path::to_path_buf)
-            .ok_or_else(|| "File is no longer registered. Reopen it first.".to_string())?
-    } else {
-        return Err("Select a file first, then press e to open it in your editor.".to_string());
-    };
-
-    let editor = {
+async fn get_settings(app: AppHandle) -> Result<AppSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
         let db = state
             .db
             .lock()
             .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
         db.get_settings()
-            .map(|s| s.editor_command)
-            .unwrap_or_else(|_| "default".to_string())
-    };
-
-    let status = match editor.as_str() {
-        "code" => Command::new("code").arg("--").arg(&path).spawn(),
-        "cursor" => Command::new("cursor").arg("--").arg(&path).spawn(),
-        "zed" => Command::new("zed").arg("--").arg(&path).spawn(),
-        "subl" => Command::new("subl").arg("--").arg(&path).spawn(),
-        _ => Command::new("open").arg("-t").arg(&path).spawn(),
-    };
-
-    status.map(|_| ()).map_err(|err| {
-        format!("Could not launch editor ({editor}): {err}. Try another editor in the toolbar.")
+            .map_err(|err| format!("Could not load settings: {err}"))
     })
+    .await
+    .map_err(|err| format!("Could not load settings: {err}"))?
 }
 
 #[tauri::command]
-async fn get_document(
+async fn update_settings(app: AppHandle, settings: AppSettings) -> Result<AppSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        db.update_settings(&settings)
+            .map_err(|err| format!("Could not save settings: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Could not save settings: {err}"))?
+}
+
+#[tauri::command]
+async fn open_in_editor(
     app: AppHandle,
-    state: State<'_, AppState>,
-    file_id: u64,
-) -> Result<RenderedDocument, String> {
-    let target_id = FileId(file_id);
-    let (doc, canonical_path) = {
+    indexed_file_id: Option<i64>,
+    session_file_id: Option<u64>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (raw_path, allowed_root) = if let Some(db_id) = indexed_file_id {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            let target = db
+                .get_file_target(db_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer registered. Reopen it first.".to_string())?;
+            (target.canonical_path, Some(target.project_root))
+        } else if let Some(fid) = session_file_id {
+            let registry = state
+                .registry
+                .lock()
+                .map_err(|_| "Internal state lock failed. Restart the app.".to_string())?;
+            let path = registry
+                .canonical_path(FileId(fid))
+                .map(Path::to_path_buf)
+                .ok_or_else(|| "File is no longer registered. Reopen it first.".to_string())?;
+            (path, None)
+        } else {
+            return Err("Select a file first, then press e to open it in your editor.".to_string());
+        };
+
+        // Re-canonicalize and verify target is still a contained Markdown file before launching.
+        let (path, _file, _meta) =
+            open_contained_regular_file(&raw_path, allowed_root.as_deref(), true)
+                .map_err(|err| format!("Cannot open file in editor: {err}"))?;
+
+        let editor = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_settings()
+                .map(|s| s.editor_command)
+                .unwrap_or_else(|_| "default".to_string())
+        };
+
+        let status = match editor.as_str() {
+            "code" => Command::new("code").arg("--").arg(&path).spawn(),
+            "cursor" => Command::new("cursor").arg("--").arg(&path).spawn(),
+            "zed" => Command::new("zed").arg("--").arg(&path).spawn(),
+            "subl" => Command::new("subl").arg("--").arg(&path).spawn(),
+            _ => {
+                #[cfg(target_os = "macos")]
+                {
+                    Command::new("/usr/bin/open").arg("-t").arg(&path).spawn()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Command::new("open").arg("-t").arg(&path).spawn()
+                }
+            }
+        };
+
+        status.map(|_| ()).map_err(|err| {
+            format!("Could not launch editor ({editor}): {err}. Try another editor in Settings.")
+        })
+    })
+    .await
+    .map_err(|err| format!("Could not launch editor: {err}"))?
+}
+
+#[tauri::command]
+async fn get_document(app: AppHandle, file_id: u64) -> Result<RenderedDocument, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target_id = FileId(file_id);
+        let (doc, canonical_path) = {
+            let mut registry = state
+                .registry
+                .lock()
+                .map_err(|_| "Internal state lock failed. Restart the app.".to_string())?;
+            let doc = registry
+                .render_registered(target_id)
+                .map_err(|err| format!("Could not open file: {err}"))?;
+            let canonical = registry
+                .canonical_path(target_id)
+                .map(Path::to_path_buf)
+                .ok_or_else(|| "File is no longer registered. Reopen the file.".to_string())?;
+            (doc, canonical)
+        };
+
+        if let Ok(mut active_idx) = state.active_indexed_file.lock() {
+            *active_idx = None;
+        }
+        activate_single_watch(&app, target_id, &canonical_path)?;
+        Ok(doc)
+    })
+    .await
+    .map_err(|err| format!("Could not open file: {err}"))?
+}
+
+#[tauri::command]
+async fn reload_document(app: AppHandle, file_id: u64) -> Result<ReloadResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
         let mut registry = state
             .registry
             .lock()
             .map_err(|_| "Internal state lock failed. Restart the app.".to_string())?;
-        let doc = registry
-            .render_registered(target_id)
-            .map_err(|err| format!("Could not open file: {err}"))?;
-        let canonical = registry
-            .canonical_path(target_id)
-            .map(Path::to_path_buf)
-            .ok_or_else(|| "File is no longer registered. Reopen the file.".to_string())?;
-        (doc, canonical)
-    };
-
-    if let Ok(mut active_idx) = state.active_indexed_file.lock() {
-        *active_idx = None;
-    }
-    activate_single_watch(&app, target_id, &canonical_path)?;
-    Ok(doc)
+        registry
+            .reload_if_changed(FileId(file_id))
+            .map_err(|err| format!("Could not reload file: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Could not reload file: {err}"))?
 }
 
 #[tauri::command]
-async fn reload_document(state: State<'_, AppState>, file_id: u64) -> Result<ReloadResult, String> {
-    let mut registry = state
-        .registry
-        .lock()
-        .map_err(|_| "Internal state lock failed. Restart the app.".to_string())?;
-    registry
-        .reload_if_changed(FileId(file_id))
-        .map_err(|err| format!("Could not reload file: {err}"))
-}
-
-#[tauri::command]
-async fn pick_and_open_markdown(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Option<RenderedDocument>, String> {
+async fn pick_and_open_markdown(app: AppHandle) -> Result<Option<RenderedDocument>, String> {
     let (tx, rx) = mpsc::channel();
     app.dialog()
         .file()
@@ -811,34 +1013,37 @@ async fn pick_and_open_markdown(
         format!("Selected item is not a local file path: {err}. Pick a local Markdown file.")
     })?;
 
-    let (doc, canonical_path) = {
-        let mut registry = state
-            .registry
-            .lock()
-            .map_err(|_| "Internal state lock failed. Restart the app.".to_string())?;
-        let doc = registry
-            .open_file(&path)
-            .map_err(|err| format!("Could not open file: {err}"))?;
-        let canonical = registry
-            .canonical_path(FileId(doc.file_id))
-            .map(Path::to_path_buf)
-            .ok_or_else(|| "File registration failed. Try again.".to_string())?;
-        (doc, canonical)
-    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (doc, canonical_path) = {
+            let mut registry = state
+                .registry
+                .lock()
+                .map_err(|_| "Internal state lock failed. Restart the app.".to_string())?;
+            let doc = registry
+                .open_file(&path)
+                .map_err(|err| format!("Could not open file: {err}"))?;
+            let canonical = registry
+                .canonical_path(FileId(doc.file_id))
+                .map(Path::to_path_buf)
+                .ok_or_else(|| "File registration failed. Try again.".to_string())?;
+            (doc, canonical)
+        };
 
-    if let Ok(mut active_idx) = state.active_indexed_file.lock() {
-        *active_idx = None;
-    }
-    activate_single_watch(&app, FileId(doc.file_id), &canonical_path)?;
-    Ok(Some(doc))
+        if let Ok(mut active_idx) = state.active_indexed_file.lock() {
+            *active_idx = None;
+        }
+        activate_single_watch(&app, FileId(doc.file_id), &canonical_path)?;
+        Ok(Some(doc))
+    })
+    .await
+    .map_err(|err| format!("Could not open file: {err}"))?
 }
 
 #[cfg(debug_assertions)]
 #[tauri::command]
-fn open_security_fixture(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<RenderedDocument, String> {
+fn open_security_fixture(app: AppHandle) -> Result<RenderedDocument, String> {
+    let state = app.state::<AppState>();
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("fixtures")
@@ -867,10 +1072,7 @@ fn open_security_fixture(
 
 #[cfg(not(debug_assertions))]
 #[tauri::command]
-fn open_security_fixture(
-    _app: AppHandle,
-    _state: State<'_, AppState>,
-) -> Result<RenderedDocument, String> {
+fn open_security_fixture(_app: AppHandle) -> Result<RenderedDocument, String> {
     Err(
         "Fixture shortcut is available only in development builds. Use Open file instead."
             .to_string(),
@@ -878,12 +1080,9 @@ fn open_security_fixture(
 }
 
 #[tauri::command]
-async fn read_local_image(
-    state: State<'_, AppState>,
-    file_id: u64,
-    image_id: usize,
-) -> Result<String, String> {
+async fn read_local_image(app: AppHandle, file_id: u64, image_id: usize) -> Result<String, String> {
     let target = {
+        let state = app.state::<AppState>();
         let registry = state
             .registry
             .lock()
@@ -900,26 +1099,22 @@ async fn read_local_image(
 }
 
 #[tauri::command]
+fn prepare_external_link(url: String) -> Result<ExternalUrlInfo, String> {
+    validate_external_url_info(&url).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let validated = validate_external_url(&url).map_err(|err| err.to_string())?;
     tauri_plugin_opener::open_url(&validated, None::<&str>)
         .map_err(|err| format!("Could not open link in default browser: {err}."))
 }
 
-fn read_file_for_diff(path: &Path) -> Option<Vec<u8>> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_RENDER_BYTES as u64 {
-        return None;
-    }
-    let file = File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take((MAX_RENDER_BYTES as u64) + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > MAX_RENDER_BYTES {
-        return None;
-    }
-    Some(bytes)
+fn read_contained_bytes_for_diff(path: &Path, project_root: &Path) -> Option<Vec<u8>> {
+    read_file_bytes_contained(path, Some(project_root), true, MAX_RENDER_BYTES as u64)
+        .ok()
+        .flatten()
+        .map(|(_, bytes)| bytes)
 }
 
 fn claude_plans_path(app: &AppHandle) -> Option<PathBuf> {
@@ -965,10 +1160,10 @@ fn add_folder_inner(app: &AppHandle, path: &Path) -> Result<ProjectSummary, Stri
 fn spawn_project_scan(app: AppHandle, project_id: i64) {
     {
         let state = app.state::<AppState>();
-        let Ok(mut scanning) = state.scanning_projects.lock() else {
+        let Ok(mut coord) = state.scan_coord.lock() else {
             return;
         };
-        if !scanning.insert(project_id) {
+        if !coord.scanning.insert(project_id) {
             return;
         }
     }
@@ -987,15 +1182,68 @@ fn spawn_project_scan(app: AppHandle, project_id: i64) {
                 let mark_all_read = !project.initial_scan_completed;
                 match collect_scan_entries(&project.root, &existing) {
                     Ok(entries) => {
-                        if let Ok(mut db) = state.db.lock() {
-                            let _ = db.apply_scan_batch(
-                                project_id,
-                                &entries,
-                                mark_all_read,
-                                true,
-                                mark_all_read,
-                            );
-                            let _ = db.backfill_search_for_project(project_id);
+                        let scan_out = state.db.lock().ok().and_then(|mut db| {
+                            let (_stats, _changed_paths) = db
+                                .apply_scan_batch_with_existing(
+                                    project_id,
+                                    &existing,
+                                    &entries,
+                                    mark_all_read,
+                                    true,
+                                    mark_all_read,
+                                )
+                                .ok()?;
+                            let diff_lookup: Vec<(i64, PathBuf, Vec<u8>)> = entries
+                                .iter()
+                                .filter_map(|e| {
+                                    let prev = existing.get(&e.canonical_path)?;
+                                    if !mark_all_read && prev.current_hash != e.current_hash {
+                                        let fid = db
+                                            .find_file_id_by_path(project_id, &e.canonical_path)
+                                            .ok()??;
+                                        let snap = db.get_snapshot(fid).ok()??;
+                                        Some((fid, e.canonical_path.clone(), snap))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            let pending_search =
+                                db.pending_search_docs(project_id).unwrap_or_default();
+                            Some((diff_lookup, pending_search))
+                        });
+
+                        if let Some((diff_lookup, pending_search)) = scan_out {
+                            // Compute diff stats off-lock with containment checks.
+                            let diff_updates: Vec<(i64, usize, usize)> = diff_lookup
+                                .into_iter()
+                                .filter_map(|(fid, path, snap)| {
+                                    let bytes =
+                                        read_contained_bytes_for_diff(&path, &project.root)?;
+                                    let (added, removed) = diff_stats(&snap, &bytes);
+                                    Some((fid, added, removed))
+                                })
+                                .collect();
+
+                            // Read pending search docs off-lock with containment checks.
+                            let search_batch: Vec<(i64, String, String, String)> = pending_search
+                                .into_iter()
+                                .map(|(fid, root, file_name, rel_path, path)| {
+                                    let content = read_contained_bytes_for_diff(&path, &root)
+                                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                        .unwrap_or_default();
+                                    (fid, file_name, rel_path, content)
+                                })
+                                .collect();
+
+                            if (!diff_updates.is_empty() || !search_batch.is_empty())
+                                && let Ok(db) = state.db.lock()
+                            {
+                                for (fid, added, removed) in diff_updates {
+                                    let _ = db.set_file_diff_counts(fid, added, removed);
+                                }
+                                let _ = db.upsert_search_docs_batch(&search_batch);
+                            }
                         }
                     }
                     Err(err) => {
@@ -1008,15 +1256,12 @@ fn spawn_project_scan(app: AppHandle, project_id: i64) {
             }
 
             let buffered = {
-                if let Ok(mut scanning) = state.scanning_projects.lock() {
-                    scanning.remove(&project_id);
+                if let Ok(mut coord) = state.scan_coord.lock() {
+                    coord.scanning.remove(&project_id);
+                    coord.buffered.remove(&project_id).unwrap_or_default()
+                } else {
+                    Vec::new()
                 }
-                state
-                    .buffered_events
-                    .lock()
-                    .ok()
-                    .and_then(|mut map| map.remove(&project_id))
-                    .unwrap_or_default()
             };
 
             // Re-process any events that arrived during the scan so real edits aren't lost.
@@ -1032,18 +1277,17 @@ fn spawn_project_scan(app: AppHandle, project_id: i64) {
 
 fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Path) {
     let state = app.state::<AppState>();
-    let is_scanning = state
-        .scanning_projects
-        .lock()
-        .map(|s| s.contains(&project_id))
-        .unwrap_or(false);
-    if is_scanning {
-        if let Ok(mut buf) = state.buffered_events.lock() {
-            buf.entry(project_id)
-                .or_default()
-                .push(changed_path.to_path_buf());
+    {
+        let Ok(mut coord) = state.scan_coord.lock() else {
+            return;
+        };
+        if coord.scanning.contains(&project_id) {
+            let entry = coord.buffered.entry(project_id).or_default();
+            if entry.len() < 1024 {
+                entry.push(changed_path.to_path_buf());
+            }
+            return;
         }
-        return;
     }
 
     let lookup = state.db.lock().ok().and_then(|db| {
@@ -1052,9 +1296,9 @@ fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Pat
             return None;
         }
         let existing = db
-            .existing_files_map(project_id)
+            .find_existing_file_meta(project_id, changed_path)
             .ok()
-            .and_then(|map| map.get(changed_path).cloned());
+            .flatten();
         Some((project, existing))
     });
 
@@ -1071,20 +1315,28 @@ fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Pat
             });
             if let Some((file_id, true)) = upserted {
                 if !mark_read_if_new
-                    && let Some(new_bytes) = read_file_for_diff(&entry.canonical_path)
-                    && let Ok(db) = state.db.lock()
+                    && let Some(new_bytes) =
+                        read_contained_bytes_for_diff(&entry.canonical_path, &project.root)
                 {
-                    if let Ok(Some(snapshot)) = db.get_snapshot(file_id) {
-                        let (added, removed) = diff_stats(&snapshot, &new_bytes);
-                        let _ = db.set_file_diff_counts(file_id, added, removed);
+                    let new_text = String::from_utf8_lossy(&new_bytes).into_owned();
+                    let snapshot = state
+                        .db
+                        .lock()
+                        .ok()
+                        .and_then(|db| db.get_snapshot(file_id).ok().flatten());
+                    let computed_diff = snapshot.map(|s| diff_stats(&s, &new_bytes));
+                    if let Ok(db) = state.db.lock() {
+                        if let Some((added, removed)) = computed_diff {
+                            let _ = db.set_file_diff_counts(file_id, added, removed);
+                        }
+                        let _ = db.reanchor_comments(file_id, &new_text);
+                        let _ = db.upsert_search_doc(
+                            file_id,
+                            &entry.file_name,
+                            &entry.rel_path,
+                            &new_text,
+                        );
                     }
-                    let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(&new_bytes));
-                    let _ = db.upsert_search_doc(
-                        file_id,
-                        &entry.file_name,
-                        &entry.rel_path,
-                        &String::from_utf8_lossy(&new_bytes),
-                    );
                 }
                 true
             } else {
@@ -1154,17 +1406,20 @@ fn activate_single_watch(
 }
 
 fn sync_dock_badge(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let count = state
+    let count = app
+        .state::<AppState>()
         .db
         .lock()
         .ok()
         .and_then(|db| db.inbox_count().ok())
         .unwrap_or(0);
-    if let Some(window) = app.get_webview_window("main") {
-        let badge = if count > 0 { Some(count) } else { None };
-        let _ = window.set_badge_count(badge);
-    }
+    let badge = if count > 0 { Some(count) } else { None };
+    let app_for_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_for_main.get_webview_window("main") {
+            let _ = window.set_badge_count(badge);
+        }
+    });
 }
 
 fn save_window_size(app: &AppHandle) {
@@ -1206,49 +1461,61 @@ fn restore_window_size(app: &AppHandle) {
 }
 
 fn focus_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
+    let app_for_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_for_main.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    });
 }
 
 fn queue_or_emit_error(app: &AppHandle, message: String) {
     let state = app.state::<AppState>();
     if state.frontend_ready.load(Ordering::SeqCst) {
         let _ = app.emit("open-error", message);
-    } else if let Ok(mut errs) = state.pending_errors.lock() {
+    } else if let Ok(mut errs) = state.pending_errors.lock()
+        && errs.len() < MAX_PENDING_ITEMS
+    {
         errs.push(message);
     }
 }
 
-fn handle_incoming_path(app: &AppHandle, path: &Path) {
-    let state = app.state::<AppState>();
-    let result = {
-        let Ok(mut registry) = state.registry.lock() else {
-            queue_or_emit_error(
-                app,
-                "Internal state lock failed. Restart the app.".to_string(),
-            );
-            return;
-        };
-        registry.register_path(path)
-    };
+fn handle_incoming_path_async(app: AppHandle, path: PathBuf) {
+    thread::Builder::new()
+        .name("incoming-file-open".to_string())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            let result = {
+                let Ok(mut registry) = state.registry.lock() else {
+                    queue_or_emit_error(
+                        &app,
+                        "Internal state lock failed. Restart the app.".to_string(),
+                    );
+                    return;
+                };
+                registry.register_path(&path)
+            };
 
-    match result {
-        Ok(file_id) => {
-            if state.frontend_ready.load(Ordering::SeqCst) {
-                let _ = app.emit("file-opened", FileEventPayload { file_id: file_id.0 });
-            } else if let Ok(mut pending) = state.pending_opens.lock() {
-                pending.push(file_id.0);
+            match result {
+                Ok(file_id) => {
+                    if state.frontend_ready.load(Ordering::SeqCst) {
+                        let _ = app.emit("file-opened", FileEventPayload { file_id: file_id.0 });
+                    } else if let Ok(mut pending) = state.pending_opens.lock()
+                        && pending.len() < MAX_PENDING_ITEMS
+                    {
+                        pending.push(file_id.0);
+                    }
+                    focus_main_window(&app);
+                }
+                Err(err) => {
+                    queue_or_emit_error(&app, format!("Could not open file: {err}"));
+                    focus_main_window(&app);
+                }
             }
-            focus_main_window(app);
-        }
-        Err(err) => {
-            queue_or_emit_error(app, format!("Could not open file: {err}"));
-            focus_main_window(app);
-        }
-    }
+        })
+        .ok();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1262,10 +1529,20 @@ pub fn run() {
             let db = Database::open(&db_path)?;
             let projects = db.list_project_records().unwrap_or_default();
 
-            let app_handle = app.handle().clone();
+            let (event_tx, event_rx) = mpsc::channel::<ProjectFsEvent>();
+            let app_for_worker = app.handle().clone();
+            thread::Builder::new()
+                .name("project-event-worker".to_string())
+                .spawn(move || {
+                    while let Ok(event) = event_rx.recv() {
+                        process_project_fs_event(&app_for_worker, event.project_id, &event.path);
+                    }
+                })
+                .ok();
+
             let mut project_watcher =
                 ProjectWatcher::new(DEFAULT_DEBOUNCE, move |event: ProjectFsEvent| {
-                    process_project_fs_event(&app_handle, event.project_id, &event.path);
+                    let _ = event_tx.send(event);
                 })
                 .ok();
 
@@ -1278,6 +1555,8 @@ pub fn run() {
             }
 
             app.manage(AppState {
+                single_watcher: Mutex::new(None),
+                project_watcher: Mutex::new(project_watcher),
                 db: Arc::new(Mutex::new(db)),
                 registry: Mutex::new(FileRegistry::new()),
                 pending_opens: Mutex::new(Vec::new()),
@@ -1285,11 +1564,8 @@ pub fn run() {
                 frontend_ready: AtomicBool::new(false),
                 active_session_file: Mutex::new(None),
                 active_indexed_file: Mutex::new(None),
-                single_watcher: Mutex::new(None),
-                project_watcher: Mutex::new(project_watcher),
-                scanning_projects: Mutex::new(HashSet::new()),
-                buffered_events: Mutex::new(HashMap::new()),
-                session_baselines: Mutex::new(HashMap::new()),
+                scan_coord: Mutex::new(ScanCoord::default()),
+                session_baselines: Mutex::new(BaselineCache::default()),
             });
 
             restore_window_size(app.handle());
@@ -1319,10 +1595,8 @@ pub fn run() {
                     }
                     DragDropEvent::Drop { paths, .. } => {
                         let _ = app.emit("drag-state", false);
-                        if let Some(md_path) =
-                            paths.iter().find(|p| p.is_file() && is_markdown_path(p))
-                        {
-                            handle_incoming_path(app, md_path);
+                        if let Some(md_path) = paths.iter().find(|p| is_markdown_path(p)) {
+                            handle_incoming_path_async(app.clone(), md_path.clone());
                         } else if !paths.is_empty() {
                             queue_or_emit_error(
                                 app,
@@ -1341,6 +1615,7 @@ pub fn run() {
             has_claude_plans_folder,
             take_pending_opens,
             list_inbox,
+            list_all_files,
             list_projects,
             list_project_files,
             add_project_folder,
@@ -1368,6 +1643,7 @@ pub fn run() {
             pick_and_open_markdown,
             open_security_fixture,
             read_local_image,
+            prepare_external_link,
             open_external_url,
         ])
         .build(tauri::generate_context!())
@@ -1381,7 +1657,7 @@ pub fn run() {
         if let tauri::RunEvent::Opened { urls } = event {
             for url in urls {
                 match url.to_file_path() {
-                    Ok(path) => handle_incoming_path(app_handle, &path),
+                    Ok(path) => handle_incoming_path_async(app_handle.clone(), path),
                     Err(()) => queue_or_emit_error(
                         app_handle,
                         "Could not open URL as a local file. Pass a local Markdown file."

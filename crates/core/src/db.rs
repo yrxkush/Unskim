@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
 use crate::comments::{CommentRow, CommentStatus, find_quote_anchor};
+use crate::registry::read_file_bytes_contained;
 use crate::render::MAX_RENDER_BYTES;
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 pub const DEFAULT_SIDEBAR_WIDTH: u32 = 260;
 pub const MIN_SIDEBAR_WIDTH: u32 = 200;
@@ -94,6 +95,8 @@ pub struct ExistingFileMeta {
     pub current_hash: String,
     pub missing: bool,
 }
+
+pub type PendingSearchDoc = (i64, PathBuf, String, String, PathBuf);
 
 #[derive(Debug, Clone)]
 pub struct ScannedEntry {
@@ -240,14 +243,13 @@ impl Database {
                     ON comments(file_id, status, id);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
-                    file_id UNINDEXED,
                     file_name,
                     rel_path,
                     content,
                     tokenize = 'unicode61'
                 );
 
-                PRAGMA user_version = 4;",
+                PRAGMA user_version = 5;",
             )?;
             tx.commit()?;
         } else if version < SCHEMA_VERSION {
@@ -291,6 +293,18 @@ impl Database {
                         tokenize = 'unicode61'
                     );
                     PRAGMA user_version = 4;",
+                )?;
+            }
+            if version < 5 {
+                tx.execute_batch(
+                    "DROP TABLE IF EXISTS search_index;
+                    CREATE VIRTUAL TABLE search_index USING fts5(
+                        file_name,
+                        rel_path,
+                        content,
+                        tokenize = 'unicode61'
+                    );
+                    PRAGMA user_version = 5;",
                 )?;
             }
             tx.commit()?;
@@ -414,9 +428,9 @@ impl Database {
                     name: row.get(1)?,
                     initial_scan_completed: row.get::<_, i64>(2)? != 0,
                     muted: row.get::<_, i64>(3)? != 0,
-                    unread_count: row.get::<_, i64>(4)? as usize,
-                    changed_count: row.get::<_, i64>(5)? as usize,
-                    total_count: row.get::<_, i64>(6)? as usize,
+                    unread_count: nonneg_usize(row.get::<_, i64>(4)?),
+                    changed_count: nonneg_usize(row.get::<_, i64>(5)?),
+                    total_count: nonneg_usize(row.get::<_, i64>(6)?),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -435,12 +449,47 @@ impl Database {
     pub fn remove_project(&self, project_id: i64) -> Result<(), CoreError> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "DELETE FROM search_index WHERE CAST(file_id AS INTEGER) IN (SELECT id FROM files WHERE project_id = ?1)",
+            "DELETE FROM search_index WHERE rowid IN (SELECT id FROM files WHERE project_id = ?1)",
             params![project_id],
         )?;
         tx.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn list_file_ids_for_project(&self, project_id: i64) -> Result<Vec<i64>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM files WHERE project_id = ?1")?;
+        let ids = stmt
+            .query_map(params![project_id], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    pub fn find_existing_file_meta(
+        &self,
+        project_id: i64,
+        canonical_path: &Path,
+    ) -> Result<Option<ExistingFileMeta>, CoreError> {
+        let path_str = canonical_path.to_string_lossy();
+        self.conn
+            .query_row(
+                "SELECT size, mtime_secs, mtime_nanos, current_hash, missing
+                 FROM files WHERE project_id = ?1 AND path = ?2",
+                params![project_id, path_str],
+                |row| {
+                    Ok(ExistingFileMeta {
+                        size: nonneg_u64(row.get::<_, i64>(0)?),
+                        mtime_secs: row.get(1)?,
+                        mtime_nanos: nonneg_u32(row.get::<_, i64>(2)?),
+                        current_hash: row.get(3)?,
+                        missing: row.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
     }
 
     pub fn existing_files_map(
@@ -456,9 +505,9 @@ impl Database {
             Ok((
                 PathBuf::from(row.get::<_, String>(0)?),
                 ExistingFileMeta {
-                    size: row.get::<_, i64>(1)? as u64,
+                    size: nonneg_u64(row.get::<_, i64>(1)?),
                     mtime_secs: row.get(2)?,
-                    mtime_nanos: row.get::<_, i64>(3)? as u32,
+                    mtime_nanos: nonneg_u32(row.get::<_, i64>(3)?),
                     current_hash: row.get(4)?,
                     missing: row.get::<_, i64>(5)? != 0,
                 },
@@ -481,8 +530,49 @@ impl Database {
         reconcile_missing: bool,
         finish_initial_scan: bool,
     ) -> Result<ScanStats, CoreError> {
-        let now = unix_now_secs();
         let existing = self.existing_files_map(project_id)?;
+        let project_root = self.get_project(project_id)?.map(|p| p.root);
+        let (stats, changed_for_diff) = self.apply_scan_batch_with_existing(
+            project_id,
+            &existing,
+            entries,
+            mark_all_read,
+            reconcile_missing,
+            finish_initial_scan,
+        )?;
+
+        if let Some(root) = project_root {
+            for changed_path in changed_for_diff {
+                if let Ok(Some(file_id)) = self.find_file_id_by_path(project_id, &changed_path)
+                    && let Ok(Some(snapshot)) = self.get_snapshot(file_id)
+                    && let Ok(Some((_, current_bytes))) = read_file_bytes_contained(
+                        &changed_path,
+                        Some(&root),
+                        true,
+                        MAX_RENDER_BYTES as u64,
+                    )
+                {
+                    let (added, removed) = crate::diff::diff_stats(&snapshot, &current_bytes);
+                    let _ = self.set_file_diff_counts(file_id, added, removed);
+                }
+            }
+        }
+
+        Ok(stats)
+    }
+
+    /// Reuses a caller-supplied `existing` map (avoiding a redundant table read) and returns
+    /// paths whose content changed so callers can compute `diff_stats` outside any DB lock.
+    pub fn apply_scan_batch_with_existing(
+        &mut self,
+        project_id: i64,
+        existing: &HashMap<PathBuf, ExistingFileMeta>,
+        entries: &[ScannedEntry],
+        mark_all_read: bool,
+        reconcile_missing: bool,
+        finish_initial_scan: bool,
+    ) -> Result<(ScanStats, Vec<PathBuf>), CoreError> {
+        let now = unix_now_secs();
         let mut stats = ScanStats {
             total_seen: entries.len(),
             ..ScanStats::default()
@@ -578,10 +668,15 @@ impl Database {
             let mut mark_missing_stmt = tx.prepare_cached(
                 "UPDATE files SET missing = 1 WHERE project_id = ?1 AND path = ?2 AND missing = 0",
             )?;
-            for (path, meta) in &existing {
+            let mut delete_search_stmt =
+                tx.prepare_cached("DELETE FROM search_index WHERE rowid = (SELECT id FROM files WHERE project_id = ?1 AND path = ?2)")?;
+            for (path, meta) in existing {
                 if !meta.missing && !seen_paths.contains(path) {
                     let path_str = path.to_string_lossy();
                     let changed = mark_missing_stmt.execute(params![project_id, path_str])?;
+                    if changed > 0 {
+                        let _ = delete_search_stmt.execute(params![project_id, path_str]);
+                    }
                     stats.marked_missing += changed;
                 }
             }
@@ -595,18 +690,7 @@ impl Database {
         }
 
         tx.commit()?;
-
-        for changed_path in changed_for_diff {
-            if let Ok(Some(file_id)) = self.find_file_id_by_path(project_id, &changed_path)
-                && let Ok(Some(snapshot)) = self.get_snapshot(file_id)
-                && let Ok(Some(current_bytes)) = read_bytes_capped(&changed_path)
-            {
-                let (added, removed) = crate::diff::diff_stats(&snapshot, &current_bytes);
-                let _ = self.set_file_diff_counts(file_id, added, removed);
-            }
-        }
-
-        Ok(stats)
+        Ok((stats, changed_for_diff))
     }
 
     pub fn upsert_watched_file(
@@ -754,6 +838,12 @@ impl Database {
         Ok(())
     }
 
+    pub fn clear_snapshot(&self, file_id: i64) -> Result<(), CoreError> {
+        self.conn
+            .execute("DELETE FROM snapshots WHERE file_id = ?1", params![file_id])?;
+        Ok(())
+    }
+
     pub fn mark_path_missing(
         &self,
         project_id: i64,
@@ -768,10 +858,9 @@ impl Database {
         if updated > 0
             && let Some(fid) = id
         {
-            let _ = self.conn.execute(
-                "DELETE FROM search_index WHERE CAST(file_id AS INTEGER) = ?1",
-                params![fid],
-            );
+            let _ = self
+                .conn
+                .execute("DELETE FROM search_index WHERE rowid = ?1", params![fid]);
         }
         Ok(updated > 0)
     }
@@ -785,11 +874,11 @@ impl Database {
     ) -> Result<(), CoreError> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "DELETE FROM search_index WHERE CAST(file_id AS INTEGER) = ?1",
+            "DELETE FROM search_index WHERE rowid = ?1",
             params![file_id],
         )?;
         tx.execute(
-            "INSERT INTO search_index (file_id, file_name, rel_path, content)
+            "INSERT INTO search_index (rowid, file_name, rel_path, content)
              VALUES (?1, ?2, ?3, ?4)",
             params![file_id, file_name, rel_path, content],
         )?;
@@ -797,46 +886,52 @@ impl Database {
         Ok(())
     }
 
-    /// Indexes any non-missing files in `project_id` not yet present in `search_index`.
-    pub fn backfill_search_for_project(&self, project_id: i64) -> Result<usize, CoreError> {
-        let missing_docs: Vec<(i64, String, String, PathBuf)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT f.id, f.file_name, f.rel_path, f.path
-                 FROM files f
-                 WHERE f.project_id = ?1
-                   AND f.missing = 0
-                   AND NOT EXISTS (
-                       SELECT 1 FROM search_index s WHERE CAST(s.file_id AS INTEGER) = f.id
-                   )",
-            )?;
-            stmt.query_map(params![project_id], |row| {
+    /// Returns metadata for non-missing files in `project_id` not yet present in `search_index`,
+    /// so callers can read file contents off-lock with containment checks before calling
+    /// `upsert_search_docs_batch`.
+    pub fn pending_search_docs(&self, project_id: i64) -> Result<Vec<PendingSearchDoc>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, p.root, f.file_name, f.rel_path, f.path
+             FROM files f
+             JOIN projects p ON p.id = f.project_id
+             WHERE f.project_id = ?1
+               AND f.missing = 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM search_index s WHERE s.rowid = f.id
+               )",
+        )?;
+        let docs = stmt
+            .query_map(params![project_id], |row| {
                 Ok((
                     row.get(0)?,
-                    row.get(1)?,
+                    PathBuf::from(row.get::<_, String>(1)?),
                     row.get(2)?,
-                    PathBuf::from(row.get::<_, String>(3)?),
+                    row.get(3)?,
+                    PathBuf::from(row.get::<_, String>(4)?),
                 ))
             })?
-            .collect::<Result<Vec<_>, _>>()?
-        };
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(docs)
+    }
 
-        if missing_docs.is_empty() {
+    /// Bulk-inserts pre-read `(file_id, file_name, rel_path, content)` rows in one transaction.
+    pub fn upsert_search_docs_batch(
+        &self,
+        docs: &[(i64, String, String, String)],
+    ) -> Result<usize, CoreError> {
+        if docs.is_empty() {
             return Ok(0);
         }
-
         let tx = self.conn.unchecked_transaction()?;
         let mut indexed = 0usize;
         {
+            let mut del = tx.prepare_cached("DELETE FROM search_index WHERE rowid = ?1")?;
             let mut insert = tx.prepare_cached(
-                "INSERT INTO search_index (file_id, file_name, rel_path, content)
+                "INSERT INTO search_index (rowid, file_name, rel_path, content)
                  VALUES (?1, ?2, ?3, ?4)",
             )?;
-            for (fid, file_name, rel_path, path) in missing_docs {
-                let content = read_bytes_capped(&path)
-                    .ok()
-                    .flatten()
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
-                    .unwrap_or_default();
+            for (fid, file_name, rel_path, content) in docs {
+                let _ = del.execute(params![fid]);
                 insert.execute(params![fid, file_name, rel_path, content])?;
                 indexed += 1;
             }
@@ -845,7 +940,31 @@ impl Database {
         Ok(indexed)
     }
 
-    /// Full-text search across indexed filenames, paths, and file contents.
+    /// Indexes any non-missing files in `project_id` not yet present in `search_index`,
+    /// enforcing project-root containment and Markdown extension checks.
+    pub fn backfill_search_for_project(&self, project_id: i64) -> Result<usize, CoreError> {
+        let missing_docs = self.pending_search_docs(project_id)?;
+        if missing_docs.is_empty() {
+            return Ok(0);
+        }
+        let mut batch = Vec::with_capacity(missing_docs.len());
+        for (fid, project_root, file_name, rel_path, path) in missing_docs {
+            let content = read_file_bytes_contained(
+                &path,
+                Some(&project_root),
+                true,
+                MAX_RENDER_BYTES as u64,
+            )
+            .ok()
+            .flatten()
+            .map(|(_, b)| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+            batch.push((fid, file_name, rel_path, content));
+        }
+        self.upsert_search_docs_batch(&batch)
+    }
+
+    /// Full-text search across indexed filenames, paths, and file contents in non-muted projects.
     /// Returns recent non-missing files when `query` is empty/whitespace.
     pub fn search_files(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, CoreError> {
         let limit_i64 = limit.clamp(1, 100) as i64;
@@ -854,7 +973,7 @@ impl Database {
                 "SELECT f.id, f.project_id, p.name, f.rel_path, f.file_name, f.read_hash, f.current_hash
                  FROM files f
                  JOIN projects p ON p.id = f.project_id
-                 WHERE f.missing = 0
+                 WHERE f.missing = 0 AND p.muted = 0
                  ORDER BY f.modified_at DESC, f.id DESC
                  LIMIT ?1",
             )?;
@@ -880,12 +999,12 @@ impl Database {
             "SELECT
                 f.id, f.project_id, p.name, f.rel_path, f.file_name,
                 f.read_hash, f.current_hash,
-                snippet(search_index, 3, '', '', '…', 14)
+                snippet(search_index, 2, '', '', '…', 14)
              FROM search_index
-             JOIN files f ON f.id = CAST(search_index.file_id AS INTEGER)
+             JOIN files f ON f.id = search_index.rowid
              JOIN projects p ON p.id = f.project_id
-             WHERE search_index MATCH ?1 AND f.missing = 0
-             ORDER BY bm25(search_index, 0.0, 6.0, 3.0, 1.0), f.modified_at DESC
+             WHERE search_index MATCH ?1 AND f.missing = 0 AND p.muted = 0
+             ORDER BY bm25(search_index, 6.0, 3.0, 1.0), f.modified_at DESC
              LIMIT ?2",
         )?;
         let rows = stmt
@@ -902,6 +1021,23 @@ impl Database {
                     snippet: row.get::<_, String>(7)?.replace('\n', " "),
                 })
             })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_all_files(&self) -> Result<Vec<FileRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                f.id, f.project_id, p.name, f.rel_path, f.file_name,
+                f.size, f.modified_at, f.read_hash, f.current_hash, f.missing,
+                f.diff_added, f.diff_removed
+             FROM files f
+             JOIN projects p ON p.id = f.project_id
+             WHERE f.missing = 0
+             ORDER BY f.modified_at DESC, f.id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], map_file_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -1114,8 +1250,8 @@ impl Database {
                     file_id: row.get(1)?,
                     quote: row.get(2)?,
                     heading: row.get(3)?,
-                    line_start: row.get::<_, Option<i64>>(4)?.map(|v| v as usize),
-                    line_end: row.get::<_, Option<i64>>(5)?.map(|v| v as usize),
+                    line_start: row.get::<_, Option<i64>>(4)?.map(nonneg_usize),
+                    line_end: row.get::<_, Option<i64>>(5)?.map(nonneg_usize),
                     body: row.get(6)?,
                     status: CommentStatus::parse(&row.get::<_, String>(7)?),
                     created_at: row.get(8)?,
@@ -1241,12 +1377,12 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
         project_name: row.get(2)?,
         rel_path: row.get(3)?,
         file_name: row.get(4)?,
-        size: row.get::<_, i64>(5)? as u64,
+        size: nonneg_u64(row.get::<_, i64>(5)?),
         modified_at: row.get(6)?,
         status,
         missing: row.get::<_, i64>(9)? != 0,
-        diff_added: row.get::<_, i64>(10)? as usize,
-        diff_removed: row.get::<_, i64>(11)? as usize,
+        diff_added: nonneg_usize(row.get::<_, i64>(10)?),
+        diff_removed: nonneg_usize(row.get::<_, i64>(11)?),
     })
 }
 
@@ -1262,10 +1398,13 @@ fn status_from_hashes(read_hash: Option<&str>, current_hash: &str) -> FileStatus
 /// or operators never trigger SQLite FTS5 syntax errors.
 fn sanitize_fts_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|tok| !tok.is_empty())
         .take(12)
-        .map(|tok| format!("\"{tok}\"*"))
+        .map(|tok| {
+            let capped: String = tok.chars().take(64).collect();
+            format!("\"{capped}\"*")
+        })
         .collect();
     if tokens.is_empty() {
         None
@@ -1274,20 +1413,16 @@ fn sanitize_fts_query(raw: &str) -> Option<String> {
     }
 }
 
-fn read_bytes_capped(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
-    use std::io::Read;
-    let meta = std::fs::metadata(path)?;
-    if meta.len() > MAX_RENDER_BYTES as u64 {
-        return Ok(None);
-    }
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take((MAX_RENDER_BYTES as u64) + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_RENDER_BYTES {
-        return Ok(None);
-    }
-    Ok(Some(bytes))
+fn nonneg_usize(v: i64) -> usize {
+    usize::try_from(v.max(0)).unwrap_or(0)
+}
+
+fn nonneg_u64(v: i64) -> u64 {
+    u64::try_from(v.max(0)).unwrap_or(0)
+}
+
+fn nonneg_u32(v: i64) -> u32 {
+    u32::try_from(v.max(0)).unwrap_or(0)
 }
 
 fn unix_now_secs() -> i64 {

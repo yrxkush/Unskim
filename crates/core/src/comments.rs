@@ -18,10 +18,15 @@ impl CommentStatus {
     }
 
     pub fn parse(raw: &str) -> Self {
+        Self::parse_strict(raw).unwrap_or(CommentStatus::Open)
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
         match raw {
-            "outdated" => CommentStatus::Outdated,
-            "resolved" => CommentStatus::Resolved,
-            _ => CommentStatus::Open,
+            "open" => Some(CommentStatus::Open),
+            "outdated" => Some(CommentStatus::Outdated),
+            "resolved" => Some(CommentStatus::Resolved),
+            _ => None,
         }
     }
 }
@@ -47,9 +52,15 @@ pub struct QuoteAnchor {
     pub heading: Option<String>,
 }
 
+struct TokenSpan {
+    start: usize,
+    end: usize,
+    line_no: usize,
+}
+
 /// Locates `quote` inside `source` (1-based inclusive line numbers) and captures the nearest
-/// preceding Markdown heading. Falls back to normalized-whitespace matching when the quote
-/// came from rendered HTML where inline formatting/breaks differ slightly from raw Markdown.
+/// preceding Markdown heading outside fenced code blocks. Falls back to an O(N) single-pass
+/// normalized-whitespace scan when inline formatting/breaks differ slightly from raw Markdown.
 pub fn find_quote_anchor(source: &str, quote: &str) -> Option<QuoteAnchor> {
     let trimmed = quote.trim();
     if trimmed.is_empty() {
@@ -74,34 +85,56 @@ pub fn find_quote_anchor(source: &str, quote: &str) -> Option<QuoteAnchor> {
         });
     }
 
-    // 2. Line-by-line normalized-whitespace window match (handles rendered selection spacing).
+    // 2. Single-pass normalized-whitespace match (O(source.len()) time and memory).
     let norm_quote = normalize_ws(trimmed);
     if norm_quote.is_empty() {
         return None;
     }
-    let quote_line_count = trimmed.lines().count().max(1);
-    let max_window = (quote_line_count + 2).min(lines.len());
-    for window in 1..=max_window {
-        for start_idx in 0..=lines.len() - window {
-            let candidate = lines[start_idx..start_idx + window].join(" ");
-            if normalize_ws(&candidate).contains(&norm_quote) {
-                let line_start = start_idx + 1;
-                let line_end = start_idx + window;
-                let heading = nearest_heading(&lines, line_start);
-                return Some(QuoteAnchor {
-                    line_start,
-                    line_end,
-                    heading,
-                });
+
+    let mut norm_source = String::with_capacity(source.len());
+    let mut tokens: Vec<TokenSpan> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        for word in line.split_whitespace() {
+            if !norm_source.is_empty() {
+                norm_source.push(' ');
             }
+            let start = norm_source.len();
+            norm_source.push_str(word);
+            let end = norm_source.len();
+            tokens.push(TokenSpan {
+                start,
+                end,
+                line_no,
+            });
         }
     }
 
-    None
+    let pos = norm_source.find(&norm_quote)?;
+    let match_end = pos + norm_quote.len();
+
+    let first_idx = tokens.partition_point(|tok| tok.end <= pos);
+    let last_idx = tokens
+        .partition_point(|tok| tok.start < match_end)
+        .saturating_sub(1);
+    if first_idx >= tokens.len() || last_idx < first_idx {
+        return None;
+    }
+
+    let line_start = tokens[first_idx].line_no;
+    let line_end = tokens[last_idx].line_no;
+    let heading = nearest_heading(&lines, line_start);
+    Some(QuoteAnchor {
+        line_start,
+        line_end,
+        heading,
+    })
 }
 
 /// Formats open/outdated review comments for pasting directly into a coding agent.
 /// Skips `resolved` comments unless none remain open/outdated.
+/// Escapes dynamic backtick fences around `file_path` and neutralizes control/newline breaks
+/// in untrusted heading metadata.
 pub fn format_comments_for_agent(file_path: &str, comments: &[CommentRow]) -> Option<String> {
     let active: Vec<&CommentRow> = comments
         .iter()
@@ -111,7 +144,9 @@ pub fn format_comments_for_agent(file_path: &str, comments: &[CommentRow]) -> Op
         return None;
     }
 
-    let mut out = format!("Review comments for `{file_path}`:\n");
+    let clean_path = sanitize_single_line(file_path);
+    let path_fence = backtick_fence(&clean_path);
+    let mut out = format!("Review comments for {path_fence}{clean_path}{path_fence}:\n");
     for (idx, comment) in active.iter().enumerate() {
         out.push('\n');
         let mut meta_parts = Vec::new();
@@ -121,17 +156,19 @@ pub fn format_comments_for_agent(file_path: &str, comments: &[CommentRow]) -> Op
             (Some(s), None) => meta_parts.push(format!("Line {s}")),
             _ => meta_parts.push("Selection".to_string()),
         }
-        if let Some(heading) = &comment.heading
-            && !heading.is_empty()
-        {
-            meta_parts.push(format!("under \"{heading}\""));
+        if let Some(heading) = &comment.heading {
+            let safe_heading = sanitize_single_line(heading).replace('"', "\\\"");
+            if !safe_heading.is_empty() {
+                meta_parts.push(format!("under \"{safe_heading}\""));
+            }
         }
         if comment.status == CommentStatus::Outdated {
             meta_parts.push("[outdated]".to_string());
         }
         out.push_str(&format!("{}. {}:\n", idx + 1, meta_parts.join(" ")));
-        for line in comment.quote.lines() {
-            out.push_str(&format!("> {line}\n"));
+        for line in comment.quote.split('\n') {
+            let trimmed_cr = line.trim_end_matches('\r');
+            out.push_str(&format!("> {trimmed_cr}\n"));
         }
         out.push_str(&format!("Comment: {}\n", comment.body.trim()));
     }
@@ -141,20 +178,72 @@ pub fn format_comments_for_agent(file_path: &str, comments: &[CommentRow]) -> Op
 
 fn nearest_heading(lines: &[&str], line_start: usize) -> Option<String> {
     let end = line_start.min(lines.len());
-    for line in lines[..end].iter().rev() {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut last_heading: Option<String> = None;
+
+    for line in &lines[..end] {
         let trimmed = line.trim_start();
+        if let Some((marker, min_len)) = fence {
+            let count = trimmed.bytes().take_while(|&b| b == marker).count();
+            if count >= min_len && trimmed[count..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+
+        let first = trimmed.as_bytes().first().copied();
+        if matches!(first, Some(b'`') | Some(b'~')) {
+            let marker = first.unwrap_or(b'`');
+            let count = trimmed.bytes().take_while(|&b| b == marker).count();
+            if count >= 3 {
+                fence = Some((marker, count));
+                continue;
+            }
+        }
+
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
         if (1..=6).contains(&hashes) {
             let rest = &trimmed[hashes..];
             if rest.starts_with(' ') || rest.starts_with('\t') {
                 let text = rest.trim();
                 if !text.is_empty() {
-                    return Some(text.to_string());
+                    last_heading = Some(text.to_string());
                 }
             }
         }
     }
-    None
+    last_heading
+}
+
+fn backtick_fence(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            cur += 1;
+            if cur > max_run {
+                max_run = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    "`".repeat(max_run + 1)
+}
+
+fn sanitize_single_line(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn normalize_ws(input: &str) -> String {

@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ammonia::{Builder, UrlRelative};
 use comrak::nodes::{AstNode, NodeValue};
@@ -10,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
 use crate::images::validate_relative_image_path;
+
+static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Files strictly larger than 2 MB open as plain text instead of invoking the Markdown parser.
 pub const MAX_RENDER_BYTES: usize = 2 * 1024 * 1024;
@@ -203,20 +207,11 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
     // Formatting into an in-memory String cannot fail.
     let _ = format_html(root, &options, &mut raw_html);
 
-    let mut sanitized = sanitize_html(&raw_html);
-
-    // Replace only fresh unguessable placeholders generated during this render with inert
-    // <span> slots (never <img> tags) containing HTML-escaped alt text and integer IDs.
-    for (token, id, alt) in pending_slots {
-        let slot = format!(
-            "<span class=\"local-image-slot\" data-local-image=\"{id}\">{}</span>",
-            escape_html(&alt)
-        );
-        sanitized = sanitized.replace(&token, &slot);
-    }
+    let sanitized = sanitize_html(&raw_html);
+    let final_html = replace_local_image_slots(&sanitized, &nonce, &pending_slots);
 
     RenderedMarkdown {
-        html: sanitized,
+        html: final_html,
         headings,
         has_code_blocks,
         has_mermaid,
@@ -262,7 +257,7 @@ pub fn sanitize_html(raw_html: &str) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn rewrite_and_inspect_ast<'a>(
-    root: &'a AstNode<'a>,
+    node: &'a AstNode<'a>,
     nonce: &str,
     headings: &mut Vec<Heading>,
     has_code_blocks: &mut bool,
@@ -271,76 +266,134 @@ fn rewrite_and_inspect_ast<'a>(
     blocked_remote_images: &mut usize,
     pending_slots: &mut Vec<(String, usize, String)>,
 ) {
-    let nodes: Vec<&'a AstNode<'a>> = root.descendants().collect();
-    for node in nodes {
-        let mut data = node.data.borrow_mut();
-        match &mut data.value {
-            NodeValue::Heading(heading) => {
-                let level = heading.level;
-                drop(data);
-                let text = collect_plain_text(node);
-                headings.push(Heading { level, text });
+    let mut descend = true;
+    let mut data = node.data.borrow_mut();
+    match &mut data.value {
+        NodeValue::Heading(heading) => {
+            let level = heading.level;
+            drop(data);
+            let text = collect_plain_text(node);
+            headings.push(Heading { level, text });
+        }
+        NodeValue::CodeBlock(cb) => {
+            let lang = cb
+                .info
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if lang == "mermaid" {
+                *has_mermaid = true;
+            } else {
+                *has_code_blocks = true;
             }
-            NodeValue::CodeBlock(cb) => {
-                let lang = cb
-                    .info
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if lang == "mermaid" {
-                    *has_mermaid = true;
+        }
+        NodeValue::Image(link) => {
+            let raw_url = link.url.trim().to_string();
+            drop(data);
+
+            let alt = collect_plain_text(node);
+            for child in node.children().collect::<Vec<_>>() {
+                child.detach();
+            }
+            descend = false;
+
+            let replacement = if is_remote_url(&raw_url) {
+                *blocked_remote_images += 1;
+                if alt.is_empty() {
+                    "[remote image blocked]".to_string()
                 } else {
-                    *has_code_blocks = true;
+                    format!("[remote image blocked: {alt}]")
                 }
-            }
-            NodeValue::Image(link) => {
-                let raw_url = link.url.trim().to_string();
-                drop(data);
-
-                let alt = collect_plain_text(node);
-                for child in node.children().collect::<Vec<_>>() {
-                    child.detach();
+            } else if has_url_scheme(&raw_url) {
+                "[blocked image]".to_string()
+            } else {
+                match validate_relative_image_path(&raw_url) {
+                    Ok((clean_rel, _mime)) => {
+                        let id = local_images.len();
+                        let rel_path = clean_rel.to_string_lossy().into_owned();
+                        local_images.push(LocalImageRef {
+                            id,
+                            rel_path,
+                            alt: alt.clone(),
+                        });
+                        let token = format!("LOCALIMG_{nonce}_{id}_END");
+                        pending_slots.push((token.clone(), id, alt));
+                        token
+                    }
+                    Err(CoreError::PathOutsideRoot) => {
+                        "[blocked image: path outside project]".to_string()
+                    }
+                    Err(CoreError::UnsupportedImageFormat) => {
+                        "[blocked image: unsupported format]".to_string()
+                    }
+                    Err(_) => "[blocked image]".to_string(),
                 }
+            };
 
-                let replacement = if is_remote_url(&raw_url) {
-                    *blocked_remote_images += 1;
-                    if alt.is_empty() {
-                        "[remote image blocked]".to_string()
-                    } else {
-                        format!("[remote image blocked: {alt}]")
-                    }
-                } else if has_url_scheme(&raw_url) {
-                    "[blocked image]".to_string()
-                } else {
-                    match validate_relative_image_path(&raw_url) {
-                        Ok((clean_rel, _mime)) => {
-                            let id = local_images.len();
-                            let rel_path = clean_rel.to_string_lossy().into_owned();
-                            local_images.push(LocalImageRef {
-                                id,
-                                rel_path,
-                                alt: alt.clone(),
-                            });
-                            let token = format!("LOCALIMG_{nonce}_{id}_END");
-                            pending_slots.push((token.clone(), id, alt));
-                            token
-                        }
-                        Err(CoreError::PathOutsideRoot) => {
-                            "[blocked image: path outside project]".to_string()
-                        }
-                        Err(CoreError::UnsupportedImageFormat) => {
-                            "[blocked image: unsupported format]".to_string()
-                        }
-                        Err(_) => "[blocked image]".to_string(),
-                    }
-                };
+            node.data.borrow_mut().value = NodeValue::Text(Cow::Owned(replacement));
+        }
+        _ => {}
+    }
 
-                node.data.borrow_mut().value = NodeValue::Text(Cow::Owned(replacement));
-            }
-            _ => {}
+    if descend {
+        let children: Vec<&'a AstNode<'a>> = node.children().collect();
+        for child in children {
+            rewrite_and_inspect_ast(
+                child,
+                nonce,
+                headings,
+                has_code_blocks,
+                has_mermaid,
+                local_images,
+                blocked_remote_images,
+                pending_slots,
+            );
         }
     }
+}
+
+fn replace_local_image_slots(
+    sanitized: &str,
+    nonce: &str,
+    pending_slots: &[(String, usize, String)],
+) -> String {
+    if pending_slots.is_empty() {
+        return sanitized.to_string();
+    }
+
+    let prefix = format!("LOCALIMG_{nonce}_");
+    let mut out = String::with_capacity(sanitized.len());
+    let mut rest = sanitized;
+
+    while let Some(pos) = rest.find(&prefix) {
+        out.push_str(&rest[..pos]);
+        let after_prefix = &rest[pos + prefix.len()..];
+        let Some(end_rel) = after_prefix.find("_END") else {
+            out.push_str(&prefix);
+            rest = after_prefix;
+            continue;
+        };
+        let id_str = &after_prefix[..end_rel];
+        if !id_str.is_empty()
+            && id_str.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(id) = id_str.parse::<usize>()
+            && let Some((_, _, alt)) = pending_slots.get(id)
+        {
+            out.push_str("<span class=\"local-image-slot\" data-local-image=\"");
+            out.push_str(id_str);
+            out.push_str("\">");
+            out.push_str(&escape_html(alt));
+            out.push_str("</span>");
+            rest = &after_prefix[end_rel + "_END".len()..];
+            continue;
+        }
+        out.push_str(&prefix);
+        rest = after_prefix;
+    }
+
+    out.push_str(rest);
+    out
 }
 
 fn collect_plain_text<'a>(node: &'a AstNode<'a>) -> String {
@@ -361,7 +414,7 @@ fn collect_plain_text<'a>(node: &'a AstNode<'a>) -> String {
 
 fn is_remote_url(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("//")
+    lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("//")
 }
 
 fn has_url_scheme(raw: &str) -> bool {
@@ -380,9 +433,14 @@ fn has_url_scheme(raw: &str) -> bool {
 }
 
 fn make_render_nonce() -> String {
-    let a = RandomState::new().hash_one("img-slot-a");
-    let b = RandomState::new().hash_one("img-slot-b");
-    format!("{a:016x}{b:016x}")
+    let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let a = RandomState::new().hash_one(("img-slot-a", seq, nanos));
+    let b = RandomState::new().hash_one(("img-slot-b", seq.wrapping_mul(31), !nanos));
+    format!("{a:016x}{b:016x}{seq:08x}")
 }
 
 fn escape_html(input: &str) -> String {

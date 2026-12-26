@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -6,6 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::CoreError;
+use crate::registry::open_contained_regular_file;
 
 /// Maximum local image size allowed for inline `data:` URI loading (5 MB).
 pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
@@ -41,6 +42,11 @@ pub fn validate_relative_image_path(raw: &str) -> Result<(PathBuf, ImageMime), C
     }
     if raw.contains('\\') {
         return Err(CoreError::InvalidImagePath("backslash in path"));
+    }
+    if raw.contains('?') || raw.contains('#') {
+        return Err(CoreError::InvalidImagePath(
+            "query or fragment not allowed in image path",
+        ));
     }
 
     let path = Path::new(raw);
@@ -80,21 +86,13 @@ pub fn load_local_image_data_uri(
     }
 
     let candidate = canonical_base.join(clean_rel);
-    let canonical_candidate = fs::canonicalize(&candidate)?;
-    if !canonical_candidate.starts_with(&canonical_root) {
-        return Err(CoreError::PathOutsideRoot);
-    }
-
-    let metadata = fs::metadata(&canonical_candidate)?;
-    if !metadata.is_file() {
-        return Err(CoreError::NotAFile);
-    }
+    let (_canonical_candidate, file, metadata) =
+        open_contained_regular_file(&candidate, Some(&canonical_root), false)?;
     if metadata.len() > MAX_IMAGE_BYTES {
         return Err(CoreError::ImageTooLarge);
     }
 
-    let file = File::open(&canonical_candidate)?;
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(metadata.len() as usize);
     file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut buf)?;
     if (buf.len() as u64) > MAX_IMAGE_BYTES {
         return Err(CoreError::ImageTooLarge);
@@ -140,6 +138,7 @@ fn sniff_mime(bytes: &[u8]) -> Option<ImageMime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
@@ -167,6 +166,7 @@ mod tests {
         assert!(matches!(err, CoreError::PathOutsideRoot));
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_symlink_escape() {
         let project = TempDir::new().unwrap();

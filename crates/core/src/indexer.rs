@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, Metadata};
 use std::io::{BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -9,7 +9,10 @@ use ignore::WalkBuilder;
 
 use crate::CoreError;
 use crate::db::{Database, ExistingFileMeta, ScanStats, ScannedEntry};
-use crate::registry::is_markdown_path;
+use crate::registry::{is_markdown_path, open_regular_file_nofollow};
+
+/// Upper bound on bytes hashed per file during indexing so sparse/enormous files cannot stall scans.
+const MAX_HASH_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Directories always skipped when walking or watching a project root.
 pub const IGNORED_DIRS: &[&str] = &[
@@ -131,13 +134,37 @@ pub fn scan_project(db: &mut Database, project_id: i64) -> Result<ScanStats, Cor
     let existing = db.existing_files_map(project_id)?;
     let entries = collect_scan_entries(&project.root, &existing)?;
     let mark_all_read = !project.initial_scan_completed;
-    db.apply_scan_batch(project_id, &entries, mark_all_read, true, mark_all_read)
+    let (stats, changed_for_diff) = db.apply_scan_batch_with_existing(
+        project_id,
+        &existing,
+        &entries,
+        mark_all_read,
+        true,
+        mark_all_read,
+    )?;
+    for changed_path in changed_for_diff {
+        if let Ok(Some(file_id)) = db.find_file_id_by_path(project_id, &changed_path)
+            && let Ok(Some(snapshot)) = db.get_snapshot(file_id)
+            && let Ok(Some((_, current_bytes))) = crate::registry::read_file_bytes_contained(
+                &changed_path,
+                Some(&project.root),
+                true,
+                crate::render::MAX_RENDER_BYTES as u64,
+            )
+        {
+            let (added, removed) = crate::diff::diff_stats(&snapshot, &current_bytes);
+            let _ = db.set_file_diff_counts(file_id, added, removed);
+        }
+    }
+    Ok(stats)
 }
 
-/// Streams a BLAKE3 hash using a fixed 64 KB buffer so large files never spike memory.
+/// Streams a BLAKE3 hash using a fixed 64 KB buffer (capped at `MAX_HASH_BYTES`) so huge or
+/// sparse files cannot stall scans. Uses `O_NOFOLLOW | O_NONBLOCK` + `fstat` on macOS.
 pub fn hash_file_streaming(path: &Path) -> Result<String, CoreError> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let (file, metadata) = open_regular_file_nofollow(path)?;
+    let total_size = metadata.len();
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(MAX_HASH_BYTES));
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -147,6 +174,9 @@ pub fn hash_file_streaming(path: &Path) -> Result<String, CoreError> {
         }
         hasher.update(&buf[..n]);
     }
+    if total_size > MAX_HASH_BYTES {
+        hasher.update(&total_size.to_le_bytes());
+    }
     Ok(hasher.finalize().to_hex().to_string())
 }
 
@@ -155,8 +185,9 @@ fn build_scanned_entry(
     path: &Path,
     existing: Option<&ExistingFileMeta>,
 ) -> Result<Option<ScannedEntry>, CoreError> {
-    let metadata = match fs::metadata(path) {
-        Ok(m) if m.is_file() => m,
+    // Use symlink_metadata so symlinks are never followed during scanning.
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m,
         Ok(_) => return Ok(None),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(CoreError::Io(err)),

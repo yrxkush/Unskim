@@ -23,7 +23,11 @@ pub use indexer::{
     IGNORED_DIRS, collect_scan_entries, hash_file_streaming, is_ignored_dir_name,
     path_has_ignored_dir, scan_project, scan_single_file,
 };
-pub use registry::{FileId, FileRegistry, LocalImageTarget, ReloadResult, is_markdown_path};
+pub use links::{ExternalUrlInfo, validate_external_url, validate_external_url_info};
+pub use registry::{
+    FileId, FileRegistry, LocalImageTarget, OpenWithBytesResult, ReloadResult, is_markdown_path,
+    open_contained_regular_file, open_regular_file_nofollow, read_file_bytes_contained,
+};
 pub use render::{
     Heading, LocalImageRef, MAX_PLAIN_TEXT_BYTES, MAX_RENDER_BYTES, RenderMode, RenderedDocument,
     RenderedMarkdown, render_document_bytes, render_markdown, sanitize_html,

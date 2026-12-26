@@ -38,11 +38,17 @@ This file exercises untrusted Markdown vectors. Nothing here should execute scri
 
 [protocol-relative](//example.com/evil)
 
+[bidi-spoof](https://example.com/\u202Egpj.exe)
+
+[userinfo-spoof](https://github.com@evil.example/repo)
+
 <a href="https://example.com" onclick="alert(1)">safe href with onclick</a>
 
 ## Remote and traversal images
 
 ![remote](https://example.com/tracker.png)
+
+![remote-no-slashes](http:pixel.png)
 
 <img src="https://example.com/pixel.gif" alt="pixel">
 
@@ -51,6 +57,8 @@ This file exercises untrusted Markdown vectors. Nothing here should execute scri
 ![absolute](/etc/passwd)
 
 ![svg](vector.svg)
+
+![query-trick](./images/ok.png?foo=bar)
 
 ![js-img](javascript:alert(1))
 
@@ -61,8 +69,9 @@ This file exercises untrusted Markdown vectors. Nothing here should execute scri
 ## Mermaid XSS attempt
 
 ```mermaid
+%%{init: {'themeCSS': '* { background: url(https://evil.example/x.png); }'}}%%
 flowchart TD
-    A["<img src=x onerror=alert(1)>"] --> B["safe label"]
+    A["<img src=x onerror=alert(1)>"] --> B["<foreignObject><script>alert(1)</script></foreignObject>"]
     click A "javascript:alert(1)"
 ```
 

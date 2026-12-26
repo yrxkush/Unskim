@@ -1,18 +1,42 @@
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::CoreError;
 
 const ALLOWED_SCHEMES: &[&str] = &["http", "https", "mailto"];
 
-/// Validates and normalizes an external link URL.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalUrlInfo {
+    pub url: String,
+    pub host: Option<String>,
+    pub has_userinfo: bool,
+}
+
+fn is_forbidden_url_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Validates and normalizes an external link URL, returning its display host and userinfo flag.
 /// Only `http`, `https`, and `mailto` are permitted.
-pub fn validate_external_url(raw: &str) -> Result<String, CoreError> {
+pub fn validate_external_url_info(raw: &str) -> Result<ExternalUrlInfo, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CoreError::BlockedUrl("empty URL"));
     }
-    if trimmed.chars().any(char::is_control) {
-        return Err(CoreError::BlockedUrl("URL contains control characters"));
+    if trimmed.chars().any(is_forbidden_url_char) {
+        return Err(CoreError::BlockedUrl(
+            "URL contains control or invisible formatting characters",
+        ));
     }
 
     let parsed = Url::parse(trimmed).map_err(|_| CoreError::BlockedUrl("invalid URL"))?;
@@ -23,11 +47,31 @@ pub fn validate_external_url(raw: &str) -> Result<String, CoreError> {
         ));
     }
 
-    if matches!(scheme, "http" | "https") && parsed.host_str().is_none() {
+    let host = parsed.host_str().map(ToString::to_string);
+    if matches!(scheme, "http" | "https") && host.is_none() {
         return Err(CoreError::BlockedUrl("URL is missing a host"));
     }
 
-    Ok(parsed.to_string())
+    let normalized = parsed.to_string();
+    if normalized.chars().any(is_forbidden_url_char) {
+        return Err(CoreError::BlockedUrl(
+            "URL contains control or invisible formatting characters",
+        ));
+    }
+
+    let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+
+    Ok(ExternalUrlInfo {
+        url: normalized,
+        host,
+        has_userinfo,
+    })
+}
+
+/// Validates and normalizes an external link URL.
+/// Only `http`, `https`, and `mailto` are permitted.
+pub fn validate_external_url(raw: &str) -> Result<String, CoreError> {
+    validate_external_url_info(raw).map(|info| info.url)
 }
 
 #[cfg(test)]

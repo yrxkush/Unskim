@@ -33,6 +33,7 @@
     CommentRow,
     CopiedFeedback,
     DocumentDiff,
+    ExternalUrlInfo,
     FileEventPayload,
     FileRow,
     IndexedOpenResult,
@@ -64,6 +65,10 @@
   const UI_PREFS_KEY = "ui-prefs-v1";
   const SAFE_DATA_URI = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
   const ALLOWED_LINK_SCHEME = /^(https?:\/\/|mailto:)/i;
+  const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
+  const MAX_DIFF_LINES_DEFAULT = 600;
+  const DIFF_CONTEXT_LINES = 3;
+  const MAX_PLAIN_TEXT_PREVIEW = 262_144;
 
   const EDITORS = [
     { id: "default", label: "Default" },
@@ -138,13 +143,26 @@
   let resizingCol = $state<"sidebar" | "list" | null>(null);
 
   let pendingUrl = $state<string | null>(null);
+  let pendingUrlHost = $state<string | null>(null);
+  let pendingUrlHasUserinfo = $state(false);
   let linkError = $state<string | null>(null);
   let lastFocusedLink: HTMLAnchorElement | null = null;
   let cancelBtnEl = $state<HTMLButtonElement | null>(null);
   let docArticleEl = $state<HTMLElement | null>(null);
   let readerPaneEl = $state<HTMLElement | null>(null);
 
+  let showAllDiffLines = $state(false);
+  let showFullPlainText = $state(false);
+  let docRenderKey = $state(0);
+
   let renderToken = 0;
+  let openSeq = 0;
+  let commentsSeq = 0;
+  let listSeq = 0;
+  let diffSeq = 0;
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let fontSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
   let visibleFiles = $derived(
     viewMode === "inbox"
@@ -182,6 +200,44 @@
       ? "Charter, ui-serif, Georgia, serif"
       : '-apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif',
   );
+  let diffTruncated = $derived(
+    activeDiff !== null &&
+      activeDiff.lines.length > MAX_DIFF_LINES_DEFAULT &&
+      !showAllDiffLines,
+  );
+  let displayedDiffEntries = $derived.by(() => {
+    if (!activeDiff) return [];
+    const lines = activeDiff.lines;
+    if (lines.length <= MAX_DIFF_LINES_DEFAULT || showAllDiffLines) {
+      return lines.map((line, idx) => ({ line, idx }));
+    }
+    const keep = new Uint8Array(lines.length);
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].hunkIndex !== null) {
+        const start = Math.max(0, i - DIFF_CONTEXT_LINES);
+        const end = Math.min(lines.length - 1, i + DIFF_CONTEXT_LINES);
+        for (let j = start; j <= end; j++) keep[j] = 1;
+      }
+    }
+    const result: Array<{ line: (typeof lines)[number]; idx: number }> = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (keep[i]) result.push({ line: lines[i], idx: i });
+    }
+    return result;
+  });
+  let plainTextTruncated = $derived(
+    doc !== null &&
+      doc.mode === "plainText" &&
+      doc.plainText.length > MAX_PLAIN_TEXT_PREVIEW &&
+      !showFullPlainText,
+  );
+  let displayedPlainText = $derived(
+    doc && doc.mode === "plainText"
+      ? plainTextTruncated
+        ? doc.plainText.slice(0, MAX_PLAIN_TEXT_PREVIEW)
+        : doc.plainText
+      : "",
+  );
 
   $effect(() => {
     if (typeof document !== "undefined") {
@@ -204,6 +260,14 @@
     isNarrow = window.innerWidth < NARROW_BREAKPOINT;
     if (isNarrow) sidebarOpen = false;
     window.addEventListener("resize", syncViewport);
+
+    const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+    const onSchemeChange = () => {
+      if (theme === "system" && doc?.hasMermaid) {
+        void rerenderForTheme();
+      }
+    };
+    mediaQuery.addEventListener("change", onSchemeChange);
 
     const unlisteners: UnlistenFn[] = [];
     let disposed = false;
@@ -240,7 +304,7 @@
           dragActive = event.payload;
         }),
         listen("inbox-updated", () => {
-          void refreshLists();
+          scheduleRefreshLists();
         }),
       ]);
 
@@ -275,6 +339,11 @@
     return () => {
       disposed = true;
       window.removeEventListener("resize", syncViewport);
+      mediaQuery.removeEventListener("change", onSchemeChange);
+      if (refreshTimer) clearTimeout(refreshTimer);
+      if (fontSaveTimer) clearTimeout(fontSaveTimer);
+      if (copiedTimer) clearTimeout(copiedTimer);
+      if (paletteTimer) clearTimeout(paletteTimer);
       for (const unlisten of unlisteners) unlisten();
     };
   });
@@ -374,7 +443,11 @@
 
   function setFontSize(next: number): void {
     fontSize = clampFontSize(next);
-    void persistCoreSettings();
+    if (fontSaveTimer) clearTimeout(fontSaveTimer);
+    fontSaveTimer = setTimeout(() => {
+      fontSaveTimer = null;
+      void persistCoreSettings();
+    }, 250);
   }
 
   function setEditor(next: string): void {
@@ -385,9 +458,51 @@
   function setTheme(next: ThemePref): void {
     theme = next;
     saveUiPrefs();
-    if (doc?.hasMermaid && docArticleEl) {
-      void applyDocument(doc, true);
+    if (doc?.hasMermaid) {
+      void rerenderForTheme();
     }
+  }
+
+  async function rerenderForTheme(): Promise<void> {
+    if (!doc || doc.mode !== "markdown") return;
+    const currentDoc = doc;
+    const scroller = readerPaneEl;
+    const savedScroll = scroller ? scroller.scrollTop : 0;
+    const token = ++renderToken;
+    docRenderKey += 1;
+
+    await tick();
+    if (token !== renderToken || !docArticleEl) return;
+
+    const container = docArticleEl;
+    const isStale = () => token !== renderToken;
+    const tasks: Promise<void>[] = [];
+    if (currentDoc.localImages.length > 0) {
+      tasks.push(hydrateLocalImages(container, currentDoc.fileId, isStale));
+    }
+    if (currentDoc.hasCodeBlocks) {
+      tasks.push(
+        import("$lib/highlight")
+          .then(({ highlightCodeBlocks }) => {
+            if (!isStale()) highlightCodeBlocks(container);
+          })
+          .catch(() => {}),
+      );
+    }
+    if (currentDoc.hasMermaid) {
+      tasks.push(
+        import("$lib/mermaid")
+          .then(({ renderMermaidBlocks }) =>
+            !isStale()
+              ? renderMermaidBlocks(container, isStale, theme)
+              : undefined,
+          )
+          .catch(() => {}),
+      );
+    }
+    restoreScroll(savedScroll);
+    await Promise.all(tasks);
+    if (!isStale()) restoreScroll(savedScroll);
   }
 
   function setSidebarMaterial(next: SidebarMaterial): void {
@@ -405,34 +520,40 @@
     saveUiPrefs();
   }
 
-  async function loadAllFiles(projectList: ProjectSummary[]): Promise<FileRow[]> {
-    const groups = await Promise.all(
-      projectList.map((p) =>
-        invoke<FileRow[]>("list_project_files", { projectId: p.id }),
-      ),
-    );
-    return groups.flat().sort((a, b) => b.modifiedAt - a.modifiedAt || b.id - a.id);
+  function scheduleRefreshLists(): void {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      void refreshLists();
+    }, 120);
   }
 
   async function refreshLists(): Promise<void> {
+    const seq = ++listSeq;
+    const targetMode = viewMode;
     try {
       const [nextProjects, nextInbox] = await Promise.all([
         invoke<ProjectSummary[]>("list_projects"),
         invoke<FileRow[]>("list_inbox"),
       ]);
+      if (seq !== listSeq) return;
       projects = nextProjects;
       inboxFiles = nextInbox;
 
-      if (viewMode === "all") {
-        allFiles = await loadAllFiles(nextProjects);
-      } else if (typeof viewMode === "number") {
-        if (!nextProjects.some((p) => p.id === viewMode)) {
+      if (targetMode === "all") {
+        const nextAll = await invoke<FileRow[]>("list_all_files");
+        if (seq !== listSeq) return;
+        allFiles = nextAll;
+      } else if (typeof targetMode === "number") {
+        if (!nextProjects.some((p) => p.id === targetMode)) {
           viewMode = "inbox";
           projectFiles = [];
         } else {
-          projectFiles = await invoke<FileRow[]>("list_project_files", {
-            projectId: viewMode,
+          const nextProj = await invoke<FileRow[]>("list_project_files", {
+            projectId: targetMode,
           });
+          if (seq !== listSeq) return;
+          projectFiles = nextProj;
         }
       }
 
@@ -440,23 +561,26 @@
         selectedIndex = Math.max(0, visibleFiles.length - 1);
       }
     } catch (err) {
-      errorMsg = String(err);
+      if (seq === listSeq) errorMsg = String(err);
     }
   }
 
   async function switchView(next: ViewMode): Promise<void> {
     viewMode = next;
     selectedIndex = 0;
+    const seq = ++listSeq;
     try {
       if (next === "all") {
-        allFiles = await loadAllFiles(projects);
+        const nextAll = await invoke<FileRow[]>("list_all_files");
+        if (seq === listSeq) allFiles = nextAll;
       } else if (typeof next === "number") {
-        projectFiles = await invoke<FileRow[]>("list_project_files", {
+        const nextProj = await invoke<FileRow[]>("list_project_files", {
           projectId: next,
         });
+        if (seq === listSeq) projectFiles = nextProj;
       }
     } catch (err) {
-      errorMsg = String(err);
+      if (seq === listSeq) errorMsg = String(err);
     }
   }
 
@@ -554,10 +678,14 @@
     const savedScroll = preserveScroll && scroller ? scroller.scrollTop : 0;
 
     doc = next;
+    showFullPlainText = false;
     errorMsg = null;
     fileMissing = false;
     linkError = null;
     pendingUrl = null;
+    pendingUrlHost = null;
+    pendingUrlHasUserinfo = false;
+    docRenderKey += 1;
     const token = ++renderToken;
 
     await tick();
@@ -624,6 +752,7 @@
     const slots = container.querySelectorAll<HTMLElement>(
       "span.local-image-slot[data-local-image]",
     );
+    let totalDecodedBytes = 0;
     for (const slot of slots) {
       if (isStale()) return;
       const rawId = slot.dataset.localImage;
@@ -632,6 +761,13 @@
       if (!Number.isInteger(imageId) || imageId < 0) continue;
 
       const alt = slot.textContent ?? "";
+      if (totalDecodedBytes >= MAX_TOTAL_IMAGE_BYTES) {
+        slot.className = "local-image-missing";
+        slot.textContent = alt
+          ? `[image skipped (document limit): ${alt}]`
+          : "[image skipped (document limit)]";
+        continue;
+      }
       try {
         const dataUri = await invoke<string>("read_local_image", {
           fileId,
@@ -640,6 +776,15 @@
         if (isStale()) return;
         if (!SAFE_DATA_URI.test(dataUri)) {
           throw new Error("Blocked unexpected image data.");
+        }
+        const approxBytes = Math.floor((dataUri.length * 3) / 4);
+        totalDecodedBytes += approxBytes;
+        if (totalDecodedBytes > MAX_TOTAL_IMAGE_BYTES) {
+          slot.className = "local-image-missing";
+          slot.textContent = alt
+            ? `[image skipped (document limit): ${alt}]`
+            : "[image skipped (document limit)]";
+          continue;
         }
 
         const img = document.createElement("img");
@@ -660,12 +805,16 @@
 
   async function toggleDiffView(): Promise<void> {
     if (!activeDiff && activeIndexedFileId !== null) {
+      const seq = ++diffSeq;
+      const targetId = activeIndexedFileId;
       try {
-        activeDiff = await invoke<DocumentDiff | null>("get_indexed_diff", {
-          fileId: activeIndexedFileId,
+        const fetched = await invoke<DocumentDiff | null>("get_indexed_diff", {
+          fileId: targetId,
         });
+        if (seq !== diffSeq || activeIndexedFileId !== targetId) return;
+        activeDiff = fetched;
       } catch (err) {
-        errorMsg = String(err);
+        if (seq === diffSeq) errorMsg = String(err);
         return;
       }
     }
@@ -704,6 +853,7 @@
   }
 
   async function loadComments(fileId: number | null): Promise<void> {
+    const seq = ++commentsSeq;
     if (fileId === null) {
       comments = [];
       commentDraft = null;
@@ -711,9 +861,14 @@
       return;
     }
     try {
-      comments = await invoke<CommentRow[]>("list_comments", { fileId });
+      const rows = await invoke<CommentRow[]>("list_comments", { fileId });
+      if (seq === commentsSeq && activeIndexedFileId === fileId) {
+        comments = rows;
+      }
     } catch {
-      comments = [];
+      if (seq === commentsSeq && activeIndexedFileId === fileId) {
+        comments = [];
+      }
     }
   }
 
@@ -836,7 +991,9 @@
         fileId: activeIndexedFileId,
       });
       copiedFeedback = true;
-      setTimeout(() => {
+      if (copiedTimer) clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => {
+        copiedTimer = null;
         copiedFeedback = false;
       }, 1800);
     } catch (err) {
@@ -1033,23 +1190,28 @@
   ): Promise<void> {
     if (typeof index === "number") selectedIndex = index;
     const row = visibleFiles.find((f) => f.id === fileId) ?? null;
+    const seq = ++openSeq;
     loading = true;
     errorMsg = null;
     try {
       const result = await invoke<IndexedOpenResult>("open_indexed_file", {
         fileId,
       });
+      if (seq !== openSeq) return;
       activeIndexedFileId = result.indexedFileId;
       activeFileMeta = row
         ? { projectName: row.projectName, relPath: row.relPath }
         : (fallbackMeta ?? null);
       activeDiff = result.diff;
+      showAllDiffLines = false;
       showDiff = !!(result.diff && result.diff.hunkCount > 0);
       activeHunk = 0;
       commentDraft = null;
       selectedDiffRange = null;
       await applyDocument(result.document, false);
+      if (seq !== openSeq) return;
       await loadComments(result.indexedFileId);
+      if (seq !== openSeq) return;
       if (comments.some((c) => c.status !== "resolved")) {
         showComments = true;
       }
@@ -1058,29 +1220,32 @@
       }
       await refreshLists();
     } catch (err) {
-      errorMsg = String(err);
+      if (seq === openSeq) errorMsg = String(err);
     } finally {
-      loading = false;
+      if (seq === openSeq) loading = false;
     }
   }
 
   async function openBySessionFileId(fileId: number): Promise<void> {
+    const seq = ++openSeq;
     loading = true;
     errorMsg = null;
     try {
       const next = await invoke<RenderedDocument>("get_document", { fileId });
+      if (seq !== openSeq) return;
       activeIndexedFileId = null;
       activeFileMeta = null;
       activeDiff = null;
+      showAllDiffLines = false;
       showDiff = false;
       activeHunk = 0;
       showComments = false;
       await loadComments(null);
       await applyDocument(next, false);
     } catch (err) {
-      errorMsg = String(err);
+      if (seq === openSeq) errorMsg = String(err);
     } finally {
-      loading = false;
+      if (seq === openSeq) loading = false;
     }
   }
 
@@ -1088,25 +1253,29 @@
     fileId: number,
     preserveScroll: boolean,
   ): Promise<void> {
+    const seq = ++openSeq;
+    const expectedIndexed = activeIndexedFileId;
     try {
-      if (activeIndexedFileId !== null) {
+      if (expectedIndexed !== null) {
         const result = await invoke<IndexedReloadResult>(
           "reload_indexed_document",
           {
             fileId,
-            indexedFileId: activeIndexedFileId,
+            indexedFileId: expectedIndexed,
           },
         );
+        if (seq !== openSeq || activeIndexedFileId !== expectedIndexed) return;
         if (result.status === "missing") {
           fileMissing = true;
         } else if (result.status === "updated" && result.document) {
           activeDiff = result.diff;
+          showAllDiffLines = false;
           if (result.diff && result.diff.hunkCount > 0 && !showDiff) {
             showDiff = true;
             activeHunk = 0;
           }
           await applyDocument(result.document, preserveScroll);
-          await loadComments(activeIndexedFileId);
+          await loadComments(expectedIndexed);
         } else if (result.status === "unchanged" && fileMissing) {
           fileMissing = false;
         }
@@ -1114,6 +1283,7 @@
       }
 
       const result = await invoke<ReloadResult>("reload_document", { fileId });
+      if (seq !== openSeq) return;
       if (result.status === "missing") {
         fileMissing = true;
       } else if (result.status === "updated") {
@@ -1122,22 +1292,25 @@
         fileMissing = false;
       }
     } catch (err) {
-      errorMsg = String(err);
+      if (seq === openSeq) errorMsg = String(err);
     }
   }
 
   async function openFile(): Promise<void> {
     if (loading) return;
+    const seq = ++openSeq;
     loading = true;
     errorMsg = null;
     try {
       const picked = await invoke<RenderedDocument | null>(
         "pick_and_open_markdown",
       );
+      if (seq !== openSeq) return;
       if (picked) {
         activeIndexedFileId = null;
         activeFileMeta = null;
         activeDiff = null;
+        showAllDiffLines = false;
         showDiff = false;
         activeHunk = 0;
         showComments = false;
@@ -1145,13 +1318,13 @@
         await applyDocument(picked, false);
       }
     } catch (err) {
-      errorMsg = String(err);
+      if (seq === openSeq) errorMsg = String(err);
     } finally {
-      loading = false;
+      if (seq === openSeq) loading = false;
     }
   }
 
-  function handleDocumentClick(event: MouseEvent): void {
+  async function handleDocumentClick(event: MouseEvent): Promise<void> {
     const target = event.target as HTMLElement | null;
     const anchor = target?.closest("a");
     if (!anchor) return;
@@ -1164,14 +1337,26 @@
       return;
     }
 
-    lastFocusedLink = anchor;
-    linkError = null;
-    pendingUrl = href;
-    void tick().then(() => cancelBtnEl?.focus());
+    try {
+      const info = await invoke<ExternalUrlInfo>("prepare_external_link", {
+        url: href,
+      });
+      lastFocusedLink = anchor;
+      linkError = null;
+      pendingUrl = info.url;
+      pendingUrlHost = info.host;
+      pendingUrlHasUserinfo = info.hasUserinfo;
+      await tick();
+      cancelBtnEl?.focus();
+    } catch (err) {
+      errorMsg = String(err);
+    }
   }
 
   function closeLinkModal(): void {
     pendingUrl = null;
+    pendingUrlHost = null;
+    pendingUrlHasUserinfo = false;
     linkError = null;
     lastFocusedLink?.focus();
     lastFocusedLink = null;
@@ -1903,6 +2088,17 @@
               >
                 <ChevronDown size={16} strokeWidth={1.75} />
               </button>
+              {#if activeDiff.lines.length > MAX_DIFF_LINES_DEFAULT}
+                <button
+                  type="button"
+                  class="btn"
+                  onclick={() => {
+                    showAllDiffLines = !showAllDiffLines;
+                  }}
+                >
+                  {showAllDiffLines ? "Collapse context" : `Show all ${activeDiff.lines.length} lines`}
+                </button>
+              {/if}
               <button
                 type="button"
                 class="btn"
@@ -1916,7 +2112,7 @@
           </div>
 
           <div class="diff-lines" role="region" aria-label="Diff lines">
-            {#each activeDiff.lines as line, idx (idx)}
+            {#each displayedDiffEntries as { line, idx } (idx)}
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div
@@ -1961,7 +2157,23 @@
           style={`--doc-font-size: ${fontSize}px; --doc-font-family: ${docFontStack}; --doc-max-width: ${lineWidth}ch;`}
           aria-label="Plain text document"
         >
-          <pre class="plain-text">{doc.plainText}</pre>
+          {#if plainTextTruncated}
+            <div class="banner" role="status">
+              <span>
+                Showing first 256 KB of {(doc.byteLen / (1024 * 1024)).toFixed(1)} MB plain-text file.
+              </span>
+              <button
+                type="button"
+                class="btn"
+                onclick={() => {
+                  showFullPlainText = true;
+                }}
+              >
+                Show full file
+              </button>
+            </div>
+          {/if}
+          <pre class="plain-text">{displayedPlainText}</pre>
         </section>
       {:else}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -1972,7 +2184,7 @@
           bind:this={docArticleEl}
           onclick={handleDocumentClick}
         >
-          {#key doc}
+          {#key docRenderKey}
             <!-- Sanitized in Rust via comrak (unsafe = false) + ammonia strict allowlist -->
             {@html doc.html}
           {/key}
@@ -2460,6 +2672,16 @@
       <p class="dialog-copy">
         This link opens in your default browser outside this app:
       </p>
+      {#if pendingUrlHost}
+        <p class="dialog-host-line">
+          Host: <strong class="dialog-host">{pendingUrlHost}</strong>
+        </p>
+      {/if}
+      {#if pendingUrlHasUserinfo}
+        <p class="dialog-error" role="alert">
+          Warning: this URL contains credentials or text before @. Check the host above carefully.
+        </p>
+      {/if}
       <code class="dialog-url">{pendingUrl}</code>
       {#if linkError}
         <p class="dialog-error" role="alert">{linkError}</p>
@@ -3750,6 +3972,18 @@
     margin: 0;
     font-size: 13px;
     color: var(--muted);
+  }
+
+  .dialog-host-line {
+    margin: 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .dialog-host {
+    color: var(--text);
+    font-family: var(--mono-font);
+    font-weight: 600;
   }
 
   .dialog-url {

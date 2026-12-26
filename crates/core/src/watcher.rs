@@ -91,18 +91,20 @@ impl SingleFileWatcher {
                             let target_name = target.file_name();
                             for raw_path in paths {
                                 let matches_exact = &raw_path == target;
-                                let matches_canon = std::fs::canonicalize(&raw_path)
-                                    .map(|p| &p == target)
-                                    .unwrap_or(false);
-                                // Handle save-by-rename where the event reports target filename
-                                // inside the watched parent directory.
-                                let matches_in_parent = raw_path.file_name() == target_name
-                                    && raw_path
-                                        .parent()
-                                        .and_then(|p| std::fs::canonicalize(p).ok())
-                                        .as_deref()
-                                        == Some(parent.as_path());
-                                if matches_exact || matches_canon || matches_in_parent {
+                                if matches_exact {
+                                    pending.insert(target.clone(), Instant::now() + debounce);
+                                    continue;
+                                }
+                                // Skip canonicalize() for unrelated sibling files (e.g. build artifacts).
+                                if raw_path.file_name() != target_name {
+                                    continue;
+                                }
+                                let matches_in_parent = raw_path
+                                    .parent()
+                                    .and_then(|p| std::fs::canonicalize(p).ok())
+                                    .as_deref()
+                                    == Some(parent.as_path());
+                                if matches_in_parent {
                                     pending.insert(target.clone(), Instant::now() + debounce);
                                 }
                             }
@@ -259,6 +261,13 @@ impl ProjectWatcher {
                         Some(ProjectControlMsg::FsEvent(paths)) => {
                             for raw_path in paths {
                                 if !is_markdown_path(&raw_path) {
+                                    continue;
+                                }
+                                // Skip ignored build/dependency directories before hitting disk with canonicalize().
+                                if roots.iter().any(|(_, root)| {
+                                    raw_path.starts_with(root)
+                                        && path_has_ignored_dir(root, &raw_path)
+                                }) {
                                     continue;
                                 }
                                 let canonical_path = std::fs::canonicalize(&raw_path)
