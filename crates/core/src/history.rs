@@ -109,6 +109,7 @@ impl HistoryStore {
     fn configure_and_init(&self) -> Result<(), CoreError> {
         self.conn.execute_batch(
             "PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
@@ -237,23 +238,32 @@ impl HistoryStore {
     pub fn pin_reviewed_hash(&self, file_path: &Path, hash: &str) -> Result<(), CoreError> {
         let key = path_key(file_path);
         let tx = self.conn.unchecked_transaction()?;
+        let target_id: Option<i64> = tx
+            .query_row(
+                "SELECT id
+                 FROM versions
+                 WHERE file_path = ?1 AND hash = ?2
+                 ORDER BY id DESC
+                 LIMIT 1",
+                params![key.as_ref(), hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(target_id) = target_id else {
+            tx.commit()?;
+            return Ok(());
+        };
         tx.execute(
             "UPDATE versions
              SET pinned_reviewed = 0
-             WHERE file_path = ?1 AND pinned_reviewed = 1",
-            params![key.as_ref()],
+             WHERE file_path = ?1 AND pinned_reviewed = 1 AND id != ?2",
+            params![key.as_ref(), target_id],
         )?;
         tx.execute(
             "UPDATE versions
              SET pinned_reviewed = 1
-             WHERE id = (
-                 SELECT id
-                 FROM versions
-                 WHERE file_path = ?1 AND hash = ?2
-                 ORDER BY id DESC
-                 LIMIT 1
-             )",
-            params![key.as_ref(), hash],
+             WHERE id = ?1",
+            params![target_id],
         )?;
         tx.commit()?;
         Ok(())
@@ -359,6 +369,7 @@ impl HistoryStore {
         )?;
         delete_orphaned_blobs(&tx)?;
         tx.commit()?;
+        self.purge_after_delete(false)?;
         Ok(deleted)
     }
 
@@ -369,7 +380,21 @@ impl HistoryStore {
         let deleted = tx.execute("DELETE FROM versions", [])?;
         tx.execute("DELETE FROM blobs", [])?;
         tx.commit()?;
+        self.purge_after_delete(true)?;
         Ok(deleted)
+    }
+
+    fn purge_after_delete(&self, vacuum: bool) -> Result<(), CoreError> {
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        if vacuum {
+            self.conn.execute_batch("VACUUM;")?;
+            let _ = self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        }
+        Ok(())
     }
 
     pub fn has_any_version_with_hash(
@@ -463,11 +488,19 @@ fn record_version_tx(
     if let Some((latest_id, latest_hash, latest_pinned)) = &latest
         && *latest_hash == hash
     {
-        if pinned_reviewed && *latest_pinned == 0 {
+        if pinned_reviewed {
             tx.execute(
-                "UPDATE versions SET pinned_reviewed = 1 WHERE id = ?1",
-                params![latest_id],
+                "UPDATE versions
+                 SET pinned_reviewed = 0
+                 WHERE file_path = ?1 AND pinned_reviewed = 1 AND id != ?2",
+                params![file_path, latest_id],
             )?;
+            if *latest_pinned == 0 {
+                tx.execute(
+                    "UPDATE versions SET pinned_reviewed = 1 WHERE id = ?1",
+                    params![latest_id],
+                )?;
+            }
         }
         return Ok(RecordResult {
             version_id: Some(*latest_id),
@@ -506,6 +539,15 @@ fn record_version_tx(
             "INSERT INTO blobs (hash, raw_len, compressed_len, data)
              VALUES (?1, ?2, ?3, ?4)",
             params![&hash, raw_len, compressed_len, compressed],
+        )?;
+    }
+
+    if pinned_reviewed {
+        tx.execute(
+            "UPDATE versions
+             SET pinned_reviewed = 0
+             WHERE file_path = ?1 AND pinned_reviewed = 1",
+            params![file_path],
         )?;
     }
 
@@ -615,16 +657,23 @@ fn enforce_limits_inner(
     // Reclaim orphaned blobs after per-file pruning so global usage reflects live versions.
     delete_orphaned_blobs(tx)?;
 
-    // 2. Global cap: drop oldest non-pinned rows across all files while over max_total_bytes.
+    // 2. Global cap: drop oldest non-pinned, non-latest rows across all files while over
+    // max_total_bytes so every file keeps its sole current version.
     let mut total_bytes = total_blob_bytes(tx)?;
     while total_bytes > max_total_bytes {
         let candidate: Option<(i64, String)> = tx
             .query_row(
-                "SELECT id, hash
-                 FROM versions
-                 WHERE pinned_reviewed = 0
-                   AND (?1 IS NULL OR id != ?1)
-                 ORDER BY id ASC
+                "SELECT v.id, v.hash
+                 FROM versions v
+                 WHERE v.pinned_reviewed = 0
+                   AND (?1 IS NULL OR v.id != ?1)
+                   AND EXISTS (
+                       SELECT 1
+                       FROM versions newer
+                       WHERE newer.file_path = v.file_path
+                         AND newer.id > v.id
+                   )
+                 ORDER BY v.id ASC
                  LIMIT 1",
                 params![protect_version_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -924,7 +973,7 @@ mod tests {
         }
         assert_eq!(blob_count(&store), MAX_VERSIONS_PER_FILE as i64);
 
-        // Also test enforce_limits_with directly with a tight cap and all-pinned edge case.
+        // Also test enforce_limits_with directly with a tight cap and multi-pinned legacy rows.
         let small = Path::new("project/small.md");
         let s1 = store
             .record_version(small, b"s1\n", VersionSource::Outside, true)
@@ -941,6 +990,14 @@ mod tests {
             .unwrap()
             .version_id
             .unwrap();
+        // Force both s1 and s2 pinned to verify enforce_limits_with never drops any pinned row.
+        store
+            .conn
+            .execute(
+                "UPDATE versions SET pinned_reviewed = 1 WHERE id = ?1",
+                params![s1],
+            )
+            .unwrap();
 
         let tx = store.conn.transaction().unwrap();
         let pruned = enforce_limits_with(&tx, 1, u64::MAX).unwrap();
@@ -950,6 +1007,43 @@ mod tests {
         let small_versions = store.list_versions(small).unwrap();
         let small_ids: Vec<i64> = small_versions.iter().map(|v| v.id).collect();
         assert_eq!(small_ids, vec![s1, s2, s3]);
+    }
+
+    #[test]
+    fn repeated_pinned_saves_keep_only_single_pin_and_prune_past_cap() {
+        let mut store = HistoryStore::open_in_memory().unwrap();
+        let file = Path::new("project/reviewed.md");
+
+        let mut last_id = 0;
+        for i in 0..205usize {
+            let content = format!("reviewed draft {i}\n").into_bytes();
+            let res = store
+                .record_version(file, &content, VersionSource::App, true)
+                .unwrap();
+            last_id = res.version_id.unwrap();
+        }
+
+        let versions = store.list_versions(file).unwrap();
+        assert_eq!(versions.len(), MAX_VERSIONS_PER_FILE);
+        let pinned: Vec<_> = versions.iter().filter(|v| v.pinned_reviewed).collect();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].id, last_id);
+        assert_eq!(blob_count(&store), MAX_VERSIONS_PER_FILE as i64);
+
+        // Consecutive duplicate with pinned_reviewed=true keeps only that single pinned row.
+        let latest_bytes = format!("reviewed draft {}\n", 204).into_bytes();
+        let dup = store
+            .record_version(file, &latest_bytes, VersionSource::App, true)
+            .unwrap();
+        assert!(dup.deduplicated);
+        let pinned_after: Vec<_> = store
+            .list_versions(file)
+            .unwrap()
+            .into_iter()
+            .filter(|v| v.pinned_reviewed)
+            .collect();
+        assert_eq!(pinned_after.len(), 1);
+        assert_eq!(pinned_after[0].id, last_id);
     }
 
     #[test]
@@ -974,8 +1068,8 @@ mod tests {
         let unique_b = mk_payload(2);
         let unique_c = mk_payload(3);
 
-        // v1 (pinned) on A, v2 (unpinned, shared blob) on A, v3 (unpinned, unique) on B,
-        // v4 (unpinned, shared blob) on C, v5 (unpinned, unique) on C.
+        // v1 (pinned) on A, v2 (unpinned, shared blob) on A, v3 (unpinned, quiet sole latest) on B,
+        // v4 (unpinned, shared blob) on C, v5 (unpinned, latest tiny) on A, v6 (unpinned, latest) on C.
         let v1_pinned = store
             .record_version(file_a, &mk_payload(9), VersionSource::Outside, true)
             .unwrap()
@@ -986,7 +1080,7 @@ mod tests {
             .unwrap()
             .version_id
             .unwrap();
-        let v3_b = store
+        let v3_b_quiet_latest = store
             .record_version(file_b, &unique_b, VersionSource::Outside, false)
             .unwrap()
             .version_id
@@ -996,26 +1090,30 @@ mod tests {
             .unwrap()
             .version_id
             .unwrap();
-        let v5_c = store
+        let v5_a_latest = store
+            .record_version(file_a, b"latest a\n", VersionSource::Outside, false)
+            .unwrap()
+            .version_id
+            .unwrap();
+        let v6_c_latest = store
             .record_version(file_c, &unique_c, VersionSource::Outside, false)
             .unwrap()
             .version_id
             .unwrap();
 
         let status_before = store.status().unwrap();
-        assert_eq!(status_before.total_versions, 5);
-        assert_eq!(blob_count(&store), 4);
+        assert_eq!(status_before.total_versions, 6);
+        assert_eq!(blob_count(&store), 5);
 
-        // Cap sized to allow ~2 blobs; oldest unpinned rows drop first until under cap,
-        // while v1_pinned is preserved.
-        let cap = status_before.total_bytes / 2;
+        // Tight cap forces global pruning: v2_shared_a and v4_shared_c drop and free the shared
+        // blob, while v1_pinned and each file's latest row (v3_b_quiet_latest, v5_a_latest,
+        // v6_c_latest) are preserved.
+        let cap = status_before.total_bytes / 10;
         let tx = store.conn.transaction().unwrap();
         let pruned = enforce_limits_with(&tx, MAX_VERSIONS_PER_FILE, cap).unwrap();
         tx.commit().unwrap();
 
-        // v2 (shared blob still used by v4) frees 0 bytes so v3 (unique_b) must also drop,
-        // then v4 drops and frees shared blob, bringing total <= cap (v1_pinned + v5_c).
-        assert_eq!(pruned, 3);
+        assert_eq!(pruned, 2);
         let remaining_ids: Vec<i64> = {
             let mut stmt = store
                 .conn
@@ -1026,12 +1124,13 @@ mod tests {
                 .map(|r| r.unwrap())
                 .collect()
         };
-        assert_eq!(remaining_ids, vec![v1_pinned, v5_c]);
+        assert_eq!(
+            remaining_ids,
+            vec![v1_pinned, v3_b_quiet_latest, v5_a_latest, v6_c_latest]
+        );
         assert!(!remaining_ids.contains(&v2_shared_a));
-        assert!(!remaining_ids.contains(&v3_b));
         assert!(!remaining_ids.contains(&v4_shared_c));
-        assert_eq!(blob_count(&store), 2);
-        assert!(store.status().unwrap().total_bytes <= cap);
+        assert_eq!(blob_count(&store), 4);
     }
 
     #[test]
@@ -1082,7 +1181,15 @@ mod tests {
 
     #[test]
     fn delete_file_and_delete_all_remove_orphaned_blobs_and_preserve_enabled() {
-        let mut store = HistoryStore::open_in_memory().unwrap();
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("history.db");
+        let mut store = HistoryStore::open(&db_path).unwrap();
+        let secure_delete: i64 = store
+            .conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(secure_delete, 1);
+
         let file_a = Path::new("project/a.md");
         let file_b = Path::new("project/b.md");
 
@@ -1102,6 +1209,7 @@ mod tests {
         assert_eq!(deleted_a, 2);
         assert_eq!(version_count(&store), 1);
         assert_eq!(blob_count(&store), 1); // "shared\n" kept for file_b
+        assert!(store.check_healthy().is_ok());
 
         store.set_enabled(false).unwrap();
         let deleted_all = store.delete_all_history().unwrap();
@@ -1109,6 +1217,7 @@ mod tests {
         assert_eq!(version_count(&store), 0);
         assert_eq!(blob_count(&store), 0);
         assert!(!store.is_enabled().unwrap());
+        assert!(store.check_healthy().is_ok());
     }
 
     #[test]
@@ -1169,6 +1278,13 @@ mod tests {
 
         // Pinning v2_hash should unpin v3 and pin v2.
         store.pin_reviewed_hash(file, &v2_hash).unwrap();
+        let list = store.list_versions(file).unwrap();
+        assert!(!list.iter().find(|v| v.id == v1).unwrap().pinned_reviewed);
+        assert!(list.iter().find(|v| v.id == v2).unwrap().pinned_reviewed);
+        assert!(!list.iter().find(|v| v.id == v3).unwrap().pinned_reviewed);
+
+        // Pinning an unknown hash must leave the existing pin untouched.
+        store.pin_reviewed_hash(file, "nonexistent-hash").unwrap();
         let list = store.list_versions(file).unwrap();
         assert!(!list.iter().find(|v| v.id == v1).unwrap().pinned_reviewed);
         assert!(list.iter().find(|v| v.id == v2).unwrap().pinned_reviewed);
