@@ -157,7 +157,7 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 4px 6px 8px;
+    padding: 4px 8px 8px;
   }
 
   .file-list-inner {
@@ -172,12 +172,13 @@
 
   .file-row {
     appearance: none;
+    position: relative;
     width: 100%;
     border: 1px solid transparent;
     background: transparent;
     color: var(--text);
     border-radius: 10px;
-    padding: 6px 9px;
+    padding: 6px 9px 6px 11px;
     display: flex;
     align-items: flex-start;
     gap: 7px;
@@ -197,8 +198,19 @@
   }
 
   .file-row.selected {
-    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-    background: color-mix(in srgb, var(--accent) 12%, var(--glass-control));
+    background: color-mix(in srgb, var(--accent) 13%, var(--glass-control-hover));
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--glass-border));
+  }
+
+  .file-row.selected::before {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 10px;
+    bottom: 10px;
+    width: 3px;
+    border-radius: 3px;
+    background: var(--accent);
   }
 
   .status-glyph {
@@ -218,7 +230,8 @@
   .status-glyph.changed {
     color: var(--accent);
     font-weight: 700;
-    font-size: 13px;
+    font-size: 14px;
+    line-height: 17px;
   }
 
   .file-row-main {
@@ -238,7 +251,7 @@
 
   .file-row-name {
     font-size: 13px;
-    font-weight: 550;
+    font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
