@@ -135,8 +135,9 @@
   }
 
   function isRowSelected(item: FileRow, idx: number): boolean {
-    if (selectedIdSet.has(item.id)) return true;
-    if (selectedIds !== undefined && selectedIds.length > 0) return false;
+    if (selectedIds !== undefined) {
+      return selectedIdSet.has(item.id);
+    }
     return idx === selectedIndex || item.id === activeFileId;
   }
 
@@ -147,6 +148,7 @@
         ? current.filter((id) => id !== item.id)
         : [...current, item.id];
       onSelectionChange?.(next, idx);
+      onSelect(idx);
       return;
     }
     if (event.shiftKey && items.length > 0) {
@@ -156,6 +158,7 @@
       const hi = Math.max(anchor, idx);
       const rangeIds = items.slice(lo, hi + 1).map((row) => row.id);
       onSelectionChange?.(rangeIds, anchor);
+      onSelect(idx);
       return;
     }
     onSelectionChange?.([item.id], idx);
@@ -168,13 +171,14 @@
     idx: number,
     event: MouseEvent,
   ): void {
+    if (!onRowContextMenu) return;
     event.preventDefault();
     event.stopPropagation();
     if (!selectedIdSet.has(item.id)) {
       onSelectionChange?.([item.id], idx);
       onSelect(idx);
     }
-    onRowContextMenu?.(item, idx, event);
+    onRowContextMenu(item, idx, event);
   }
 </script>
 

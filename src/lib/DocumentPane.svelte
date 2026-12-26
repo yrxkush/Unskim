@@ -157,6 +157,8 @@
   let lastPlainDocKey = "";
   let lastRestoredIdentity = "";
   let restoringScroll = false;
+  let restoreToken = 0;
+  let restoreRafId: number | null = null;
   let lastNotifiedVisibleKey = "";
 
   let isEditing = $derived(
@@ -318,18 +320,51 @@
     const id = docIdentity;
     if (!el || isEditing) {
       lastRestoredIdentity = "";
+      restoreToken += 1;
+      if (restoreRafId !== null) {
+        cancelAnimationFrame(restoreRafId);
+        restoreRafId = null;
+      }
+      restoringScroll = false;
       return;
     }
     if (id === lastRestoredIdentity) return;
     lastRestoredIdentity = id;
+    const token = ++restoreToken;
+    if (restoreRafId !== null) {
+      cancelAnimationFrame(restoreRafId);
+      restoreRafId = null;
+    }
     const targetScroll = untrack(() => pane.scrollTop);
     restoringScroll = true;
     void tick().then(() => {
+      if (token !== restoreToken) return;
       if (bodyEl === el && docIdentity === id) {
         el.scrollTop = Math.max(0, targetScroll);
       }
-      restoringScroll = false;
+      if (typeof requestAnimationFrame === "function") {
+        restoreRafId = requestAnimationFrame(() => {
+          restoreRafId = null;
+          if (token === restoreToken) {
+            restoringScroll = false;
+          }
+        });
+      } else {
+        restoringScroll = false;
+      }
     });
+  });
+
+  // Cancel any pending scroll-restore frame on unmount.
+  $effect(() => {
+    return () => {
+      restoreToken += 1;
+      if (restoreRafId !== null) {
+        cancelAnimationFrame(restoreRafId);
+        restoreRafId = null;
+      }
+      restoringScroll = false;
+    };
   });
 
   // Observe pane visibility inside the outer strip (or viewport when omitted).
@@ -342,12 +377,23 @@
     }
     const observer = new IntersectionObserver(
       (entries) => {
-        const entry = entries[0];
-        isIntersecting = Boolean(entry?.isIntersecting);
+        const entry = entries[entries.length - 1];
+        if (!entry) {
+          isIntersecting = false;
+          return;
+        }
+        const rootWidth = entry.rootBounds?.width;
+        const coversViewportWidth =
+          rootWidth !== undefined &&
+          rootWidth > 0 &&
+          entry.boundingClientRect.width >= rootWidth;
+        isIntersecting =
+          entry.isIntersecting &&
+          (entry.intersectionRatio >= 0.25 || coversViewportWidth);
       },
       {
         root: stripRootEl ?? null,
-        threshold: 0.25,
+        threshold: [0, 0.05, 0.25],
       },
     );
     observer.observe(el);
@@ -357,7 +403,7 @@
     };
   });
 
-  // Mark indexed file read when genuinely visible and not yet marked.
+  // Mark indexed file read when genuinely visible, loaded, and not yet marked.
   $effect(() => {
     const fileId = pane.indexedFileId;
     const visibleNow =
@@ -365,7 +411,11 @@
       !isMinimized &&
       !isHiddenByMax &&
       fileId !== null &&
-      !pane.visibleMarkedRead;
+      !pane.visibleMarkedRead &&
+      !pane.loading &&
+      pane.document !== null &&
+      !pane.errorMsg &&
+      !pane.fileMissing;
 
     if (!visibleNow) {
       if (!isIntersecting || isMinimized || isHiddenByMax || fileId === null) {
