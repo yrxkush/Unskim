@@ -203,32 +203,11 @@ mod macos {
         }
     }
 
-    fn apply_content_corner_clip(ns_window: *mut c_void) -> f64 {
-        let radius = window_corner_radius(ns_window);
-        if ns_window.is_null() {
-            return radius;
+    unsafe fn clip_layer_to_radius(layer: *mut c_void, radius: f64) -> bool {
+        if layer.is_null() {
+            return false;
         }
         unsafe {
-            let content_view = send_obj(ns_window, sel_registerName(c"contentView".as_ptr()));
-            if content_view.is_null() {
-                return radius;
-            }
-
-            let sel_layer = sel_registerName(c"layer".as_ptr());
-            let mut layer = send_obj(content_view, sel_layer);
-            if layer.is_null() {
-                let sel_wants_layer = sel_registerName(c"setWantsLayer:".as_ptr());
-                if responds_to(content_view, sel_wants_layer) {
-                    let msg_set_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, c_schar) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    msg_set_bool(content_view, sel_wants_layer, 1);
-                }
-                layer = send_obj(content_view, sel_layer);
-            }
-            if layer.is_null() {
-                return radius;
-            }
-
             let mut changed = false;
             let should_mask = radius > 0.0;
 
@@ -282,6 +261,52 @@ mod macos {
                 }
             }
 
+            changed
+        }
+    }
+
+    unsafe fn ensure_view_layer(view: *mut c_void) -> *mut c_void {
+        if view.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe {
+            let sel_layer = sel_registerName(c"layer".as_ptr());
+            let mut layer = send_obj(view, sel_layer);
+            if layer.is_null() {
+                let sel_wants_layer = sel_registerName(c"setWantsLayer:".as_ptr());
+                if responds_to(view, sel_wants_layer) {
+                    let msg_set_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, c_schar) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    msg_set_bool(view, sel_wants_layer, 1);
+                }
+                layer = send_obj(view, sel_layer);
+            }
+            layer
+        }
+    }
+
+    fn apply_content_corner_clip(ns_window: *mut c_void) -> f64 {
+        let radius = window_corner_radius(ns_window);
+        if ns_window.is_null() {
+            return radius;
+        }
+        unsafe {
+            let content_view = send_obj(ns_window, sel_registerName(c"contentView".as_ptr()));
+            if content_view.is_null() {
+                return radius;
+            }
+
+            let content_layer = ensure_view_layer(content_view);
+            let mut changed = clip_layer_to_radius(content_layer, radius);
+
+            // Also clip NSThemeFrame (contentView.superview) so CUIWindowFrameLayer and
+            // titlebar backdrop sublayers cannot bleed square corners past contentView.
+            let superview = send_obj(content_view, sel_registerName(c"superview".as_ptr()));
+            if !superview.is_null() {
+                let frame_layer = ensure_view_layer(superview);
+                changed |= clip_layer_to_radius(frame_layer, radius);
+            }
+
             if changed {
                 let sel_invalidate = sel_registerName(c"invalidateShadow".as_ptr());
                 if responds_to(ns_window, sel_invalidate) {
@@ -309,7 +334,8 @@ mod macos {
     ) -> AppearanceCapabilities {
         let reduce = reduce_transparency_enabled();
         let active_translucent = translucent && !reduce;
-        // Never pass radius 0: macOS can get stuck with blur disabled. Clamp minimum to 1.
+        // Disable WindowServer background blur completely (0) when solid so no blurred
+        // rectangle or rim peeks past the rounded window corners.
         let safe_radius = blur_radius.clamp(MIN_BLUR_RADIUS, MAX_BLUR_RADIUS) as c_int;
         let ns_win = window.ns_window().ok();
 
@@ -319,11 +345,7 @@ mod macos {
             let corner_radius = if let Some(ns_win) = ns_win {
                 let clipped_radius = apply_content_corner_clip(ns_win);
                 if let Some(win_id) = ns_window_number(ns_win) {
-                    let radius = if active_translucent {
-                        safe_radius
-                    } else {
-                        MIN_BLUR_RADIUS as c_int
-                    };
+                    let radius = if active_translucent { safe_radius } else { 0 };
                     unsafe {
                         let cid = (syms.main_connection_id)();
                         let _ = (syms.set_background_blur_radius)(cid, win_id, radius);
