@@ -1367,8 +1367,6 @@
     overflow-x: hidden;
     padding: 24px;
     background: var(--reader);
-    content-visibility: auto;
-    contain-intrinsic-size: auto 440px;
   }
 
   .pane-body.is-editing {
