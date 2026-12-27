@@ -46,6 +46,13 @@
     playDropSettle,
     prefersReducedMotion,
   } from "$lib/motion";
+  import {
+    SPRING_SHEET,
+    isSpringSettled,
+    scheduleSpringTask,
+    stepSpring,
+    type Spring,
+  } from "$lib/spring";
 
   const AUTO_SCROLL_EDGE_PX = 64;
   const AUTO_SCROLL_MAX_PX = 16;
@@ -355,9 +362,77 @@
     return {
       duration,
       easing: motionEase,
-      css: (t) => `opacity: ${t}; transform: scale(${0.97 + 0.03 * t});`,
+      // Opacity + translate only (never scale text).
+      css: (t) => `opacity: ${t}; transform: translate3d(0, ${(1 - t) * 10}px, 0);`,
     };
   }
+
+  // FLIP transform springs for minimise/restore (avoids animating `width` and reflowing 7 panes).
+  const flipSprings = new Map<string, Spring>();
+  let stopFlipLoop: (() => void) | null = null;
+  let lastMinimizedSig = "";
+
+  function kickFlipLoop(): void {
+    if (stopFlipLoop) return;
+    stopFlipLoop = scheduleSpringTask((dt) => {
+      let anyActive = false;
+      for (const [key, spring] of flipSprings) {
+        const el = cardEls.get(key);
+        if (!el) {
+          flipSprings.delete(key);
+          continue;
+        }
+        stepSpring(
+          spring,
+          0,
+          SPRING_SHEET.response,
+          SPRING_SHEET.bounce,
+          dt,
+        );
+        if (isSpringSettled(spring, 0)) {
+          el.style.transform = "";
+          flipSprings.delete(key);
+        } else {
+          el.style.transform = `translate3d(${spring.x.toFixed(2)}px, 0, 0)`;
+          anyActive = true;
+        }
+      }
+      if (!anyActive) {
+        stopFlipLoop = null;
+      }
+      return anyActive;
+    });
+  }
+
+  $effect.pre(() => {
+    const sig = minimizedIds.map((id) => toKey(id)).join("\0");
+    if (sig === lastMinimizedSig) return;
+    const isInitial = lastMinimizedSig === "";
+    lastMinimizedSig = sig;
+    if (isInitial || prefersReducedMotion() || dragState !== null) return;
+
+    const prevLefts = new Map<string, number>();
+    for (const [key, el] of cardEls) {
+      prevLefts.set(key, el.offsetLeft);
+    }
+    void tick().then(() => {
+      let started = false;
+      for (const [key, prevLeft] of prevLefts) {
+        const el = cardEls.get(key);
+        if (!el) continue;
+        const dx = prevLeft - el.offsetLeft;
+        const existing = flipSprings.get(key);
+        if (Math.abs(dx) < 0.5 && !existing) continue;
+        const spring: Spring = existing
+          ? { x: existing.x + dx, v: existing.v }
+          : { x: dx, v: 0 };
+        flipSprings.set(key, spring);
+        el.style.transform = `translate3d(${spring.x.toFixed(2)}px, 0, 0)`;
+        started = true;
+      }
+      if (started) kickFlipLoop();
+    });
+  });
 
   export function focusItem(id: Id): void {
     const key = toKey(id);
@@ -864,6 +939,9 @@
   onMount(() => {
     return () => {
       clearDragListeners();
+      stopFlipLoop?.();
+      stopFlipLoop = null;
+      flipSprings.clear();
       if (syncTimer !== null) {
         clearTimeout(syncTimer);
         syncTimer = null;
@@ -1115,14 +1193,23 @@
     height: 100%;
     flex-shrink: 0;
     display: flex;
-    transform-origin: center center;
-    transition: width var(--motion-duration, 200ms)
+    contain: layout paint style;
+  }
+
+  .card-slot::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 8px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--motion-duration, 200ms)
       var(--motion-ease, cubic-bezier(0.2, 0, 0, 1));
   }
 
-  .cards-stage.is-resizing .card-slot,
-  .cards-stage.is-dragging .card-slot {
-    transition: none;
+  .card-slot.slot-dragging::after {
+    opacity: 1;
   }
 
   .card-slot.slot-fill {
@@ -1182,8 +1269,6 @@
     border: 1px solid var(--line);
     background: var(--reader);
     overflow: hidden;
-    transition: box-shadow var(--motion-duration, 200ms)
-      var(--motion-ease, cubic-bezier(0.2, 0, 0, 1));
   }
 
   .tiled-card.has-accent {
@@ -1195,7 +1280,6 @@
   }
 
   .tiled-card.card-dragging {
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
     border-color: var(--accent);
   }
 

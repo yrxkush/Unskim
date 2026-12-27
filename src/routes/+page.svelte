@@ -5448,6 +5448,7 @@
   }
 
   .col-reader {
+    position: relative;
     flex: 1;
     min-width: 0;
     min-height: 0;
@@ -5952,7 +5953,14 @@
   }
 
   .reader-strip-wrap.hidden {
-    display: none;
+    visibility: hidden;
+    pointer-events: none;
+    position: absolute;
+    top: 52px;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    opacity: 0;
   }
 
   .minimized-label {

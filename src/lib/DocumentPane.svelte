@@ -1174,6 +1174,7 @@
     flex-direction: column;
     background: var(--reader);
     color: var(--text);
+    contain: layout paint style;
   }
 
   .document-pane.translucent {
@@ -1366,6 +1367,8 @@
     overflow-x: hidden;
     padding: 24px;
     background: var(--reader);
+    content-visibility: auto;
+    contain-intrinsic-size: auto 440px;
   }
 
   .pane-body.is-editing {
@@ -1373,6 +1376,7 @@
     padding: 0;
     display: flex;
     flex-direction: column;
+    content-visibility: visible;
   }
 
   .editor-host-wrap {
