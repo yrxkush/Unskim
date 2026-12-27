@@ -7,10 +7,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
 use crate::comments::{CommentRow, CommentStatus, find_quote_anchor};
+use crate::provenance::{ProvenanceInput, ProvenanceRecord, ProvenanceSource, ProvenanceSummary};
+use crate::reality::RealityReport;
 use crate::registry::read_file_bytes_contained;
 use crate::render::MAX_RENDER_BYTES;
+use crate::triage::{ReviewState, TriageLevel, normalize_tag};
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
+const MAX_TAGS_PER_FILE: usize = 16;
 
 pub const DEFAULT_SIDEBAR_WIDTH: u32 = 260;
 pub const MIN_SIDEBAR_WIDTH: u32 = 200;
@@ -96,6 +100,26 @@ pub struct FileRow {
     pub diff_removed: usize,
     #[serde(default)]
     pub preview_text: String,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub triage_level: TriageLevel,
+    #[serde(default)]
+    pub triage_reason: Option<String>,
+    #[serde(default)]
+    pub triage_override: Option<TriageLevel>,
+    #[serde(default)]
+    pub review_state: ReviewState,
+    #[serde(default)]
+    pub stack_key: Option<String>,
+    #[serde(default)]
+    pub stack_rank: i32,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub provenance: Option<ProvenanceSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -284,13 +308,63 @@ impl Database {
                     modified_at INTEGER NOT NULL,
                     missing INTEGER NOT NULL DEFAULT 0,
                     diff_added INTEGER NOT NULL DEFAULT 0,
-                    diff_removed INTEGER NOT NULL DEFAULT 0
+                    diff_removed INTEGER NOT NULL DEFAULT 0,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    triage_level TEXT NOT NULL DEFAULT 'none'
+                        CHECK (triage_level IN ('none', 'fyi', 'decision')),
+                    triage_reason TEXT,
+                    triage_override TEXT
+                        CHECK (triage_override IN ('fyi', 'decision') OR triage_override IS NULL),
+                    review_state TEXT NOT NULL DEFAULT 'none'
+                        CHECK (review_state IN ('none', 'awaiting', 'approved', 'changes_requested')),
+                    stack_key TEXT,
+                    stack_rank INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_files_project_state
                     ON files(project_id, missing, read_hash, current_hash);
                 CREATE INDEX IF NOT EXISTS idx_files_modified
                     ON files(missing, modified_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_files_triage
+                    ON files(archived, pinned DESC, triage_level, modified_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_files_stack
+                    ON files(project_id, stack_key);
+
+                CREATE TABLE IF NOT EXISTS tags (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE
+                );
+
+                CREATE TABLE IF NOT EXISTS file_tags (
+                    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                    tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+                    PRIMARY KEY (file_id, tag_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS file_provenance (
+                    id INTEGER PRIMARY KEY,
+                    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                    agent TEXT,
+                    repo_name TEXT,
+                    git_branch TEXT,
+                    session_id TEXT,
+                    prompt_summary TEXT,
+                    source TEXT NOT NULL CHECK (source IN ('frontmatter', 'sidecar', 'cli', 'inferred')),
+                    content_hash TEXT,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_provenance_file
+                    ON file_provenance(file_id, created_at DESC, id DESC);
+
+                CREATE TABLE IF NOT EXISTS reality_cache (
+                    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                    content_hash TEXT NOT NULL,
+                    repo_stamp TEXT NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    checked_at INTEGER NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
@@ -324,7 +398,7 @@ impl Database {
                     tokenize = 'unicode61'
                 );
 
-                PRAGMA user_version = 5;",
+                PRAGMA user_version = 6;",
             )?;
             tx.commit()?;
         } else if version < SCHEMA_VERSION {
@@ -380,6 +454,59 @@ impl Database {
                         tokenize = 'unicode61'
                     );
                     PRAGMA user_version = 5;",
+                )?;
+            }
+            if version < 6 {
+                tx.execute_batch(
+                    "ALTER TABLE files ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+                    ALTER TABLE files ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+                    ALTER TABLE files ADD COLUMN triage_level TEXT NOT NULL DEFAULT 'none'
+                        CHECK (triage_level IN ('none', 'fyi', 'decision'));
+                    ALTER TABLE files ADD COLUMN triage_reason TEXT;
+                    ALTER TABLE files ADD COLUMN triage_override TEXT
+                        CHECK (triage_override IN ('fyi', 'decision') OR triage_override IS NULL);
+                    ALTER TABLE files ADD COLUMN review_state TEXT NOT NULL DEFAULT 'none'
+                        CHECK (review_state IN ('none', 'awaiting', 'approved', 'changes_requested'));
+                    ALTER TABLE files ADD COLUMN stack_key TEXT;
+                    ALTER TABLE files ADD COLUMN stack_rank INTEGER NOT NULL DEFAULT 0;
+
+                    CREATE INDEX IF NOT EXISTS idx_files_triage
+                        ON files(archived, pinned DESC, triage_level, modified_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_files_stack
+                        ON files(project_id, stack_key);
+
+                    CREATE TABLE IF NOT EXISTS tags (
+                        id INTEGER PRIMARY KEY,
+                        name TEXT NOT NULL UNIQUE
+                    );
+                    CREATE TABLE IF NOT EXISTS file_tags (
+                        file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                        tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+                        PRIMARY KEY (file_id, tag_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS file_provenance (
+                        id INTEGER PRIMARY KEY,
+                        file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                        agent TEXT,
+                        repo_name TEXT,
+                        git_branch TEXT,
+                        session_id TEXT,
+                        prompt_summary TEXT,
+                        source TEXT NOT NULL CHECK (source IN ('frontmatter', 'sidecar', 'cli', 'inferred')),
+                        content_hash TEXT,
+                        created_at INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_provenance_file
+                        ON file_provenance(file_id, created_at DESC, id DESC);
+                    CREATE TABLE IF NOT EXISTS reality_cache (
+                        file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                        content_hash TEXT NOT NULL,
+                        repo_stamp TEXT NOT NULL,
+                        summary_json TEXT NOT NULL,
+                        checked_at INTEGER NOT NULL
+                    );
+
+                    PRAGMA user_version = 6;",
                 )?;
             }
             tx.commit()?;
@@ -488,9 +615,9 @@ impl Database {
                 p.name,
                 p.initial_scan_completed,
                 p.muted,
-                SUM(CASE WHEN f.id IS NOT NULL AND f.missing = 0 AND f.read_hash IS NULL THEN 1 ELSE 0 END),
-                SUM(CASE WHEN f.id IS NOT NULL AND f.missing = 0 AND f.read_hash IS NOT NULL AND f.read_hash != f.current_hash THEN 1 ELSE 0 END),
-                SUM(CASE WHEN f.id IS NOT NULL AND f.missing = 0 THEN 1 ELSE 0 END)
+                SUM(CASE WHEN f.id IS NOT NULL AND f.missing = 0 AND f.archived = 0 AND f.read_hash IS NULL THEN 1 ELSE 0 END),
+                SUM(CASE WHEN f.id IS NOT NULL AND f.missing = 0 AND f.archived = 0 AND f.read_hash IS NOT NULL AND f.read_hash != f.current_hash THEN 1 ELSE 0 END),
+                SUM(CASE WHEN f.id IS NOT NULL AND f.missing = 0 AND f.archived = 0 THEN 1 ELSE 0 END)
              FROM projects p
              LEFT JOIN files f ON f.project_id = p.id
              GROUP BY p.id
@@ -1113,16 +1240,19 @@ impl Database {
             "SELECT
                 f.id, f.project_id, p.name, f.rel_path, f.file_name,
                 f.size, f.modified_at, f.read_hash, f.current_hash, f.missing,
-                f.diff_added, f.diff_removed, substr(COALESCE(si.content, ''), 1, 512)
+                f.diff_added, f.diff_removed, substr(COALESCE(si.content, ''), 1, 512),
+                f.archived, f.pinned, f.triage_level, f.triage_reason, f.triage_override,
+                f.review_state, f.stack_key, f.stack_rank
              FROM files f
              JOIN projects p ON p.id = f.project_id
              LEFT JOIN search_index si ON si.rowid = f.id
              WHERE f.missing = 0
-             ORDER BY f.modified_at DESC, f.id DESC",
+             ORDER BY f.pinned DESC, f.modified_at DESC, f.id DESC",
         )?;
         let mut rows = stmt
             .query_map([], map_file_row)?
             .collect::<Result<Vec<_>, _>>()?;
+        self.hydrate_file_rows(&mut rows)?;
         sort_file_rows(&mut rows, &self.current_sort_by());
         Ok(rows)
     }
@@ -1132,18 +1262,22 @@ impl Database {
             "SELECT
                 f.id, f.project_id, p.name, f.rel_path, f.file_name,
                 f.size, f.modified_at, f.read_hash, f.current_hash, f.missing,
-                f.diff_added, f.diff_removed, substr(COALESCE(si.content, ''), 1, 512)
+                f.diff_added, f.diff_removed, substr(COALESCE(si.content, ''), 1, 512),
+                f.archived, f.pinned, f.triage_level, f.triage_reason, f.triage_override,
+                f.review_state, f.stack_key, f.stack_rank
              FROM files f
              JOIN projects p ON p.id = f.project_id
              LEFT JOIN search_index si ON si.rowid = f.id
              WHERE f.missing = 0
                AND p.muted = 0
-               AND (f.read_hash IS NULL OR f.read_hash != f.current_hash)
-             ORDER BY f.modified_at DESC, f.id DESC",
+               AND f.archived = 0
+               AND (f.read_hash IS NULL OR f.read_hash != f.current_hash OR f.pinned = 1)
+             ORDER BY f.pinned DESC, f.modified_at DESC, f.id DESC",
         )?;
         let mut rows = stmt
             .query_map([], map_file_row)?
             .collect::<Result<Vec<_>, _>>()?;
+        self.hydrate_file_rows(&mut rows)?;
         sort_file_rows(&mut rows, &self.current_sort_by());
         Ok(rows)
     }
@@ -1153,12 +1287,15 @@ impl Database {
             "SELECT
                 f.id, f.project_id, p.name, f.rel_path, f.file_name,
                 f.size, f.modified_at, f.read_hash, f.current_hash, f.missing,
-                f.diff_added, f.diff_removed, substr(COALESCE(si.content, ''), 1, 512)
+                f.diff_added, f.diff_removed, substr(COALESCE(si.content, ''), 1, 512),
+                f.archived, f.pinned, f.triage_level, f.triage_reason, f.triage_override,
+                f.review_state, f.stack_key, f.stack_rank
              FROM files f
              JOIN projects p ON p.id = f.project_id
              LEFT JOIN search_index si ON si.rowid = f.id
              WHERE f.project_id = ?1 AND f.missing = 0
              ORDER BY
+               f.pinned DESC,
                CASE
                  WHEN f.read_hash IS NULL THEN 0
                  WHEN f.read_hash != f.current_hash THEN 1
@@ -1170,8 +1307,74 @@ impl Database {
         let mut rows = stmt
             .query_map(params![project_id], map_file_row)?
             .collect::<Result<Vec<_>, _>>()?;
+        self.hydrate_file_rows(&mut rows)?;
         sort_file_rows(&mut rows, &self.current_sort_by());
         Ok(rows)
+    }
+
+    /// Batch-loads tags and latest provenance for `rows` in two constant queries (zero N+1).
+    fn hydrate_file_rows(&self, rows: &mut [FileRow]) -> Result<(), CoreError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut tags_map: HashMap<i64, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT ft.file_id, t.name
+                 FROM file_tags ft
+                 JOIN tags t ON t.id = ft.tag_id
+                 ORDER BY t.name ASC",
+            )?;
+            let iter = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for item in iter {
+                let (fid, name) = item?;
+                tags_map.entry(fid).or_default().push(name);
+            }
+        }
+
+        let mut prov_map: HashMap<i64, ProvenanceSummary> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT fp.file_id, fp.agent, fp.git_branch, fp.session_id
+                 FROM file_provenance fp
+                 INNER JOIN (
+                     SELECT file_id, MAX(id) AS max_id
+                     FROM file_provenance
+                     GROUP BY file_id
+                 ) latest ON latest.max_id = fp.id",
+            )?;
+            let iter = stmt.query_map([], |row| {
+                let session: Option<String> = row.get(3)?;
+                let session_short = session
+                    .as_deref()
+                    .map(|s| s.chars().take(8).collect::<String>())
+                    .filter(|s| !s.is_empty());
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    ProvenanceSummary {
+                        agent: row.get(1)?,
+                        git_branch: row.get(2)?,
+                        session_short,
+                    },
+                ))
+            })?;
+            for item in iter {
+                let (fid, summary) = item?;
+                prov_map.insert(fid, summary);
+            }
+        }
+
+        for row in rows.iter_mut() {
+            if let Some(tags) = tags_map.remove(&row.id) {
+                row.tags = tags;
+            }
+            if let Some(prov) = prov_map.remove(&row.id) {
+                row.provenance = Some(prov);
+            }
+        }
+        Ok(())
     }
 
     pub fn get_file_target(&self, file_id: i64) -> Result<Option<IndexedFileTarget>, CoreError> {
@@ -1542,6 +1745,295 @@ impl Database {
         }
         Ok(updated)
     }
+
+    pub fn set_file_archived(&self, file_id: i64, archived: bool) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE files SET archived = ?1 WHERE id = ?2",
+            params![i64::from(archived), file_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_file_pinned(&self, file_id: i64, pinned: bool) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE files SET pinned = ?1 WHERE id = ?2",
+            params![i64::from(pinned), file_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_file_triage_auto(
+        &self,
+        file_id: i64,
+        level: TriageLevel,
+        reason: Option<&str>,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE files SET triage_level = ?1, triage_reason = ?2 WHERE id = ?3",
+            params![level.as_db(), reason, file_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_file_triage_override(
+        &self,
+        file_id: i64,
+        override_level: Option<TriageLevel>,
+    ) -> Result<(), CoreError> {
+        let val = override_level.and_then(|l| match l {
+            TriageLevel::None => None,
+            other => Some(other.as_db()),
+        });
+        self.conn.execute(
+            "UPDATE files SET triage_override = ?1 WHERE id = ?2",
+            params![val, file_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_file_review_state(&self, file_id: i64, state: ReviewState) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE files SET review_state = ?1 WHERE id = ?2",
+            params![state.as_db(), file_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_project_file_rel_paths(
+        &self,
+        project_id: i64,
+    ) -> Result<Vec<(i64, String)>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, rel_path FROM files WHERE project_id = ?1 AND missing = 0")?;
+        let rows = stmt
+            .query_map(params![project_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_file_stack_batch(
+        &self,
+        updates: &[(i64, Option<String>, i32)],
+    ) -> Result<(), CoreError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx
+                .prepare_cached("UPDATE files SET stack_key = ?1, stack_rank = ?2 WHERE id = ?3")?;
+            for (file_id, key, rank) in updates {
+                stmt.execute(params![key.as_deref(), *rank, file_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_file_tags(
+        &self,
+        file_id: i64,
+        raw_tags: &[String],
+    ) -> Result<Vec<String>, CoreError> {
+        let mut clean = Vec::new();
+        for raw in raw_tags {
+            if let Some(norm) = normalize_tag(raw)
+                && !clean.contains(&norm)
+            {
+                clean.push(norm);
+                if clean.len() >= MAX_TAGS_PER_FILE {
+                    break;
+                }
+            }
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM file_tags WHERE file_id = ?1", params![file_id])?;
+        for name in &clean {
+            tx.execute(
+                "INSERT INTO tags (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+                params![name],
+            )?;
+            let tag_id: i64 =
+                tx.query_row("SELECT id FROM tags WHERE name = ?1", params![name], |r| {
+                    r.get(0)
+                })?;
+            tx.execute(
+                "INSERT OR IGNORE INTO file_tags (file_id, tag_id) VALUES (?1, ?2)",
+                params![file_id, tag_id],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM tags WHERE NOT EXISTS (SELECT 1 FROM file_tags ft WHERE ft.tag_id = tags.id)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(clean)
+    }
+
+    pub fn list_all_tags(&self) -> Result<Vec<String>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM tags ORDER BY name ASC")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_provenance(
+        &self,
+        file_id: i64,
+        input: &ProvenanceInput,
+        content_hash: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        if input.agent.is_none()
+            && input.repo_name.is_none()
+            && input.git_branch.is_none()
+            && input.session_id.is_none()
+            && input.prompt_summary.is_none()
+        {
+            return Ok(false);
+        }
+        type LatestProvRow = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+        );
+        let latest: Option<LatestProvRow> = self
+            .conn
+            .query_row(
+                "SELECT agent, repo_name, git_branch, session_id, prompt_summary, source, content_hash
+                 FROM file_provenance
+                 WHERE file_id = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+                params![file_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((a, r, b, s, p, src, ch)) = latest
+            && a == input.agent
+            && r == input.repo_name
+            && b == input.git_branch
+            && s == input.session_id
+            && p == input.prompt_summary
+            && src == input.source.as_db()
+            && ch.as_deref() == content_hash
+        {
+            return Ok(false);
+        }
+        let now = unix_now_secs();
+        self.conn.execute(
+            "INSERT INTO file_provenance (
+                file_id, agent, repo_name, git_branch, session_id, prompt_summary,
+                source, content_hash, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                file_id,
+                input.agent.as_deref(),
+                input.repo_name.as_deref(),
+                input.git_branch.as_deref(),
+                input.session_id.as_deref(),
+                input.prompt_summary.as_deref(),
+                input.source.as_db(),
+                content_hash,
+                now,
+            ],
+        )?;
+        Ok(true)
+    }
+
+    pub fn list_provenance(&self, file_id: i64) -> Result<Vec<ProvenanceRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_id, agent, repo_name, git_branch, session_id, prompt_summary,
+                    source, content_hash, created_at
+             FROM file_provenance
+             WHERE file_id = ?1
+             ORDER BY created_at DESC, id DESC
+             LIMIT 20",
+        )?;
+        let rows = stmt
+            .query_map(params![file_id], |row| {
+                let source_raw: String = row.get(7)?;
+                Ok(ProvenanceRecord {
+                    id: row.get(0)?,
+                    file_id: row.get(1)?,
+                    agent: row.get(2)?,
+                    repo_name: row.get(3)?,
+                    git_branch: row.get(4)?,
+                    session_id: row.get(5)?,
+                    prompt_summary: row.get(6)?,
+                    source: ProvenanceSource::from_db(&source_raw),
+                    content_hash: row.get(8)?,
+                    created_at: row.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_reality_cache(
+        &self,
+        file_id: i64,
+        content_hash: &str,
+        repo_stamp: &str,
+    ) -> Result<Option<RealityReport>, CoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT summary_json FROM reality_cache
+                 WHERE file_id = ?1 AND content_hash = ?2 AND repo_stamp = ?3",
+                params![file_id, content_hash, repo_stamp],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|json| serde_json::from_str(&json).ok()))
+    }
+
+    pub fn save_reality_cache(
+        &self,
+        file_id: i64,
+        report: &RealityReport,
+    ) -> Result<(), CoreError> {
+        let json = match serde_json::to_string(report) {
+            Ok(s) if s.len() <= 256 * 1024 => s,
+            _ => return Ok(()),
+        };
+        self.conn.execute(
+            "INSERT INTO reality_cache (file_id, content_hash, repo_stamp, summary_json, checked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(file_id) DO UPDATE SET
+               content_hash = excluded.content_hash,
+               repo_stamp = excluded.repo_stamp,
+               summary_json = excluded.summary_json,
+               checked_at = excluded.checked_at",
+            params![
+                file_id,
+                &report.content_hash,
+                &report.repo_stamp,
+                &json,
+                report.checked_at,
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
@@ -1552,6 +2044,9 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
         Some(rh) if rh != current_hash => FileStatus::Changed,
         Some(_) => FileStatus::Read,
     };
+    let triage_raw: String = row.get(15)?;
+    let triage_override_raw: Option<String> = row.get(17)?;
+    let review_raw: String = row.get(18)?;
     Ok(FileRow {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -1570,6 +2065,16 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
             .flatten()
             .map(|s| extract_first_preview(&s))
             .unwrap_or_default(),
+        archived: row.get::<_, i64>(13)? != 0,
+        pinned: row.get::<_, i64>(14)? != 0,
+        triage_level: TriageLevel::from_db(&triage_raw),
+        triage_reason: row.get(16)?,
+        triage_override: triage_override_raw.as_deref().map(TriageLevel::from_db),
+        review_state: ReviewState::from_db(&review_raw),
+        stack_key: row.get(19)?,
+        stack_rank: row.get(20)?,
+        tags: Vec::new(),
+        provenance: None,
     })
 }
 
@@ -1628,6 +2133,7 @@ fn sort_file_rows(rows: &mut [FileRow], sort_by: &str) {
     if sort_by == "name" {
         rows.sort_by_cached_key(|row| {
             (
+                !row.pinned,
                 row.file_name.to_lowercase(),
                 row.rel_path.to_lowercase(),
                 row.id,

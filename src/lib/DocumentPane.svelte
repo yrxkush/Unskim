@@ -14,10 +14,13 @@
   import Minimize2 from "@lucide/svelte/icons/minimize-2";
   import Minus from "@lucide/svelte/icons/minus";
   import Pencil from "@lucide/svelte/icons/pencil";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Share from "@lucide/svelte/icons/share";
+  import ShieldCheck from "@lucide/svelte/icons/shield-check";
   import SquarePen from "@lucide/svelte/icons/square-pen";
   import Trash2 from "@lucide/svelte/icons/trash-2";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import X from "@lucide/svelte/icons/x";
   import EditorPane from "$lib/EditorPane.svelte";
   import { formatDisplayFileName } from "$lib/fileLabels";
@@ -52,6 +55,11 @@
     showStatsFooter?: boolean;
     expandFrontMatter?: boolean;
     interactiveCheckboxes?: boolean;
+    showProvenanceBar?: boolean;
+    onToggleReality?: (paneId: string) => void;
+    onRefreshReality?: (paneId: string) => void;
+    onJumpToSourceLine?: (paneId: string, line: number) => void;
+    onJumpLineConsumed?: (paneId: string) => void;
     onDragPointerDown?: (event: PointerEvent) => void;
     onDragPointerMove?: (event: PointerEvent) => void;
     onDragPointerUp?: (event: PointerEvent) => void;
@@ -124,6 +132,11 @@
     showStatsFooter = true,
     expandFrontMatter = false,
     interactiveCheckboxes = true,
+    showProvenanceBar = true,
+    onToggleReality,
+    onRefreshReality,
+    onJumpToSourceLine,
+    onJumpLineConsumed,
     onDragPointerDown,
     onDragPointerMove,
     onDragPointerUp,
@@ -174,12 +187,15 @@
   }: Props = $props();
 
   let paneEl = $state<HTMLElement | null>(null);
+  let contentRowEl = $state<HTMLDivElement | null>(null);
   let bodyEl = $state<HTMLDivElement | null>(null);
   let articleEl = $state<HTMLElement | null>(null);
   let paneWidth = $state(0);
+  let contentRowWidth = $state(0);
   let activeHeadingIdx = $state(0);
   let isIntersecting = $state(false);
   let showFullPlainText = $state(false);
+  let provExpanded = $state(false);
 
   let lastPlainDocKey = "";
   let lastRestoredIdentity = "";
@@ -229,7 +245,31 @@
   let outlineVisible = $derived(
     Boolean(pane.showOutline) && !isEditing && outlineHeadings.length > 0,
   );
-  let outlineAsPopover = $derived(paneWidth > 0 && paneWidth < 600);
+  let outlineAsPopover = $derived(contentRowWidth > 0 && contentRowWidth < 660);
+  let realityAsPopover = $derived(contentRowWidth > 0 && contentRowWidth < 740);
+  let latestProv = $derived(
+    pane.provenance && pane.provenance.length > 0 ? pane.provenance[0] : null,
+  );
+  let realityTotalCount = $derived(
+    pane.realityReport ? pane.realityReport.findings.length : 0,
+  );
+  let realityVisible = $derived(
+    Boolean(pane.showReality) && pane.indexedFileId !== null,
+  );
+  let realitySeverityLabel = (sev: string): string => {
+    switch (sev) {
+      case "outOfRoot":
+        return "Outside project";
+      case "missingPath":
+        return "Missing path";
+      case "lineOutOfRange":
+        return "Line out of range";
+      case "unknownScript":
+        return "Unknown script";
+      default:
+        return "Not yet in repo";
+    }
+  };
   let wordCount = $derived.by(() => {
     if (isEditing) {
       const txt = pane.editorCurrentText.trim();
@@ -352,15 +392,20 @@
     return comment.heading ? `${lines} · ${comment.heading}` : lines;
   }
 
-  // Track pane width so diff switches between split (>= 720px) and unified (< 720px).
+  // Track pane body width (for split vs unified diff) and outer content-row width
+  // (for side-panel docking vs popover, avoiding dock/undock ResizeObserver loops).
   $effect(() => {
-    const el = bodyEl ?? paneEl;
-    if (!el) return;
-    paneWidth = el.clientWidth;
+    const body = bodyEl ?? paneEl;
+    const row = contentRowEl ?? paneEl;
+    if (!body && !row) return;
+    if (body) paneWidth = body.clientWidth;
+    if (row) contentRowWidth = row.clientWidth;
     const ro = new ResizeObserver(() => {
-      paneWidth = el.clientWidth;
+      if (body) paneWidth = body.clientWidth;
+      if (row) contentRowWidth = row.clientWidth;
     });
-    ro.observe(el);
+    if (body) ro.observe(body);
+    if (row && row !== body) ro.observe(row);
     return () => ro.disconnect();
   });
 
@@ -667,6 +712,19 @@
     onDocumentClick?.(event);
   }
 
+  function handleArticleDblClick(event: MouseEvent): void {
+    if (!event.altKey || !onJumpToSourceLine || pane.indexedFileId === null) return;
+    const el = event.target as HTMLElement | null;
+    const block = el?.closest<HTMLElement>("[data-line-start]");
+    const raw = block?.dataset.lineStart;
+    if (!raw) return;
+    const line = Number.parseInt(raw, 10);
+    if (!Number.isFinite(line) || line < 1) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onJumpToSourceLine(pane.paneId, line);
+  }
+
   function handleBodyScroll(event: Event): void {
     if (isEditing || restoringScroll) return;
     const el = event.currentTarget as HTMLDivElement;
@@ -767,6 +825,31 @@
         </button>
       {/if}
 
+      {#if pane.indexedFileId !== null}
+        <button
+          type="button"
+          class={[
+            "reality-pill-btn",
+            {
+              active: Boolean(pane.showReality),
+              "has-issues": realityTotalCount > 0,
+            },
+          ]}
+          aria-label="Reality Check"
+          aria-pressed={Boolean(pane.showReality)}
+          title="Reality Check (⇧⌘C)"
+          data-tooltip
+          onclick={() => onToggleReality?.(pane.paneId)}
+        >
+          {#if realityTotalCount > 0}
+            <TriangleAlert size={13} strokeWidth={1.9} />
+            <span class="diff-chip-count">{realityTotalCount}</span>
+          {:else}
+            <ShieldCheck size={14} strokeWidth={1.75} />
+          {/if}
+        </button>
+      {/if}
+
       <button
         type="button"
         class={["icon-btn", { active: Boolean(pane.showOutline) }]}
@@ -862,7 +945,51 @@
     </div>
   </header>
 
-  <div class="pane-content-row">
+  {#if showProvenanceBar && latestProv}
+    <div class="prov-bar">
+      <button
+        type="button"
+        class="prov-summary-btn"
+        aria-expanded={provExpanded}
+        onclick={() => (provExpanded = !provExpanded)}
+      >
+        <span class="prov-items">
+          {#if provExpanded}
+            <ChevronDown size={12} strokeWidth={2} />
+          {:else}
+            <ChevronRight size={12} strokeWidth={2} />
+          {/if}
+          {#if latestProv.agent}
+            <span class="prov-agent">{latestProv.agent}</span>
+          {/if}
+          {#if latestProv.gitBranch}
+            <span class="prov-meta">{latestProv.gitBranch}</span>
+          {/if}
+          {#if latestProv.sessionId}
+            <span class="prov-meta prov-mono">{latestProv.sessionId.slice(0, 8)}</span>
+          {/if}
+          {#if !provExpanded && latestProv.promptSummary}
+            <span class="prov-prompt">“{latestProv.promptSummary}”</span>
+          {/if}
+        </span>
+        <span class="prov-source">{latestProv.source}</span>
+      </button>
+      {#if provExpanded}
+        <div class="prov-detail">
+          {#if latestProv.promptSummary}
+            <p class="prov-full-prompt">{latestProv.promptSummary}</p>
+          {/if}
+          <div class="prov-meta-row">
+            {#if latestProv.repoName}<span>Repo: {latestProv.repoName}</span>{/if}
+            {#if latestProv.sessionId}<span>Session: <code class="prov-mono">{latestProv.sessionId}</code></span>{/if}
+            <span>Source: {latestProv.source}</span>
+          </div>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  <div class="pane-content-row" bind:this={contentRowEl}>
   <div
     class={["pane-body", { "is-editing": isEditing }]}
     bind:this={bodyEl}
@@ -946,6 +1073,8 @@
             saveError={pane.editorSaveError}
             previewDoc={pane.editorPreviewDoc}
             showPreview={pane.editorShowPreview}
+            initialJumpLine={pane.pendingJumpLine ?? null}
+            onJumpLineConsumed={() => onJumpLineConsumed?.(pane.paneId)}
             onDirtyChange={(dirty) => onEditorDirtyChange?.(pane.paneId, dirty)}
             onContentChange={(content) =>
               onEditorContentChange?.(pane.paneId, content)}
@@ -1218,6 +1347,7 @@
         style={docCssVars}
         bind:this={articleEl}
         onclick={handleArticleClick}
+        ondblclick={handleArticleDblClick}
       >
         {#if pane.document.frontMatter}
           <details class="front-matter-box" open={expandFrontMatter}>
@@ -1395,12 +1525,103 @@
             type="button"
             class={["outline-item", { active: idx === activeHeadingIdx }]}
             style:padding-left={`${8 + Math.max(0, h.level - 1) * 12}px`}
-            onclick={() => jumpToHeading(idx)}
+            onclick={(e) => {
+              if (e.altKey && h.line && onJumpToSourceLine && pane.indexedFileId !== null) {
+                onJumpToSourceLine(pane.paneId, h.line);
+              } else {
+                jumpToHeading(idx);
+              }
+            }}
           >
             {h.text}
           </button>
         {/each}
       </nav>
+    </aside>
+  {/if}
+
+  {#if realityVisible}
+    <aside
+      class={["outline-panel", "reality-panel", { popover: realityAsPopover }]}
+      aria-label="Reality Check"
+    >
+      <div class="outline-header">
+        <span class="outline-title">Reality Check</span>
+        <div class="reality-header-actions">
+          <button
+            type="button"
+            class="icon-btn outline-close-btn"
+            aria-label="Re-check document"
+            title="Re-check paths, scripts, and symbols"
+            disabled={Boolean(pane.realityLoading)}
+            onclick={() => onRefreshReality?.(pane.paneId)}
+          >
+            <RefreshCw size={14} strokeWidth={1.75} />
+          </button>
+          <button
+            type="button"
+            class="icon-btn outline-close-btn"
+            aria-label="Close Reality Check"
+            onclick={() => onToggleReality?.(pane.paneId)}
+          >
+            <X size={16} strokeWidth={1.75} />
+          </button>
+        </div>
+      </div>
+
+      <div class="reality-body">
+        {#if pane.realityLoading}
+          <p class="reality-empty">Checking paths, scripts, and symbols offline…</p>
+        {:else if !pane.realityReport}
+          <p class="reality-empty">Click re-check to verify this document against the repo.</p>
+        {:else if pane.realityReport.findings.length === 0}
+          <p class="reality-clean">All referenced paths, scripts, and symbols look good.</p>
+          {#if pane.realityReport.symbolsSkipped}
+            <p class="reality-note">Symbol check skipped: {pane.realityReport.symbolsSkipped}</p>
+          {/if}
+        {:else}
+          <div class="reality-counts">
+            {#if pane.realityReport.missingPaths > 0}
+              <span>{pane.realityReport.missingPaths} missing</span>
+            {/if}
+            {#if pane.realityReport.lineErrors > 0}
+              <span>{pane.realityReport.lineErrors} line</span>
+            {/if}
+            {#if pane.realityReport.unknownScripts > 0}
+              <span>{pane.realityReport.unknownScripts} script</span>
+            {/if}
+            {#if pane.realityReport.unknownSymbols > 0}
+              <span>{pane.realityReport.unknownSymbols} symbol</span>
+            {/if}
+          </div>
+          {#if pane.realityReport.symbolsSkipped}
+            <p class="reality-note">Symbol check skipped: {pane.realityReport.symbolsSkipped}</p>
+          {/if}
+          <ul class="reality-list">
+            {#each pane.realityReport.findings as f, idx (`${f.severity}-${f.line}-${f.token}-${idx}`)}
+              <li class={["reality-item", `sev-${f.severity}`]}>
+                <div class="reality-item-top">
+                  <span class="reality-sev">{realitySeverityLabel(f.severity)}</span>
+                  {#if f.line > 0 && onJumpToSourceLine}
+                    <button
+                      type="button"
+                      class="reality-jump-btn"
+                      onclick={() => onJumpToSourceLine(pane.paneId, f.line)}
+                    >
+                      Line {f.line}
+                    </button>
+                  {/if}
+                </div>
+                <code class="reality-token">{f.token}</code>
+                <p class="reality-msg">{f.message}</p>
+                {#if f.suggestion}
+                  <p class="reality-sugg">Did you mean <code>{f.suggestion}</code>?</p>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
     </aside>
   {/if}
   </div>
@@ -1455,6 +1676,259 @@
 
   .document-pane.translucent .missing-tag {
     background: color-mix(in srgb, var(--sidebar) 45%, transparent);
+  }
+
+  .document-pane.translucent .outline-panel:not(.popover) {
+    background: color-mix(in srgb, var(--list) 52%, transparent);
+  }
+
+  .prov-bar {
+    border-bottom: 1px solid var(--line);
+    background: var(--list);
+    flex-shrink: 0;
+  }
+
+  .document-pane.translucent .prov-bar {
+    background: color-mix(in srgb, var(--list) 38%, transparent);
+  }
+
+  .prov-summary-btn {
+    appearance: none;
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--ui-font);
+    font-size: 11px;
+    padding: 4px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .prov-summary-btn:hover {
+    color: var(--text);
+  }
+
+  .prov-items {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .prov-agent {
+    font-weight: 600;
+    color: var(--text);
+    flex-shrink: 0;
+  }
+
+  .prov-meta {
+    flex-shrink: 0;
+  }
+
+  .prov-mono {
+    font-family: var(--mono-font);
+  }
+
+  .prov-prompt {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .prov-source {
+    flex-shrink: 0;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    font-size: 10px;
+    opacity: 0.75;
+  }
+
+  .prov-detail {
+    padding: 6px 12px 10px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+  }
+
+  .prov-full-prompt {
+    margin: 0;
+    color: var(--text);
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .prov-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .reality-pill-btn {
+    appearance: none;
+    height: 24px;
+    padding: 0 6px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--reader);
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--mono-font);
+    font-size: 11px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .reality-pill-btn:hover,
+  .reality-pill-btn.active {
+    background: var(--selected);
+    color: var(--text);
+  }
+
+  .reality-pill-btn.has-issues {
+    border-color: color-mix(in srgb, #e67e22 50%, var(--line));
+    color: #c76b14;
+  }
+
+  :global(:root[data-theme="dark"]) .reality-pill-btn.has-issues {
+    color: #f5b067;
+  }
+
+  .reality-panel {
+    width: 268px;
+  }
+
+  .reality-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .reality-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .reality-empty,
+  .reality-clean,
+  .reality-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.45;
+  }
+
+  .reality-counts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+
+  .reality-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .reality-item {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 8px 10px;
+    background: var(--list);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .reality-item.sev-outOfRoot,
+  .reality-item.sev-missingPath {
+    border-left: 3px solid #d94646;
+  }
+
+  .reality-item.sev-lineOutOfRange,
+  .reality-item.sev-unknownScript {
+    border-left: 3px solid #e67e22;
+  }
+
+  .reality-item.sev-unknownSymbol {
+    border-left: 3px solid var(--muted);
+  }
+
+  .reality-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .reality-sev {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    min-width: 0;
+  }
+
+  .reality-jump-btn {
+    appearance: none;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--reader);
+    color: var(--accent);
+    font-family: var(--mono-font);
+    font-size: 10px;
+    padding: 1px 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .reality-jump-btn:hover {
+    background: var(--selected);
+  }
+
+  .reality-token {
+    font-family: var(--mono-font);
+    font-size: 11px;
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+
+  .reality-msg,
+  .reality-sugg {
+    margin: 0;
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.4;
+  }
+
+  .reality-sugg code {
+    font-family: var(--mono-font);
+    color: var(--text);
   }
 
   .pane-toolbar {

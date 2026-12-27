@@ -5,8 +5,10 @@ use std::time::Instant;
 use md_core::images::load_local_image_data_uri;
 use md_core::links::{validate_external_url, validate_external_url_info};
 use md_core::{
-    CommentRow, CommentStatus, CoreError, Database, FileId, FileRegistry, RenderMode,
-    find_quote_anchor, format_comments_for_agent, render_markdown, scan_project,
+    CommentRow, CommentStatus, CoreError, Database, FileId, FileRegistry, RealitySeverity,
+    RenderMode, check_document_reality, classify_document, find_quote_anchor,
+    format_comments_for_agent, infer_provenance_for_file, parse_frontmatter_provenance,
+    read_sidecar_provenance, render_markdown, scan_project,
 };
 use tempfile::TempDir;
 
@@ -53,7 +55,6 @@ fn evil_fixture_neutralizes_every_attack_vector() {
         "tracker.png",
         "pixel.gif",
         "pixel.png",
-        "etc/passwd",
         "vector.svg",
     ] {
         assert!(
@@ -63,10 +64,25 @@ fn evil_fixture_neutralizes_every_attack_vector() {
         );
     }
 
+    // `etc/passwd` may appear only as inert plain code text from the Part 1 Reality Check fixture,
+    // never inside any HTML attribute (src/href) or outside `<code>...</code>`.
+    let mut without_code = lower.clone();
+    while let Some(s) = without_code.find("<code>") {
+        if let Some(e_rel) = without_code[s..].find("</code>") {
+            without_code.replace_range(s..s + e_rel + "</code>".len(), "");
+        } else {
+            break;
+        }
+    }
+    assert!(
+        !without_code.contains("etc/passwd"),
+        "forbidden etc/passwd appeared outside inert <code>:\n{without_code}"
+    );
+
     // Outside the escaped Mermaid code block, no inline event handler strings remain at all.
     let mermaid_start = rendered
         .html
-        .find("<pre><code class=\"language-mermaid\">")
+        .find("<code class=\"language-mermaid\">")
         .expect("mermaid block must exist");
     let mermaid_end = rendered.html[mermaid_start..]
         .find("</code></pre>")
@@ -301,4 +317,81 @@ fn search_excludes_muted_projects_and_uses_rowid_index() {
     let recent = db.search_files("", 20).unwrap();
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].file_name, "live.md");
+}
+
+#[test]
+fn part1_evil_vectors_stay_safe_offline_and_contained() {
+    let source = fs::read_to_string(evil_fixture_path()).expect("fixtures/evil.md must exist");
+    let rendered = render_markdown(&source);
+    assert!(
+        !rendered.html.contains("data-line-start=\"9999\""),
+        "forged data-line-start survived sanitization:\n{}",
+        rendered.html
+    );
+    assert!(
+        !rendered.html.to_ascii_lowercase().contains("onclick="),
+        "forged onclick survived sanitization:\n{}",
+        rendered.html
+    );
+
+    // Frontmatter provenance keeps XSS text strictly as plain data (never interpreted as HTML).
+    let fm = "agent: \"<script>alert(1)</script>\"\nprompt: \"<img src=x onerror=alert(1)>\"";
+    let parsed_fm = parse_frontmatter_provenance(fm).expect("frontmatter provenance should parse");
+    assert_eq!(
+        parsed_fm.agent.as_deref(),
+        Some("<script>alert(1)</script>")
+    );
+
+    // Sidecar symlink escape and >64 KiB oversized sidecar must be rejected cleanly.
+    let root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let doc = root.path().join("plan.md");
+    fs::write(&doc, "# Plan\n").unwrap();
+    let secret_json = outside.path().join("secret.json");
+    fs::write(&secret_json, r#"{"agent":"attacker"}"#).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sidecar = root.path().join("plan.md.unskim.json");
+        symlink(&secret_json, &sidecar).unwrap();
+        assert!(read_sidecar_provenance(root.path(), &doc).is_none());
+        fs::remove_file(&sidecar).unwrap();
+    }
+    let big = format!(r#"{{"prompt":"{}"}}"#, "a".repeat(70 * 1024));
+    fs::write(root.path().join("plan.md.unskim.json"), big).unwrap();
+    assert!(read_sidecar_provenance(root.path(), &doc).is_none());
+    assert!(infer_provenance_for_file(root.path(), "demo", &doc, None).is_some());
+
+    // Reality Check must never execute shell substitutions and must block root escapes.
+    let pwn_marker = std::env::temp_dir().join("unskim_should_never_exist");
+    let _ = fs::remove_file(&pwn_marker);
+    fs::write(
+        root.path().join("package.json"),
+        r#"{"scripts":{"build":"vite build"}}"#,
+    )
+    .unwrap();
+    let report = check_document_reality(
+        root.path(),
+        "plan.md",
+        "Check `../../etc/passwd`, `$(touch /tmp/unskim_should_never_exist)`, and `npm run missing; curl https://evil.example`.",
+        "hash",
+        None,
+    );
+    assert!(!pwn_marker.exists());
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.severity == RealitySeverity::OutOfRoot && f.token.contains("etc/passwd"))
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.severity == RealitySeverity::UnknownScript && f.token.contains("missing"))
+    );
+
+    // Triage stays bounded and deterministic on untrusted input.
+    let _ = classify_document("evil.md", &source, rendered.front_matter.as_deref());
 }

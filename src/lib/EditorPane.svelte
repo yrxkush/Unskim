@@ -1,12 +1,14 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
-  import { Compartment, EditorState, Transaction } from "@codemirror/state";
+  import { onMount, tick, untrack } from "svelte";
+  import { Compartment, EditorState, StateEffect, StateField, Transaction } from "@codemirror/state";
   import {
+    Decoration,
     EditorView,
     drawSelection,
     highlightActiveLine,
     keymap,
     lineNumbers,
+    type DecorationSet,
   } from "@codemirror/view";
   import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
   import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
@@ -31,6 +33,8 @@
     saveError: string | null;
     previewDoc: RenderedDocument | null;
     showPreview: boolean;
+    initialJumpLine?: number | null;
+    onJumpLineConsumed?: () => void;
     onDirtyChange: (dirty: boolean) => void;
     onContentChange: (content: string) => void;
     onSave: (content: string, expectedHash: string) => void;
@@ -52,6 +56,8 @@
     saveError,
     previewDoc,
     showPreview,
+    initialJumpLine = null,
+    onJumpLineConsumed,
     onDirtyChange,
     onContentChange,
     onSave,
@@ -83,6 +89,58 @@
   let fontScrollRafId: number | null = null;
   let lastReportedDirty = false;
   let lastConflictHash: string | null = null;
+  let jumpHighlightTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  let lastConsumedJumpLine: number | null = null;
+
+  const setJumpHighlight = StateEffect.define<number | null>();
+
+  const jumpHighlightField = StateField.define<DecorationSet>({
+    create() {
+      return Decoration.none;
+    },
+    update(decorations, tr) {
+      let next = decorations.map(tr.changes);
+      for (const effect of tr.effects) {
+        if (effect.is(setJumpHighlight)) {
+          const lineNumber = effect.value;
+          if (lineNumber === null || tr.state.doc.lines === 0) {
+            next = Decoration.none;
+          } else {
+            const clamped = Math.min(Math.max(1, Math.trunc(lineNumber)), tr.state.doc.lines);
+            const line = tr.state.doc.line(clamped);
+            next = Decoration.set([
+              Decoration.line({ class: "cm-jump-highlight" }).range(line.from),
+            ]);
+          }
+        }
+      }
+      return next;
+    },
+    provide: (field) => EditorView.decorations.from(field),
+  });
+
+  export function jumpToLine(line: number): void {
+    if (!view || !Number.isFinite(line) || view.state.doc.lines === 0) return;
+    const clamped = Math.min(Math.max(1, Math.trunc(line)), view.state.doc.lines);
+    const pos = view.state.doc.line(clamped).from;
+    if (jumpHighlightTimeoutId !== null) {
+      clearTimeout(jumpHighlightTimeoutId);
+      jumpHighlightTimeoutId = null;
+    }
+    view.dispatch({
+      selection: { anchor: pos },
+      effects: [
+        EditorView.scrollIntoView(pos, { y: "center" }),
+        setJumpHighlight.of(clamped),
+      ],
+    });
+    view.focus();
+    jumpHighlightTimeoutId = setTimeout(() => {
+      jumpHighlightTimeoutId = null;
+      if (!view) return;
+      view.dispatch({ effects: setJumpHighlight.of(null) });
+    }, 650);
+  }
 
   function fontSizeTheme(size: number) {
     const clamped = Math.min(24, Math.max(13, Math.round(size)));
@@ -245,6 +303,7 @@
         history(),
         markdown(),
         EditorView.lineWrapping,
+        jumpHighlightField,
         calmTheme,
         fontSizeCompartment.of(fontSizeTheme(fontSize)),
         syntaxHighlighting(markdownHighlight),
@@ -276,9 +335,22 @@
       parent: editorHost,
     });
 
+    if (initialJumpLine !== null) {
+      lastConsumedJumpLine = initialJumpLine;
+      const targetLine = initialJumpLine;
+      untrack(() => {
+        jumpToLine(targetLine);
+        onJumpLineConsumed?.();
+      });
+    }
+
     document.addEventListener("keydown", handleDocumentKeydown, true);
 
     return () => {
+      if (jumpHighlightTimeoutId !== null) {
+        clearTimeout(jumpHighlightTimeoutId);
+        jumpHighlightTimeoutId = null;
+      }
       if (fontScrollRafId !== null) {
         cancelAnimationFrame(fontScrollRafId);
         fontScrollRafId = null;
@@ -370,6 +442,20 @@
       lastConflictHash = nextConflictHash;
       confirmingNoBackup = false;
     }
+  });
+
+  $effect(() => {
+    const targetLine = initialJumpLine;
+    if (targetLine === null) {
+      lastConsumedJumpLine = null;
+      return;
+    }
+    if (!view || targetLine === lastConsumedJumpLine) return;
+    lastConsumedJumpLine = targetLine;
+    untrack(() => {
+      jumpToLine(targetLine);
+      onJumpLineConsumed?.();
+    });
   });
 </script>
 
@@ -537,6 +623,17 @@
     flex-direction: column;
     background: var(--reader);
     color: var(--text);
+  }
+
+  .editor-shell :global(.cm-jump-highlight) {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    transition: background-color 220ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .editor-shell :global(.cm-jump-highlight) {
+      transition: none;
+    }
   }
 
   .editor-shell.translucent,

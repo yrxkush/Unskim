@@ -337,12 +337,19 @@ export interface FileListMenuOptions {
   hasOpenPane: boolean;
   isAlreadyOpen: boolean;
   allRead: boolean;
+  isPinned?: boolean;
+  isArchived?: boolean;
+  triageOverride?: "decision" | "fyi" | null;
   sortBy: SortMode;
   onOpen: () => void;
   onOpenBeside: () => void;
   onOpenInSplit: () => void;
   onMarkRead: () => void;
   onMarkUnread: () => void;
+  onTogglePinned?: () => void;
+  onToggleArchived?: () => void;
+  onSetTriage?: (level: "decision" | "fyi" | null) => void;
+  onEditTags?: () => void;
   onOpenInEditor: () => void;
   onRevealInFinder: () => void;
   onCopyPath: () => void;
@@ -393,6 +400,52 @@ export async function showFileListMenu(
             text: "Mark read",
             action: () => opts.onMarkRead(),
           }),
+      ...(opts.onTogglePinned
+        ? [
+            f.item({
+              text: opts.isPinned ? "Unpin" : "Pin to top",
+              action: () => opts.onTogglePinned?.(),
+            }),
+          ]
+        : []),
+      ...(opts.onToggleArchived
+        ? [
+            f.item({
+              text: opts.isArchived ? "Unarchive" : "Archive",
+              action: () => opts.onToggleArchived?.(),
+            }),
+          ]
+        : []),
+      ...(opts.onSetTriage && opts.selectedCount === 1
+        ? [
+            f.submenu("Triage", [
+              f.checkItem({
+                text: "Auto",
+                checked: !opts.triageOverride,
+                action: () => opts.onSetTriage?.(null),
+              }),
+              f.checkItem({
+                text: "Needs decision",
+                checked: opts.triageOverride === "decision",
+                action: () => opts.onSetTriage?.("decision"),
+              }),
+              f.checkItem({
+                text: "FYI",
+                checked: opts.triageOverride === "fyi",
+                action: () => opts.onSetTriage?.("fyi"),
+              }),
+            ]),
+          ]
+        : []),
+      ...(opts.onEditTags && opts.selectedCount === 1
+        ? [
+            f.item({
+              text: "Edit tags…",
+              action: () => opts.onEditTags?.(),
+            }),
+          ]
+        : []),
+      f.separator(),
       f.item({
         text: "Open in editor",
         action: () => opts.onOpenInEditor(),
@@ -426,9 +479,12 @@ export async function showFileListMenu(
 export interface ReaderMenuOptions {
   hasIndexedFile: boolean;
   editMode: boolean;
+  jumpLine?: number | null;
   docFont: DocFont;
   lineWidth: LineWidth;
   onToggleEditMode: () => void;
+  onEditAtLine?: (line: number) => void;
+  onCheckReality?: () => void;
   onOpenVersionHistory: () => void;
   onToggleSerifFont: (next: DocFont) => void;
   onTextSizeLarger: () => void;
@@ -451,6 +507,22 @@ export async function showReaderMenu(
       enabled: opts.hasIndexedFile,
       action: () => opts.onToggleEditMode(),
     }),
+    ...(opts.onEditAtLine && opts.jumpLine && opts.jumpLine > 0 && opts.hasIndexedFile && !opts.editMode
+      ? [
+          f.item({
+            text: `Edit at line ${opts.jumpLine}`,
+            action: () => opts.onEditAtLine?.(opts.jumpLine!),
+          }),
+        ]
+      : []),
+    ...(opts.onCheckReality && opts.hasIndexedFile
+      ? [
+          f.item({
+            text: "Reality check",
+            action: () => opts.onCheckReality?.(),
+          }),
+        ]
+      : []),
     f.item({
       text: "Version history",
       enabled: opts.hasIndexedFile,

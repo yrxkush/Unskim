@@ -88,6 +88,10 @@
     autoOpenOutline: boolean;
     defaultDiffView: boolean;
     expandFrontMatter: boolean;
+    showProvenanceBar?: boolean;
+    autoRealityCheck?: boolean;
+    realityCheckSymbols?: boolean;
+    groupStacks?: boolean;
     editorCommand: string;
     editors: ReadonlyArray<{ id: string; label: string }>;
     vimMode: boolean;
@@ -122,6 +126,10 @@
     onSetAutoOpenOutline: (v: boolean) => void;
     onSetDefaultDiffView: (v: boolean) => void;
     onSetExpandFrontMatter: (v: boolean) => void;
+    onSetShowProvenanceBar?: (v: boolean) => void;
+    onSetAutoRealityCheck?: (v: boolean) => void;
+    onSetRealityCheckSymbols?: (v: boolean) => void;
+    onSetGroupStacks?: (v: boolean) => void;
     onSetEditor: (v: string) => void;
     onSetVimMode: (v: boolean) => void;
     onSetEditorDefaultPreview: (v: boolean) => void;
@@ -172,6 +180,9 @@
     { keys: "⌘R", desc: "Reload focused document" },
     { keys: "⌘,", desc: "Open or close Settings" },
     { keys: "⇧⌘D", desc: "Toggle performance overlay" },
+    { keys: "⇧⌘C", desc: "Toggle Reality Check panel" },
+    { keys: "⌥ Double-click", desc: "Edit at clicked source line" },
+    { keys: "p / a / t / ⇧D", desc: "Pin, archive, tags, toggle decision" },
     { keys: "j / k  ·  Enter", desc: "Move selection and open" },
     { keys: "Esc", desc: "Leave focus mode, Task view, or modal" },
   ];
@@ -798,6 +809,86 @@
                   aria-label="Expand YAML Properties by default"
                   class={["switch", { on: props.expandFrontMatter }]}
                   onclick={() => props.onSetExpandFrontMatter(!props.expandFrontMatter)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-indigo"><Compass size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Show provenance bar</span>
+                    <span class="row-desc">Display agent, branch, session, and prompt summary.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.showProvenanceBar ?? true}
+                  aria-label="Show provenance bar"
+                  class={["switch", { on: props.showProvenanceBar ?? true }]}
+                  onclick={() => props.onSetShowProvenanceBar?.(!(props.showProvenanceBar ?? true))}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-orange"><TriangleAlert size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Auto-run Reality Check</span>
+                    <span class="row-desc">Verify file paths, line numbers, and scripts offline.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.autoRealityCheck ?? true}
+                  aria-label="Auto-run Reality Check"
+                  class={["switch", { on: props.autoRealityCheck ?? true }]}
+                  onclick={() => props.onSetAutoRealityCheck?.(!(props.autoRealityCheck ?? true))}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-purple"><Sparkles size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Check code symbols in Reality Check</span>
+                    <span class="row-desc">Builds a bounded lazy index (skipped over 15,000 files).</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.realityCheckSymbols ?? true}
+                  aria-label="Check code symbols in Reality Check"
+                  class={["switch", { on: props.realityCheckSymbols ?? true }]}
+                  onclick={() => props.onSetRealityCheckSymbols?.(!(props.realityCheckSymbols ?? true))}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-teal"><Layers size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Group versioned filenames</span>
+                    <span class="row-desc">Stack plan.md, plan-v2.md, and plan-final.md in one thread.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.groupStacks ?? true}
+                  aria-label="Group versioned filenames"
+                  class={["switch", { on: props.groupStacks ?? true }]}
+                  onclick={() => props.onSetGroupStacks?.(!(props.groupStacks ?? true))}
                 >
                   <span class="switch-thumb"></span>
                 </button>

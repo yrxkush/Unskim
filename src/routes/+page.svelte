@@ -27,6 +27,7 @@
   import PaneNavigator from "$lib/PaneNavigator.svelte";
   import PerfOverlay from "$lib/PerfOverlay.svelte";
   import SettingsModal from "$lib/SettingsModal.svelte";
+  import TagsModal from "$lib/TagsModal.svelte";
   import TaskView from "$lib/TaskView.svelte";
   import ToolbarToggle from "$lib/ToolbarToggle.svelte";
   import TiledStrip, { type TiledHeaderContext } from "$lib/TiledStrip.svelte";
@@ -84,6 +85,8 @@
     OpenPanesState,
     PendingStartup,
     ProjectSummary,
+    ProvenanceRecord,
+    RealityReport,
     ReloadResult,
     RenderedDocument,
     RestoreResult,
@@ -252,6 +255,14 @@
   let expandFrontMatter = $state(false);
   let editorDefaultPreview = $state(true);
   let interactiveCheckboxes = $state(true);
+  let showProvenanceBar = $state(true);
+  let autoRealityCheck = $state(true);
+  let realityCheckSymbols = $state(true);
+  let groupStacks = $state(true);
+  let listFilter = $state<"all" | "decision" | "fyi" | "pinned" | "archived">("all");
+  let activeTagFilter = $state<string | null>(null);
+  let allTags = $state<string[]>([]);
+  let tagsModalFile = $state<{ fileId: number; fileName: string; tags: string[] } | null>(null);
   let surface = $state<SurfaceMode>("solid");
   let translucentArea = $state<TranslucentArea>("sidebars");
   let blurRadius = $state(DEFAULT_BLUR_RADIUS);
@@ -372,13 +383,34 @@
   const panePreviewTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const paneRenderTokens = new Map<string, number>();
 
-  let visibleFiles = $derived(
-    viewMode === "inbox"
-      ? inboxFiles
-      : viewMode === "all"
-        ? allFiles
-        : projectFiles,
+  let baseVisibleFiles = $derived(
+    listFilter === "archived"
+      ? allFiles.filter((f) => Boolean(f.archived))
+      : viewMode === "inbox"
+        ? inboxFiles
+        : viewMode === "all"
+          ? allFiles.filter((f) => !f.archived)
+          : projectFiles.filter((f) => !f.archived),
   );
+  let decisionCount = $derived(
+    (viewMode === "inbox" ? inboxFiles : viewMode === "all" ? allFiles : projectFiles).filter(
+      (f) => !f.archived && ((f.triageOverride && f.triageOverride !== "none" ? f.triageOverride : f.triageLevel) === "decision"),
+    ).length,
+  );
+  let visibleFiles = $derived.by(() => {
+    let list = baseVisibleFiles;
+    if (listFilter === "decision") {
+      list = list.filter((f) => (f.triageOverride && f.triageOverride !== "none" ? f.triageOverride : f.triageLevel) === "decision");
+    } else if (listFilter === "fyi") {
+      list = list.filter((f) => (f.triageOverride && f.triageOverride !== "none" ? f.triageOverride : f.triageLevel) === "fyi");
+    } else if (listFilter === "pinned") {
+      list = list.filter((f) => Boolean(f.pinned));
+    }
+    if (activeTagFilter) {
+      list = list.filter((f) => Boolean(f.tags?.includes(activeTagFilter!)));
+    }
+    return list;
+  });
   let totalInboxCount = $derived(inboxFiles.length);
   let claudePlansAdded = $derived(
     projects.some((p) => p.name.toLowerCase() === "plans"),
@@ -822,6 +854,10 @@
         expandFrontMatter: boolean;
         editorDefaultPreview: boolean;
         interactiveCheckboxes: boolean;
+        showProvenanceBar: boolean;
+        autoRealityCheck: boolean;
+        realityCheckSymbols: boolean;
+        groupStacks: boolean;
       }>;
       if (
         parsed.theme === "system" ||
@@ -858,6 +894,18 @@
       }
       if (typeof parsed.interactiveCheckboxes === "boolean") {
         interactiveCheckboxes = parsed.interactiveCheckboxes;
+      }
+      if (typeof parsed.showProvenanceBar === "boolean") {
+        showProvenanceBar = parsed.showProvenanceBar;
+      }
+      if (typeof parsed.autoRealityCheck === "boolean") {
+        autoRealityCheck = parsed.autoRealityCheck;
+      }
+      if (typeof parsed.realityCheckSymbols === "boolean") {
+        realityCheckSymbols = parsed.realityCheckSymbols;
+      }
+      if (typeof parsed.groupStacks === "boolean") {
+        groupStacks = parsed.groupStacks;
       }
       const savedSurface = parsed.surface ?? parsed.sidebarMaterial;
       if (savedSurface === "solid" || savedSurface === "translucent") {
@@ -918,6 +966,10 @@
           expandFrontMatter,
           editorDefaultPreview,
           interactiveCheckboxes,
+          showProvenanceBar,
+          autoRealityCheck,
+          realityCheckSymbols,
+          groupStacks,
         }),
       );
     } catch {
@@ -1405,6 +1457,160 @@
     saveUiPrefs();
   }
 
+  function setShowProvenanceBar(next: boolean): void {
+    showProvenanceBar = next;
+    saveUiPrefs();
+  }
+
+  function setAutoRealityCheck(next: boolean): void {
+    autoRealityCheck = next;
+    saveUiPrefs();
+  }
+
+  function setRealityCheckSymbols(next: boolean): void {
+    realityCheckSymbols = next;
+    saveUiPrefs();
+  }
+
+  function setGroupStacks(next: boolean): void {
+    groupStacks = next;
+    saveUiPrefs();
+  }
+
+  async function toggleFilePinned(fileIds: number[]): Promise<void> {
+    if (fileIds.length === 0) return;
+    const rows = fileIds.map((id) => findFileRow(id)).filter((r): r is FileRow => r !== null);
+    const allPinned = rows.length > 0 && rows.every((r) => Boolean(r.pinned));
+    try {
+      await Promise.all(
+        fileIds.map((id) => invoke("set_file_pinned", { fileId: id, pinned: !allPinned })),
+      );
+      await refreshLists();
+    } catch (err) {
+      globalError = String(err);
+    }
+  }
+
+  async function toggleFileArchived(fileIds: number[]): Promise<void> {
+    if (fileIds.length === 0) return;
+    const rows = fileIds.map((id) => findFileRow(id)).filter((r): r is FileRow => r !== null);
+    const allArchived = rows.length > 0 && rows.every((r) => Boolean(r.archived));
+    try {
+      await Promise.all(
+        fileIds.map((id) => invoke("set_file_archived", { fileId: id, archived: !allArchived })),
+      );
+      await refreshLists();
+    } catch (err) {
+      globalError = String(err);
+    }
+  }
+
+  async function setFileTriageOverride(
+    fileId: number,
+    level: "decision" | "fyi" | null,
+  ): Promise<void> {
+    try {
+      await invoke("set_file_triage_override", { fileId, level });
+      await refreshLists();
+    } catch (err) {
+      globalError = String(err);
+    }
+  }
+
+  async function cycleFileTriage(fileId: number): Promise<void> {
+    const row = findFileRow(fileId);
+    if (!row) return;
+    const current =
+      row.triageOverride && row.triageOverride !== "none"
+        ? row.triageOverride
+        : row.triageLevel;
+    const next = current === "decision" ? "fyi" : "decision";
+    await setFileTriageOverride(fileId, next);
+  }
+
+  async function openTagsModal(fileId: number): Promise<void> {
+    const row = findFileRow(fileId);
+    const fileName = row
+      ? formatDisplayFileName(row.fileName, row.relPath, row.projectName)
+      : "document.md";
+    try {
+      allTags = await invoke<string[]>("list_all_tags");
+    } catch {
+      allTags = [];
+    }
+    tagsModalFile = {
+      fileId,
+      fileName,
+      tags: row?.tags ? [...row.tags] : [],
+    };
+  }
+
+  async function saveTagsForModal(nextTags: string[]): Promise<void> {
+    const target = tagsModalFile;
+    if (!target) return;
+    tagsModalFile = null;
+    try {
+      await invoke<string[]>("set_file_tags", {
+        fileId: target.fileId,
+        tags: nextTags,
+      });
+      allTags = await invoke<string[]>("list_all_tags").catch(() => allTags);
+      await refreshLists();
+    } catch (err) {
+      globalError = String(err);
+    }
+  }
+
+  async function runRealityCheckForPane(
+    paneId: string,
+    forceRefresh = false,
+  ): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) return;
+    const fid = pane.indexedFileId;
+    updatePane(paneId, { realityLoading: true });
+    try {
+      const report = await invoke<RealityReport>("check_file_reality", {
+        fileId: fid,
+        includeSymbols: realityCheckSymbols,
+        forceRefresh,
+      });
+      const current = panes.find((p) => p.paneId === paneId);
+      if (current && current.indexedFileId === fid) {
+        updatePane(paneId, { realityReport: report, realityLoading: false });
+      }
+    } catch (err) {
+      const current = panes.find((p) => p.paneId === paneId);
+      if (current && current.indexedFileId === fid) {
+        updatePane(paneId, { realityLoading: false });
+        if (!String(err).includes("Superseded")) {
+          paneNotice = String(err);
+        }
+      }
+    }
+  }
+
+  function handleToggleReality(paneId: string): void {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) return;
+    const next = !pane.showReality;
+    updatePane(paneId, { showReality: next });
+    if (next && !pane.realityReport && !pane.realityLoading) {
+      void runRealityCheckForPane(paneId, false);
+    }
+  }
+
+  async function handleJumpToSourceLine(paneId: string, line: number): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) return;
+    if (pane.editMode) {
+      updatePane(paneId, { pendingJumpLine: line });
+      return;
+    }
+    updatePane(paneId, { pendingJumpLine: line });
+    await togglePaneEdit(paneId);
+  }
+
   function toggleSidebarOrDrawer(): void {
     if (autoHideSidebar) {
       if (drawerPinned) {
@@ -1450,6 +1656,10 @@
     expandFrontMatter = false;
     editorDefaultPreview = true;
     interactiveCheckboxes = true;
+    showProvenanceBar = true;
+    autoRealityCheck = true;
+    realityCheckSymbols = true;
+    groupStacks = true;
     drawerPinned = false;
     saveUiPrefs();
     void syncWindowAppearance(true);
@@ -1706,8 +1916,15 @@
         fileMissing: false,
         loading: false,
         diskHash: result.diskHash ?? null,
+        provenance: result.provenance ?? [],
+        realityReport: null,
+        realityLoading: false,
+        showReality: false,
       });
       schedulePersistOpenPanes();
+      if (autoRealityCheck) {
+        void runRealityCheckForPane(paneId, false);
+      }
     } catch (err) {
       if (paneOpenSeq.get(paneId) === seq) {
         updatePane(paneId, {
@@ -3472,12 +3689,22 @@
       hasOpenPane: panes.length > 0,
       isAlreadyOpen,
       allRead,
+      isPinned: rows.length > 0 && rows.every((r) => Boolean(r.pinned)),
+      isArchived: rows.length > 0 && rows.every((r) => Boolean(r.archived)),
+      triageOverride:
+        item.triageOverride === "decision" || item.triageOverride === "fyi"
+          ? item.triageOverride
+          : null,
       sortBy,
       onOpen: () => void openFileInPane(item.id, "replace"),
       onOpenBeside: () => void openFileInPane(item.id, "beside"),
       onOpenInSplit: () => void openMultipleInSplit(ids),
       onMarkRead: () => void markFileReadState(ids, true),
       onMarkUnread: () => void markFileReadState(ids, false),
+      onTogglePinned: () => void toggleFilePinned(ids),
+      onToggleArchived: () => void toggleFileArchived(ids),
+      onSetTriage: (level) => void setFileTriageOverride(item.id, level),
+      onEditTags: () => void openTagsModal(item.id),
       onOpenInEditor: () => {
         void invoke("open_in_editor", {
           indexedFileId: item.id,
@@ -3495,12 +3722,19 @@
   function handleReaderContextMenu(paneId: string, event: MouseEvent): void {
     const pane = panes.find((p) => p.paneId === paneId);
     if (!pane) return;
+    const targetEl = event.target as HTMLElement | null;
+    const rawLine = targetEl?.closest<HTMLElement>("[data-line-start]")?.dataset.lineStart;
+    const parsedLine = rawLine ? Number.parseInt(rawLine, 10) : NaN;
+    const jumpLine = Number.isFinite(parsedLine) && parsedLine > 0 ? parsedLine : null;
     void showReaderMenu(event, {
       hasIndexedFile: pane.indexedFileId !== null,
       editMode: pane.editMode,
+      jumpLine,
       docFont,
       lineWidth,
       onToggleEditMode: () => void togglePaneEdit(paneId),
+      onEditAtLine: (line) => void handleJumpToSourceLine(paneId, line),
+      onCheckReality: () => handleToggleReality(paneId),
       onOpenVersionHistory: () => void openCompareViewForPane(paneId),
       onToggleSerifFont: (next) => setDocFont(next),
       onTextSizeLarger: () => setFontSize(displayedFontSize + 1),
@@ -4154,6 +4388,13 @@
         }
         return;
       }
+      if (key.toLowerCase() === "c" && event.shiftKey && !event.altKey) {
+        if (focusedPane && focusedPane.indexedFileId !== null) {
+          event.preventDefault();
+          handleToggleReality(focusedPane.paneId);
+        }
+        return;
+      }
       if (key.toLowerCase() === "f" && event.shiftKey && !event.altKey) {
         event.preventDefault();
         focusMode = !focusMode;
@@ -4267,12 +4508,40 @@
     } else if (event.key === "d" && focusedPane?.diff?.hunkCount) {
       event.preventDefault();
       void handlePaneToggleDiff(focusedPane.paneId);
+    } else if (event.key === "D" && event.shiftKey) {
+      const targetId =
+        focusedPane?.indexedFileId ?? visibleFiles[selectedIndex]?.id ?? null;
+      if (targetId !== null) {
+        event.preventDefault();
+        void cycleFileTriage(targetId);
+      }
     } else if (event.key === "n" && focusedPane?.diff?.hunkCount) {
       event.preventDefault();
       handlePaneJumpHunk(focusedPane.paneId, 1);
-    } else if (event.key === "p" && focusedPane?.diff?.hunkCount) {
+    } else if (event.key === "p" && focusedPane?.showDiff && focusedPane?.diff?.hunkCount) {
       event.preventDefault();
       handlePaneJumpHunk(focusedPane.paneId, -1);
+    } else if (event.key === "p") {
+      const targetId =
+        visibleFiles[selectedIndex]?.id ?? focusedPane?.indexedFileId ?? null;
+      if (targetId !== null) {
+        event.preventDefault();
+        void toggleFilePinned([targetId]);
+      }
+    } else if (event.key === "a") {
+      const targetId =
+        visibleFiles[selectedIndex]?.id ?? focusedPane?.indexedFileId ?? null;
+      if (targetId !== null) {
+        event.preventDefault();
+        void toggleFileArchived([targetId]);
+      }
+    } else if (event.key === "t") {
+      const targetId =
+        focusedPane?.indexedFileId ?? visibleFiles[selectedIndex]?.id ?? null;
+      if (targetId !== null) {
+        event.preventDefault();
+        void openTagsModal(targetId);
+      }
     } else if (
       event.key === "r" &&
       !event.shiftKey &&
@@ -4554,6 +4823,7 @@
         {selectionAnchorIndex}
         density={rowDensity}
         inProjectView={typeof viewMode === "number"}
+        {groupStacks}
         onSelect={(idx) => (selectedIndex = idx)}
         onSelectionChange={(ids, anchor) => {
           selectedFileIds = ids;
@@ -4589,6 +4859,11 @@
     {showStatsFooter}
     {expandFrontMatter}
     {interactiveCheckboxes}
+    {showProvenanceBar}
+    onToggleReality={handleToggleReality}
+    onRefreshReality={(id) => void runRealityCheckForPane(id, true)}
+    onJumpToSourceLine={(id, line) => void handleJumpToSourceLine(id, line)}
+    onJumpLineConsumed={(id) => updatePane(id, { pendingJumpLine: null })}
     onDragPointerDown={ctx.startDragReorder}
     onDragPointerMove={ctx.moveDragReorder}
     onDragPointerUp={ctx.endDragReorder}
@@ -4715,7 +4990,29 @@
       <div class="list-empty">
         <span class="muted-text">No folders</span>
       </div>
-    {:else if viewMode === "inbox"}
+    {:else if viewMode === "inbox" && listFilter === "all" && !activeTagFilter}
+      <div class="filter-strip" role="tablist" aria-label="Filter files">
+        {#each [
+          ["all", "All"],
+          ["decision", decisionCount > 0 ? `Decision ${decisionCount}` : "Decision"],
+          ["fyi", "FYI"],
+          ["pinned", "Pinned"],
+          ["archived", "Archived"],
+        ] as [id, label] (id)}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={listFilter === id}
+            class={["filter-pill", { active: listFilter === id }]}
+            onclick={() => {
+              listFilter = id as typeof listFilter;
+              selectedIndex = 0;
+            }}
+          >
+            {label}
+          </button>
+        {/each}
+      </div>
       <ChangesTimeline
         entries={timelineEntries}
         selectedFileId={focusedPane?.indexedFileId ?? null}
@@ -4725,29 +5022,64 @@
         onMarkReviewed={(fileId) => void markTimelineFileReviewed(fileId)}
         onMarkAllReviewed={() => void markAllRead()}
       />
-    {:else if visibleFiles.length === 0}
-      <div class="list-empty">
-        <span class="muted-text">No Markdown files</span>
-      </div>
     {:else}
-      <VirtualList
-        items={visibleFiles}
-        {selectedIndex}
-        activeFileId={focusedPane?.indexedFileId ?? null}
-        selectedIds={selectedFileIds}
-        {selectionAnchorIndex}
-        density={rowDensity}
-        inProjectView={typeof viewMode === "number"}
-        onSelect={(idx) => (selectedIndex = idx)}
-        onSelectionChange={(ids, anchor) => {
-          selectedFileIds = ids;
-          selectionAnchorIndex = anchor;
-        }}
-        onOpen={(fileId) => void openFileInPane(fileId, "replace")}
-        onOpenDiff={(fileId) =>
-          void openFileInPane(fileId, "replace", undefined, true)}
-        onRowContextMenu={handleFileListContextMenu}
-      />
+      <div class="filter-strip" role="tablist" aria-label="Filter files">
+        {#each [
+          ["all", "All"],
+          ["decision", decisionCount > 0 ? `Decision ${decisionCount}` : "Decision"],
+          ["fyi", "FYI"],
+          ["pinned", "Pinned"],
+          ["archived", "Archived"],
+        ] as [id, label] (id)}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={listFilter === id}
+            class={["filter-pill", { active: listFilter === id }]}
+            onclick={() => {
+              listFilter = id as typeof listFilter;
+              selectedIndex = 0;
+            }}
+          >
+            {label}
+          </button>
+        {/each}
+        {#if activeTagFilter}
+          <button
+            type="button"
+            class="filter-pill active"
+            onclick={() => (activeTagFilter = null)}
+            title="Clear tag filter"
+          >
+            #{activeTagFilter} ×
+          </button>
+        {/if}
+      </div>
+      {#if visibleFiles.length === 0}
+        <div class="list-empty">
+          <span class="muted-text">No matching Markdown files</span>
+        </div>
+      {:else}
+        <VirtualList
+          items={visibleFiles}
+          {selectedIndex}
+          activeFileId={focusedPane?.indexedFileId ?? null}
+          selectedIds={selectedFileIds}
+          {selectionAnchorIndex}
+          density={rowDensity}
+          inProjectView={typeof viewMode === "number"}
+          {groupStacks}
+          onSelect={(idx) => (selectedIndex = idx)}
+          onSelectionChange={(ids, anchor) => {
+            selectedFileIds = ids;
+            selectionAnchorIndex = anchor;
+          }}
+          onOpen={(fileId) => void openFileInPane(fileId, "replace")}
+          onOpenDiff={(fileId) =>
+            void openFileInPane(fileId, "replace", undefined, true)}
+          onRowContextMenu={handleFileListContextMenu}
+        />
+      {/if}
     {/if}
   </section>
 {/snippet}
@@ -5501,6 +5833,10 @@
     {autoOpenOutline}
     {defaultDiffView}
     {expandFrontMatter}
+    {showProvenanceBar}
+    {autoRealityCheck}
+    {realityCheckSymbols}
+    {groupStacks}
     {editorCommand}
     editors={EDITORS}
     {vimMode}
@@ -5535,6 +5871,10 @@
     onSetAutoOpenOutline={setAutoOpenOutline}
     onSetDefaultDiffView={setDefaultDiffView}
     onSetExpandFrontMatter={setExpandFrontMatter}
+    onSetShowProvenanceBar={setShowProvenanceBar}
+    onSetAutoRealityCheck={setAutoRealityCheck}
+    onSetRealityCheckSymbols={setRealityCheckSymbols}
+    onSetGroupStacks={setGroupStacks}
     onSetEditor={setEditor}
     onSetVimMode={setVimMode}
     onSetEditorDefaultPreview={setEditorDefaultPreview}
@@ -5553,6 +5893,16 @@
     }}
     onResetLayout={resetLayoutWidths}
     onResetAllUiPrefs={resetAllUiPrefs}
+  />
+{/if}
+
+{#if tagsModalFile}
+  <TagsModal
+    fileName={tagsModalFile.fileName}
+    initialTags={tagsModalFile.tags}
+    {allTags}
+    onSave={(tags) => void saveTagsForModal(tags)}
+    onClose={() => (tagsModalFile = null)}
   />
 {/if}
 
@@ -6362,6 +6712,48 @@
     font-size: 11px;
     color: var(--muted);
     flex-shrink: 0;
+  }
+
+  .filter-strip {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+    flex-shrink: 0;
+    scrollbar-width: none;
+  }
+
+  .filter-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .filter-pill {
+    appearance: none;
+    height: 22px;
+    padding: 0 7px;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--ui-font);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .filter-pill:hover {
+    color: var(--text);
+    background: var(--selected);
+  }
+
+  .filter-pill.active {
+    color: var(--text);
+    background: var(--selected);
+    border-color: var(--line);
   }
 
   .reader-top {

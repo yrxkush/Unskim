@@ -6,6 +6,7 @@ export interface Heading {
   level: number;
   text: string;
   slug?: string;
+  line?: number;
 }
 
 export interface LocalImageRef {
@@ -98,6 +99,56 @@ export interface TimelineEntry {
   versions: TimelineVersion[];
 }
 
+export type TriageLevel = "none" | "fyi" | "decision";
+export type ReviewState = "none" | "awaiting" | "approved" | "changes_requested";
+export type ProvenanceSource = "frontmatter" | "sidecar" | "cli" | "inferred";
+
+export interface ProvenanceSummary {
+  agent: string | null;
+  gitBranch: string | null;
+  sessionShort: string | null;
+}
+
+export interface ProvenanceRecord {
+  id: number;
+  fileId: number;
+  agent: string | null;
+  repoName: string | null;
+  gitBranch: string | null;
+  sessionId: string | null;
+  promptSummary: string | null;
+  source: ProvenanceSource;
+  contentHash: string | null;
+  createdAt: number;
+}
+
+export type RealitySeverity =
+  | "missingPath"
+  | "lineOutOfRange"
+  | "outOfRoot"
+  | "unknownScript"
+  | "unknownSymbol";
+
+export interface RealityFinding {
+  severity: RealitySeverity;
+  token: string;
+  line: number;
+  message: string;
+  suggestion: string | null;
+}
+
+export interface RealityReport {
+  contentHash: string;
+  repoStamp: string;
+  findings: RealityFinding[];
+  missingPaths: number;
+  lineErrors: number;
+  unknownScripts: number;
+  unknownSymbols: number;
+  symbolsSkipped: string | null;
+  checkedAt: number;
+}
+
 export interface FileRow {
   id: number;
   projectId: number;
@@ -111,6 +162,16 @@ export interface FileRow {
   diffAdded: number;
   diffRemoved: number;
   previewText?: string;
+  archived?: boolean;
+  pinned?: boolean;
+  triageLevel?: TriageLevel;
+  triageReason?: string | null;
+  triageOverride?: TriageLevel | null;
+  reviewState?: ReviewState;
+  stackKey?: string | null;
+  stackRank?: number;
+  tags?: string[];
+  provenance?: ProvenanceSummary | null;
 }
 
 export type DiffLineKind = "equal" | "insert" | "delete";
@@ -158,6 +219,7 @@ export interface IndexedOpenResult {
   document: RenderedDocument;
   diff: DocumentDiff | null;
   diskHash?: string | null;
+  provenance?: ProvenanceRecord[];
 }
 
 export interface IndexedReloadResult {
@@ -392,4 +454,9 @@ export interface DocumentPaneState {
   diskHash?: string | null;
   fontSize?: number;
   showOutline?: boolean;
+  provenance?: ProvenanceRecord[];
+  realityReport?: RealityReport | null;
+  realityLoading?: boolean;
+  showReality?: boolean;
+  pendingJumpLine?: number | null;
 }

@@ -91,6 +91,8 @@ pub struct Heading {
     pub text: String,
     #[serde(default)]
     pub slug: String,
+    #[serde(default)]
+    pub line: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -225,12 +227,14 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
     let mut pending_anchors: Vec<String> = Vec::new();
     let mut pending_links: Vec<(&'static str, String)> = Vec::new();
     let mut pending_math: Vec<(bool, String)> = Vec::new();
+    let mut pending_lines = BlockLineQueues::default();
     let mut word_count = 0usize;
 
     rewrite_and_inspect_ast(
         root,
         &arena,
         &nonce,
+        AncestorCtx::default(),
         &mut headings,
         &mut used_slugs,
         &mut has_code_blocks,
@@ -243,6 +247,7 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
         &mut pending_anchors,
         &mut pending_links,
         &mut pending_math,
+        &mut pending_lines,
         &mut word_count,
     );
 
@@ -251,7 +256,8 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
     let _ = format_html(root, &options, &mut raw_html);
 
     let sanitized = sanitize_html(&raw_html);
-    let with_images = replace_local_image_slots(&sanitized, &nonce, &pending_slots);
+    let with_lines = inject_line_positions(&sanitized, &pending_lines);
+    let with_images = replace_local_image_slots(&with_lines, &nonce, &pending_slots);
     let with_anchors = replace_heading_anchor_slots(&with_images, &nonce, &pending_anchors);
     let with_links = replace_internal_link_slots(&with_anchors, &nonce, &pending_links);
     let with_math = replace_math_slots(&with_links, &nonce, &pending_math);
@@ -320,11 +326,31 @@ pub fn sanitize_html(raw_html: &str) -> String {
     builder.clean(raw_html).to_string()
 }
 
+#[derive(Default)]
+struct BlockLineQueues {
+    h: [Vec<(usize, usize)>; 6],
+    p: Vec<(usize, usize)>,
+    pre: Vec<(usize, usize)>,
+    blockquote: Vec<(usize, usize)>,
+    li: Vec<(usize, usize)>,
+    tr: Vec<(usize, usize)>,
+    alert: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AncestorCtx {
+    in_footnote: bool,
+    parent_is_list: bool,
+    in_tight_paragraph: bool,
+    parent_is_tight_container: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rewrite_and_inspect_ast<'a>(
     node: &'a AstNode<'a>,
     arena: &'a Arena<'a>,
     nonce: &str,
+    ctx: AncestorCtx,
     headings: &mut Vec<Heading>,
     used_slugs: &mut std::collections::HashMap<String, usize>,
     has_code_blocks: &mut bool,
@@ -337,11 +363,37 @@ fn rewrite_and_inspect_ast<'a>(
     pending_anchors: &mut Vec<String>,
     pending_links: &mut Vec<(&'static str, String)>,
     pending_math: &mut Vec<(bool, String)>,
+    pending_lines: &mut BlockLineQueues,
     word_count: &mut usize,
 ) {
     let mut descend = true;
+    let mut child_ctx = AncestorCtx {
+        in_footnote: ctx.in_footnote,
+        parent_is_list: false,
+        in_tight_paragraph: false,
+        parent_is_tight_container: false,
+    };
     let mut data = node.data.borrow_mut();
+    let sourcepos = data.sourcepos;
+    let line_span =
+        (sourcepos.start.line >= 1).then_some((sourcepos.start.line, sourcepos.end.line));
     match &mut data.value {
+        NodeValue::FootnoteDefinition(_) => {
+            child_ctx.in_footnote = true;
+        }
+        NodeValue::List(list) => {
+            child_ctx.parent_is_list = true;
+            child_ctx.parent_is_tight_container = list.tight;
+        }
+        NodeValue::DescriptionItem(item) => {
+            child_ctx.parent_is_tight_container = item.tight;
+        }
+        NodeValue::DescriptionTerm => {
+            child_ctx.in_tight_paragraph = true;
+        }
+        NodeValue::DescriptionDetails => {
+            child_ctx.in_tight_paragraph = ctx.parent_is_tight_container;
+        }
         NodeValue::FrontMatter(fm) => {
             if front_matter.is_none() {
                 let cleaned = strip_front_matter_delimiters(fm);
@@ -366,11 +418,63 @@ fn rewrite_and_inspect_ast<'a>(
             pending_math.push((true, safe_tex));
             data.value = NodeValue::Paragraph;
             drop(data);
+            if !ctx.in_footnote
+                && !ctx.in_tight_paragraph
+                && let Some(span) = line_span
+            {
+                pending_lines.p.push(span);
+            }
             let tok = arena.alloc(
                 NodeValue::Text(Cow::Owned(format!("MATHSLOT_{nonce}_{math_id}_END"))).into(),
             );
             node.append(tok);
             descend = false;
+        }
+        NodeValue::Paragraph => {
+            if !ctx.in_footnote
+                && !ctx.in_tight_paragraph
+                && let Some(span) = line_span
+            {
+                pending_lines.p.push(span);
+            }
+        }
+        NodeValue::BlockQuote => {
+            if !ctx.in_footnote
+                && let Some(span) = line_span
+            {
+                pending_lines.blockquote.push(span);
+            }
+        }
+        NodeValue::Item(_) => {
+            child_ctx.in_tight_paragraph = ctx.parent_is_tight_container;
+            if !ctx.in_footnote
+                && let Some(span) = line_span
+            {
+                pending_lines.li.push(span);
+            }
+        }
+        NodeValue::TaskItem(_) => {
+            child_ctx.in_tight_paragraph = ctx.parent_is_tight_container;
+            if !ctx.in_footnote
+                && ctx.parent_is_list
+                && let Some(span) = line_span
+            {
+                pending_lines.li.push(span);
+            }
+        }
+        NodeValue::TableRow(_) => {
+            if !ctx.in_footnote
+                && let Some(span) = line_span
+            {
+                pending_lines.tr.push(span);
+            }
+        }
+        NodeValue::Alert(_) => {
+            if !ctx.in_footnote
+                && let Some(span) = line_span
+            {
+                pending_lines.alert.push(span);
+            }
         }
         NodeValue::Text(text) => {
             if !text.starts_with(&format!("HEADANCHOR_{nonce}_"))
@@ -390,7 +494,19 @@ fn rewrite_and_inspect_ast<'a>(
             let slug = slugify_heading(&text, used_slugs);
             let anchor_id = pending_anchors.len();
             pending_anchors.push(slug.clone());
-            headings.push(Heading { level, text, slug });
+            let line = sourcepos.start.line;
+            if !ctx.in_footnote
+                && let Some(span) = line_span
+            {
+                let idx = (level as usize).clamp(1, 6) - 1;
+                pending_lines.h[idx].push(span);
+            }
+            headings.push(Heading {
+                level,
+                text,
+                slug,
+                line,
+            });
             let marker = arena.alloc(
                 NodeValue::Text(Cow::Owned(format!("HEADANCHOR_{nonce}_{anchor_id}_END"))).into(),
             );
@@ -432,6 +548,11 @@ fn rewrite_and_inspect_ast<'a>(
             }
         }
         NodeValue::CodeBlock(cb) => {
+            if !ctx.in_footnote
+                && let Some(span) = line_span
+            {
+                pending_lines.pre.push(span);
+            }
             let lang = cb
                 .info
                 .split_whitespace()
@@ -502,6 +623,7 @@ fn rewrite_and_inspect_ast<'a>(
                 child,
                 arena,
                 nonce,
+                child_ctx,
                 headings,
                 used_slugs,
                 has_code_blocks,
@@ -514,10 +636,170 @@ fn rewrite_and_inspect_ast<'a>(
                 pending_anchors,
                 pending_links,
                 pending_math,
+                pending_lines,
                 word_count,
             );
         }
     }
+}
+
+/// Injects `data-line-start` (and `data-line-end` when `end > start`) onto sanitized block
+/// opening tags by matching against AST-collected sourcepos queues in document order.
+/// Runs strictly after `ammonia` sanitization with `comrak` `unsafe = false` so untrusted
+/// HTML can never supply or forge line attributes.
+fn inject_line_positions(sanitized: &str, queues: &BlockLineQueues) -> String {
+    let mut out = String::with_capacity(sanitized.len() + 256);
+    let mut h_idx = [0usize; 6];
+    let mut p_idx = 0usize;
+    let mut pre_idx = 0usize;
+    let mut blockquote_idx = 0usize;
+    let mut li_idx = 0usize;
+    let mut tr_idx = 0usize;
+    let mut alert_idx = 0usize;
+    let mut code_depth = 0usize;
+    let mut footnote_section_depth = 0usize;
+
+    let bytes = sanitized.as_bytes();
+    let mut cursor = 0usize;
+
+    while let Some(rel_lt) = sanitized[cursor..].find('<') {
+        let tag_start = cursor + rel_lt;
+        out.push_str(&sanitized[cursor..tag_start]);
+
+        let Some(tag_end) = find_html_tag_end(bytes, tag_start) else {
+            out.push_str(&sanitized[tag_start..]);
+            return out;
+        };
+
+        let tag_slice = &sanitized[tag_start..=tag_end];
+        let inner = &sanitized[tag_start + 1..tag_end];
+        let is_closing = inner.starts_with('/');
+        let name_start = if is_closing { 1 } else { 0 };
+        let name_bytes = inner.as_bytes();
+        let mut name_end = name_start;
+        while name_end < name_bytes.len()
+            && (name_bytes[name_end].is_ascii_alphanumeric() || name_bytes[name_end] == b'-')
+        {
+            name_end += 1;
+        }
+        let tag_name = &inner[name_start..name_end];
+        let attrs = &inner[name_end..];
+
+        if tag_name.eq_ignore_ascii_case("code") {
+            if is_closing {
+                code_depth = code_depth.saturating_sub(1);
+            } else if !inner.ends_with('/') {
+                code_depth += 1;
+            }
+            out.push_str(tag_slice);
+            cursor = tag_end + 1;
+            continue;
+        }
+
+        if code_depth == 0 && tag_name.eq_ignore_ascii_case("section") {
+            if is_closing {
+                footnote_section_depth = footnote_section_depth.saturating_sub(1);
+            } else if footnote_section_depth > 0 {
+                footnote_section_depth += 1;
+            } else if has_class_token(attrs, "footnotes") {
+                footnote_section_depth = 1;
+            }
+            out.push_str(tag_slice);
+            cursor = tag_end + 1;
+            continue;
+        }
+
+        let span = if !is_closing && code_depth == 0 && footnote_section_depth == 0 {
+            match tag_name {
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    let level = (tag_name.as_bytes()[1] - b'1') as usize;
+                    take_next(&queues.h[level], &mut h_idx[level])
+                }
+                "p" if !has_class_token(attrs, "markdown-alert-title") => {
+                    take_next(&queues.p, &mut p_idx)
+                }
+                "pre" => take_next(&queues.pre, &mut pre_idx),
+                "blockquote" => take_next(&queues.blockquote, &mut blockquote_idx),
+                "li" => take_next(&queues.li, &mut li_idx),
+                "tr" => take_next(&queues.tr, &mut tr_idx),
+                "div" if has_class_token(attrs, "markdown-alert") => {
+                    take_next(&queues.alert, &mut alert_idx)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some((start, end)) = span {
+            let trimmed_inner = inner.trim_end();
+            if let Some(self_closing) = trimmed_inner.strip_suffix('/') {
+                out.push('<');
+                out.push_str(self_closing);
+                write_line_attrs(&mut out, start, end);
+                out.push_str("/>");
+            } else {
+                out.push('<');
+                out.push_str(inner);
+                write_line_attrs(&mut out, start, end);
+                out.push('>');
+            }
+        } else {
+            out.push_str(tag_slice);
+        }
+
+        cursor = tag_end + 1;
+    }
+
+    out.push_str(&sanitized[cursor..]);
+    out
+}
+
+fn take_next(queue: &[(usize, usize)], cursor: &mut usize) -> Option<(usize, usize)> {
+    let item = queue.get(*cursor).copied();
+    if item.is_some() {
+        *cursor += 1;
+    }
+    item
+}
+
+fn write_line_attrs(out: &mut String, start: usize, end: usize) {
+    out.push_str(" data-line-start=\"");
+    out.push_str(&start.to_string());
+    out.push('"');
+    if end > start {
+        out.push_str(" data-line-end=\"");
+        out.push_str(&end.to_string());
+        out.push('"');
+    }
+}
+
+fn find_html_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_class_token(attrs: &str, token: &str) -> bool {
+    let Some(pos) = attrs.find("class=\"") else {
+        return false;
+    };
+    let rest = &attrs[pos + "class=\"".len()..];
+    let Some(end) = rest.find('"') else {
+        return false;
+    };
+    rest[..end].split_ascii_whitespace().any(|c| c == token)
 }
 
 fn normalize_anchor(raw: &str) -> String {
@@ -1145,5 +1427,201 @@ flowchart TD
             rendered.html
         );
         assert!(!rendered.html.contains("<img"));
+    }
+
+    #[test]
+    fn heading_lines_match_raw_lines_with_front_matter_crlf_and_unicode() {
+        let plain = "# Top\n\nSome text\n\n## Second 🚀 Heading\n";
+        let r_plain = render_markdown(plain);
+        assert_eq!(r_plain.headings.len(), 2);
+        assert_eq!(r_plain.headings[0].line, 1);
+        assert_eq!(r_plain.headings[1].line, 5);
+
+        let with_fm = "---\ntitle: Spec\ntags: [a, b]\n---\n\n# After FM\n\n### Deeper 🎉\n";
+        let r_fm = render_markdown(with_fm);
+        assert_eq!(r_fm.headings.len(), 2);
+        assert_eq!(r_fm.headings[0].line, 6);
+        assert_eq!(r_fm.headings[1].line, 8);
+
+        let crlf =
+            "---\r\ntitle: CRLF\r\n---\r\n\r\n# One 🔥\r\n\r\nParagraph line.\r\n\r\n## Two\r\n";
+        let r_crlf = render_markdown(crlf);
+        assert_eq!(r_crlf.headings.len(), 2);
+        assert_eq!(r_crlf.headings[0].line, 5);
+        assert_eq!(r_crlf.headings[1].line, 9);
+    }
+
+    #[test]
+    fn injects_line_positions_on_block_elements_and_keeps_tight_lists_aligned() {
+        let md = "\
+# Heading One
+
+First paragraph
+spans two lines.
+
+- Tight item A
+- Tight item B
+
+- [ ] Task item
+
+> Quote line one
+> Quote line two
+
+> [!NOTE]
+> Alert body text.
+
+```rust
+fn demo() {}
+```
+
+| Col | Val |
+| --- | --- |
+| A | 1 |
+
+Final paragraph.
+";
+        let rendered = render_markdown(md);
+        let html = &rendered.html;
+        assert!(html.contains("<h1 data-line-start=\"1\">"), "html={html}");
+        assert!(
+            html.contains("<p data-line-start=\"3\" data-line-end=\"4\">"),
+            "html={html}"
+        );
+        assert!(html.contains("<li data-line-start=\"6\">"), "html={html}");
+        assert!(html.contains("<li data-line-start=\"7\">"), "html={html}");
+        assert!(html.contains("<li data-line-start=\"9\">"), "html={html}");
+        assert!(
+            html.contains("<blockquote data-line-start=\"11\" data-line-end=\"12\">"),
+            "html={html}"
+        );
+        assert!(
+            html.contains("<div class=\"markdown-alert markdown-alert-note\" data-line-start=\"14\" data-line-end=\"15\">"),
+            "html={html}"
+        );
+        assert!(
+            html.contains("<p class=\"markdown-alert-title\">Note</p>"),
+            "alert title should not consume paragraph queue: {html}"
+        );
+        assert!(
+            html.contains("<p data-line-start=\"15\">Alert body text.</p>"),
+            "html={html}"
+        );
+        assert!(
+            html.contains("<pre data-line-start=\"17\" data-line-end=\"19\">"),
+            "html={html}"
+        );
+        assert!(html.contains("<tr data-line-start=\"21\">"), "html={html}");
+        assert!(html.contains("<tr data-line-start=\"23\">"), "html={html}");
+        assert!(
+            html.contains("<p data-line-start=\"25\">Final paragraph.</p>"),
+            "html={html}"
+        );
+    }
+
+    #[test]
+    fn footnotes_before_body_blocks_do_not_shift_line_positions() {
+        let md = "Text[^1].\n\n[^1]: Footnote body.\n\n# Heading After Footnote\n\nFinal body.\n";
+        let rendered = render_markdown(md);
+        let html = &rendered.html;
+        assert!(html.contains("<h1 data-line-start=\"5\">"), "html={html}");
+        assert!(
+            html.contains("<p data-line-start=\"7\">Final body.</p>"),
+            "html={html}"
+        );
+    }
+
+    #[test]
+    fn forged_line_attributes_and_handlers_are_stripped() {
+        let md = "# Safe\n\n<p data-line-start=\"9999\" onclick=\"alert(1)\">hack</p>\n\nReal paragraph.\n";
+        let rendered = render_markdown(md);
+        let lower = rendered.html.to_ascii_lowercase();
+        assert!(!lower.contains("9999"), "html={}", rendered.html);
+        assert!(!lower.contains("onclick"), "html={}", rendered.html);
+        assert!(!lower.contains("alert(1)"), "html={}", rendered.html);
+        assert!(
+            rendered
+                .html
+                .contains("<p data-line-start=\"5\">Real paragraph.</p>"),
+            "html={}",
+            rendered.html
+        );
+
+        let sanitized = sanitize_html("<p data-line-start=\"9999\" onclick=\"alert(1)\">hack</p>");
+        let sanitized_lower = sanitized.to_ascii_lowercase();
+        assert!(
+            !sanitized_lower.contains("data-line-start"),
+            "sanitized={sanitized}"
+        );
+        assert!(!sanitized_lower.contains("9999"), "sanitized={sanitized}");
+        assert!(
+            !sanitized_lower.contains("onclick"),
+            "sanitized={sanitized}"
+        );
+    }
+
+    #[test]
+    fn line_attribute_overhead_stays_under_ten_percent_on_typical_doc() {
+        let paragraph = "This is a representative multi-sentence technical paragraph describing architecture trade-offs, reader ergonomics, keyboard workflows, and deterministic sanitization guarantees across agent-generated Markdown documents in a calm desktop inbox. Every block element stays cleanly aligned with its exact source line without inserting visible text markers into rendered output or relaxing the HTML sanitizer allowlist.";
+        let md = format!(
+            "# Overview\n\n{paragraph}\n\n{paragraph}\n\n{paragraph}\n\n## Details\n\n{paragraph}\n\n{paragraph}\n"
+        );
+        let mut options = Options::default();
+        options.extension.front_matter_delimiter = Some("---".to_string());
+        options.render.r#unsafe = false;
+        let arena = Arena::new();
+        let root = parse_document(&arena, &md, &options);
+        let nonce = make_render_nonce();
+        let mut headings = Vec::new();
+        let mut used_slugs = std::collections::HashMap::new();
+        let mut has_code_blocks = false;
+        let mut has_mermaid = false;
+        let mut has_math = false;
+        let mut front_matter = None;
+        let mut local_images = Vec::new();
+        let mut blocked_remote_images = 0;
+        let mut pending_slots = Vec::new();
+        let mut pending_anchors = Vec::new();
+        let mut pending_links = Vec::new();
+        let mut pending_math = Vec::new();
+        let mut pending_lines = BlockLineQueues::default();
+        let mut word_count = 0;
+        rewrite_and_inspect_ast(
+            root,
+            &arena,
+            &nonce,
+            AncestorCtx::default(),
+            &mut headings,
+            &mut used_slugs,
+            &mut has_code_blocks,
+            &mut has_mermaid,
+            &mut has_math,
+            &mut front_matter,
+            &mut local_images,
+            &mut blocked_remote_images,
+            &mut pending_slots,
+            &mut pending_anchors,
+            &mut pending_links,
+            &mut pending_math,
+            &mut pending_lines,
+            &mut word_count,
+        );
+        let mut raw = String::new();
+        let _ = format_html(root, &options, &mut raw);
+        let sanitized = sanitize_html(&raw);
+        let without_lines = replace_heading_anchor_slots(&sanitized, &nonce, &pending_anchors);
+        let with_lines = replace_heading_anchor_slots(
+            &inject_line_positions(&sanitized, &pending_lines),
+            &nonce,
+            &pending_anchors,
+        );
+        let growth = (with_lines.len().saturating_sub(without_lines.len())) as f64
+            / without_lines.len().max(1) as f64;
+        assert!(
+            growth < 0.10,
+            "line attributes grew HTML by {:.2}% (without_lines={}, with_lines={})",
+            growth * 100.0,
+            without_lines.len(),
+            with_lines.len(),
+        );
     }
 }

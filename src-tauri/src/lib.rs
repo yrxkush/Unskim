@@ -25,10 +25,13 @@ use md_core::writer::{EditableSource, LineEnding, load_editable_source, reconstr
 use md_core::{
     AppSettings, CommentRow, CommentStatus, DEFAULT_DEBOUNCE, Database, DocumentDiff, FileId,
     FileRegistry, FileRow, MAX_RENDER_BYTES, ProjectFsEvent, ProjectSummary, ProjectWatcher,
-    ReloadResult, RenderedDocument, SearchHit, SingleFileWatcher, blake3_hex,
-    check_folder_conflict, collect_scan_entries, compute_diff, diff_stats, find_quote_anchor,
-    folder_display_name, format_comments_for_agent, is_markdown_path, open_contained_regular_file,
-    read_file_bytes_contained, render_document_bytes, scan_single_file,
+    ProvenanceRecord, RealityReport, ReloadResult, RenderedDocument, SearchHit, SingleFileWatcher,
+    SymbolIndex, TriageLevel, blake3_hex, check_document_reality, check_folder_conflict,
+    classify_document, collect_scan_entries, compute_diff, compute_directory_stacks,
+    compute_repo_stamp, diff_stats, find_quote_anchor, folder_display_name,
+    format_comments_for_agent, infer_provenance_for_file, is_markdown_path,
+    open_contained_regular_file, read_file_bytes_contained, render_document_bytes,
+    scan_single_file,
 };
 use serde::{Deserialize, Serialize};
 use tauri::menu::{
@@ -86,6 +89,8 @@ impl BaselineCache {
     }
 }
 
+type SymbolIndexCache = Arc<Mutex<HashMap<i64, (String, Arc<SymbolIndex>)>>>;
+
 struct AppState {
     // Watchers are declared before `db` so they stop before DB teardown.
     single_watcher: Mutex<Option<SingleFileWatcher>>,
@@ -106,6 +111,10 @@ struct AppState {
     /// Last-read snapshot bytes for recent viewing sessions so `d` toggle and live reload
     /// keep diffing against the version the user actually last read.
     session_baselines: Mutex<BaselineCache>,
+    /// Lazy per-project symbol index cached alongside its `repo_stamp`.
+    symbol_indexes: SymbolIndexCache,
+    /// Per-file generation counter so stale Reality Check jobs discard outdated results.
+    reality_gen: Arc<Mutex<HashMap<i64, u64>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -281,6 +290,7 @@ struct IndexedOpenResult {
     document: RenderedDocument,
     diff: Option<DocumentDiff>,
     disk_hash: Option<String>,
+    provenance: Vec<ProvenanceRecord>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1845,7 +1855,20 @@ async fn open_indexed_file(
             .and_then(|g| g.as_ref()?.is_enabled().ok())
             .unwrap_or(false);
         let opened_hash = opened.raw_bytes.as_deref().map(md_core::blake3_hex);
-        let (diff, baseline_to_store) = {
+        let project_name_for_prov = state
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| db.get_project(target.project_id).ok().flatten())
+            .map(|p| p.name)
+            .unwrap_or_default();
+        let inferred_prov = infer_provenance_for_file(
+            &target.project_root,
+            &project_name_for_prov,
+            &target.canonical_path,
+            opened.document.front_matter.as_deref(),
+        );
+        let (diff, baseline_to_store, provenance) = {
             let db = state
                 .db
                 .lock()
@@ -1882,8 +1905,19 @@ async fn open_indexed_file(
                 bytes_differ,
             )?;
             if let Some(bytes) = &current_bytes {
-                let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(bytes));
+                let text = String::from_utf8_lossy(bytes);
+                let _ = db.reanchor_comments(file_id, &text);
+                let triage = classify_document(
+                    &target.rel_path,
+                    &text,
+                    opened.document.front_matter.as_deref(),
+                );
+                let _ = db.set_file_triage_auto(file_id, triage.level, triage.reason.as_deref());
             }
+            if let Some(prov) = &inferred_prov {
+                let _ = db.upsert_provenance(file_id, prov, opened_hash.as_deref());
+            }
+            let provenance_list = db.list_provenance(file_id).unwrap_or_default();
             if should_mark_read {
                 let _ = db.set_raw_setting("last_indexed_file_id", &file_id.to_string());
             }
@@ -1892,7 +1926,7 @@ async fn open_indexed_file(
             } else {
                 current_bytes
             };
-            (computed_diff, baseline)
+            (computed_diff, baseline, provenance_list)
         };
 
         if let Ok(mut baselines) = state.session_baselines.lock() {
@@ -1923,10 +1957,231 @@ async fn open_indexed_file(
             document: opened.document,
             diff,
             disk_hash: opened_hash,
+            provenance,
         })
     })
     .await
     .map_err(|err| format!("Could not open file: {err}"))?
+}
+
+fn recompute_project_stacks(db: &Database, project_id: i64) {
+    let Ok(items) = db.list_project_file_rel_paths(project_id) else {
+        return;
+    };
+    let rel_paths: Vec<String> = items.iter().map(|(_, p)| p.clone()).collect();
+    let computed = compute_directory_stacks(&rel_paths);
+    let updates: Vec<(i64, Option<String>, i32)> = items
+        .into_iter()
+        .zip(computed)
+        .map(|((fid, _), (key, rank))| (fid, key, rank))
+        .collect();
+    let _ = db.set_file_stack_batch(&updates);
+}
+
+#[tauri::command]
+async fn set_file_archived(app: AppHandle, file_id: i64, archived: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+    db.set_file_archived(file_id, archived)
+        .map_err(|err| format!("Could not update archive status: {err}"))?;
+    drop(db);
+    let _ = app.emit("inbox-updated", ());
+    sync_dock_badge(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_file_pinned(app: AppHandle, file_id: i64, pinned: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+    db.set_file_pinned(file_id, pinned)
+        .map_err(|err| format!("Could not update pin status: {err}"))?;
+    drop(db);
+    let _ = app.emit("inbox-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_file_triage_override(
+    app: AppHandle,
+    file_id: i64,
+    level: Option<String>,
+) -> Result<(), String> {
+    let parsed = match level.as_deref() {
+        Some("decision") => Some(TriageLevel::Decision),
+        Some("fyi") => Some(TriageLevel::Fyi),
+        None | Some("auto") | Some("none") | Some("") => None,
+        Some(other) => return Err(format!("Unknown triage level: {other}")),
+    };
+    let state = app.state::<AppState>();
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+    db.set_file_triage_override(file_id, parsed)
+        .map_err(|err| format!("Could not update triage status: {err}"))?;
+    drop(db);
+    let _ = app.emit("inbox-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_file_tags(
+    app: AppHandle,
+    file_id: i64,
+    tags: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let state = app.state::<AppState>();
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+    let saved = db
+        .set_file_tags(file_id, &tags)
+        .map_err(|err| format!("Could not save tags: {err}"))?;
+    drop(db);
+    let _ = app.emit("inbox-updated", ());
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn list_all_tags(app: AppHandle) -> Result<Vec<String>, String> {
+    let state = app.state::<AppState>();
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+    db.list_all_tags()
+        .map_err(|err| format!("Could not load tags: {err}"))
+}
+
+#[tauri::command]
+async fn get_file_provenance(
+    app: AppHandle,
+    file_id: i64,
+) -> Result<Vec<ProvenanceRecord>, String> {
+    let state = app.state::<AppState>();
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+    db.list_provenance(file_id)
+        .map_err(|err| format!("Could not load provenance: {err}"))
+}
+
+#[tauri::command]
+async fn check_file_reality(
+    app: AppHandle,
+    file_id: i64,
+    include_symbols: Option<bool>,
+    force_refresh: Option<bool>,
+) -> Result<RealityReport, String> {
+    let use_symbols = include_symbols.unwrap_or(true);
+    let refresh = force_refresh.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let job_gen = {
+            let mut gens = state
+                .reality_gen
+                .lock()
+                .map_err(|_| "Reality check lock failed.".to_string())?;
+            let next = gens.get(&file_id).copied().unwrap_or(0).saturating_add(1);
+            gens.insert(file_id, next);
+            next
+        };
+
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer indexed.".to_string())?
+        };
+
+        let bytes = read_file_bytes_contained(
+            &target.canonical_path,
+            Some(&target.project_root),
+            true,
+            MAX_RENDER_BYTES as u64,
+        )
+        .map_err(|err| format!("Could not read file for reality check: {err}"))?
+        .map(|(_, b)| b)
+        .unwrap_or_default();
+        let content_hash = blake3_hex(&bytes);
+        let base_stamp = compute_repo_stamp(&target.project_root);
+        let cache_stamp = if use_symbols {
+            format!("{base_stamp}:sym")
+        } else {
+            format!("{base_stamp}:nosym")
+        };
+
+        if !refresh
+            && let Ok(db) = state.db.lock()
+            && let Ok(Some(cached)) = db.get_reality_cache(file_id, &content_hash, &cache_stamp)
+        {
+            return Ok(cached);
+        }
+
+        let symbol_index = if use_symbols {
+            let existing = state.symbol_indexes.lock().ok().and_then(|map| {
+                map.get(&target.project_id).and_then(|(stamp, idx)| {
+                    if !refresh && stamp == &base_stamp {
+                        Some(Arc::clone(idx))
+                    } else {
+                        None
+                    }
+                })
+            });
+            match existing {
+                Some(idx) => Some(idx),
+                None => {
+                    let built = Arc::new(SymbolIndex::build(&target.project_root));
+                    if let Ok(mut map) = state.symbol_indexes.lock() {
+                        map.insert(target.project_id, (base_stamp.clone(), Arc::clone(&built)));
+                    }
+                    Some(built)
+                }
+            }
+        } else {
+            None
+        };
+
+        let stale = state
+            .reality_gen
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&file_id).copied())
+            .is_some_and(|cur| cur != job_gen);
+        if stale {
+            return Err("Superseded by a newer check.".to_string());
+        }
+
+        let markdown = String::from_utf8_lossy(&bytes);
+        let mut report = check_document_reality(
+            &target.project_root,
+            &target.rel_path,
+            &markdown,
+            &content_hash,
+            symbol_index.as_deref(),
+        );
+        report.repo_stamp = cache_stamp;
+
+        if let Ok(db) = state.db.lock() {
+            let _ = db.save_reality_cache(file_id, &report);
+        }
+
+        Ok(report)
+    })
+    .await
+    .map_err(|err| format!("Reality check failed: {err}"))?
 }
 
 #[tauri::command]
@@ -3161,13 +3416,25 @@ fn scan_project_sync(
                         })
                         .collect();
 
-                    // Read pending search docs off-lock with containment checks.
+                    // Read pending search docs off-lock with containment checks and compute triage/provenance.
+                    let mut triage_updates = Vec::with_capacity(pending_search.len());
+                    let mut prov_updates = Vec::with_capacity(pending_search.len());
                     let search_batch: Vec<(i64, String, String, String)> = pending_search
                         .into_iter()
                         .map(|(fid, root, file_name, rel_path, path)| {
                             let content = read_contained_bytes_for_diff(&path, &root)
                                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                                 .unwrap_or_default();
+                            if !content.is_empty() {
+                                let t = classify_document(&rel_path, &content, None);
+                                triage_updates.push((fid, t.level, t.reason));
+                                let content_hash = blake3_hex(content.as_bytes());
+                                if let Some(prov) =
+                                    infer_provenance_for_file(&root, &project.name, &path, None)
+                                {
+                                    prov_updates.push((fid, prov, content_hash));
+                                }
+                            }
                             (fid, file_name, rel_path, content)
                         })
                         .collect();
@@ -3205,13 +3472,25 @@ fn scan_project_sync(
                         }
                     }
 
-                    if (!diff_updates.is_empty() || !search_batch.is_empty())
+                    if (!diff_updates.is_empty()
+                        || !search_batch.is_empty()
+                        || !triage_updates.is_empty()
+                        || !prov_updates.is_empty())
                         && let Ok(db) = state.db.lock()
                     {
                         for (fid, added, removed) in diff_updates {
                             let _ = db.set_file_diff_counts(fid, added, removed);
                         }
                         let _ = db.upsert_search_docs_batch(&search_batch);
+                        for (fid, level, reason) in triage_updates {
+                            let _ = db.set_file_triage_auto(fid, level, reason.as_deref());
+                        }
+                        for (fid, prov, hash) in prov_updates {
+                            let _ = db.upsert_provenance(fid, &prov, Some(&hash));
+                        }
+                    }
+                    if let Ok(db) = state.db.lock() {
+                        recompute_project_stacks(&db, project_id);
                     }
                 } else {
                     scan_err = Some(format!(
@@ -3325,6 +3604,13 @@ fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Pat
                         }
 
                         let new_text = String::from_utf8_lossy(&new_bytes).into_owned();
+                        let triage = classify_document(&entry.rel_path, &new_text, None);
+                        let inferred_prov = infer_provenance_for_file(
+                            &project.root,
+                            &project.name,
+                            &entry.canonical_path,
+                            None,
+                        );
                         let snapshot = state
                             .db
                             .lock()
@@ -3336,12 +3622,22 @@ fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Pat
                                 let _ = db.set_file_diff_counts(file_id, added, removed);
                             }
                             let _ = db.reanchor_comments(file_id, &new_text);
+                            let _ = db.set_file_triage_auto(
+                                file_id,
+                                triage.level,
+                                triage.reason.as_deref(),
+                            );
+                            if let Some(prov) = &inferred_prov {
+                                let _ =
+                                    db.upsert_provenance(file_id, prov, Some(&entry.current_hash));
+                            }
                             let _ = db.upsert_search_doc(
                                 file_id,
                                 &entry.file_name,
                                 &entry.rel_path,
                                 &new_text,
                             );
+                            recompute_project_stacks(&db, project_id);
                         }
                     }
                     Some(IndexedFileChangedPayload {
@@ -3361,6 +3657,7 @@ fn process_project_fs_event(app: &AppHandle, project_id: i64, changed_path: &Pat
                     .find_file_id_by_path(project_id, changed_path)
                     .ok()
                     .flatten()?;
+                recompute_project_stacks(&db, project_id);
                 Some(IndexedFileChangedPayload {
                     file_id: fid,
                     missing: true,
@@ -3702,6 +3999,8 @@ pub fn run() {
                 import_queue: Arc::new(Mutex::new(ImportQueueState::default())),
                 import_cancel: Arc::new(AtomicBool::new(false)),
                 session_baselines: Mutex::new(BaselineCache::default()),
+                symbol_indexes: Arc::new(Mutex::new(HashMap::new())),
+                reality_gen: Arc::new(Mutex::new(HashMap::new())),
             });
 
             restore_window_size(app.handle());
@@ -3818,6 +4117,13 @@ pub fn run() {
             remove_project,
             open_indexed_file,
             toggle_task_checkbox,
+            set_file_archived,
+            set_file_pinned,
+            set_file_triage_override,
+            set_file_tags,
+            list_all_tags,
+            get_file_provenance,
+            check_file_reality,
             export_document_html,
             print_document,
             resolve_relative_link,

@@ -1,5 +1,8 @@
 <script lang="ts">
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import FileDiff from "@lucide/svelte/icons/file-diff";
+  import Pin from "@lucide/svelte/icons/pin";
   import {
     formatDisplayFileName,
     formatParentFolder,
@@ -9,9 +12,18 @@
   import type { FileRow, RowDensity } from "$lib/types";
 
   const VIRTUAL_THRESHOLD = 200;
-  const COMFORTABLE_ROW_HEIGHT = 52;
+  const COMFORTABLE_ROW_HEIGHT = 66;
   const COMPACT_ROW_HEIGHT = 32;
   const OVERSCAN = 8;
+
+  interface FlattenedRow {
+    item: FileRow;
+    sourceIndex: number;
+    stackHead: boolean;
+    stackCount: number;
+    stackChild: boolean;
+    stackKey: string | null;
+  }
 
   interface Props {
     items: FileRow[];
@@ -21,6 +33,7 @@
     selectionAnchorIndex?: number | null;
     density?: RowDensity;
     inProjectView?: boolean;
+    groupStacks?: boolean;
     onSelect: (index: number) => void;
     onOpen: (fileId: number, index: number) => void;
     onOpenDiff?: (fileId: number, index: number) => void;
@@ -36,12 +49,113 @@
     selectionAnchorIndex = null,
     density = "comfortable",
     inProjectView = false,
+    groupStacks = true,
     onSelect,
     onOpen,
     onOpenDiff,
     onSelectionChange,
     onRowContextMenu,
   }: Props = $props();
+
+  let expandedStacks = $state<Set<string>>(new Set());
+
+  function effectiveTriage(item: FileRow): "none" | "fyi" | "decision" {
+    if (item.triageOverride && item.triageOverride !== "none") {
+      return item.triageOverride;
+    }
+    return item.triageLevel ?? "none";
+  }
+
+  function toggleStack(key: string): void {
+    const next = new Set(expandedStacks);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    expandedStacks = next;
+  }
+
+  let flattened = $derived.by<FlattenedRow[]>(() => {
+    if (!groupStacks) {
+      return items.map((item, sourceIndex) => ({
+        item,
+        sourceIndex,
+        stackHead: false,
+        stackCount: 0,
+        stackChild: false,
+        stackKey: null,
+      }));
+    }
+    const groups = new Map<string, Array<{ item: FileRow; sourceIndex: number }>>();
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it.stackKey) continue;
+      const gKey = `${it.projectId}:${it.stackKey}`;
+      let arr = groups.get(gKey);
+      if (!arr) {
+        arr = [];
+        groups.set(gKey, arr);
+      }
+      arr.push({ item: it, sourceIndex: i });
+    }
+    const emittedGroups = new Set<string>();
+    const out: FlattenedRow[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it.stackKey) {
+        out.push({
+          item: it,
+          sourceIndex: i,
+          stackHead: false,
+          stackCount: 0,
+          stackChild: false,
+          stackKey: null,
+        });
+        continue;
+      }
+      const gKey = `${it.projectId}:${it.stackKey}`;
+      const members = groups.get(gKey);
+      if (!members || members.length < 2) {
+        out.push({
+          item: it,
+          sourceIndex: i,
+          stackHead: false,
+          stackCount: 0,
+          stackChild: false,
+          stackKey: null,
+        });
+        continue;
+      }
+      if (emittedGroups.has(gKey)) continue;
+      emittedGroups.add(gKey);
+      const sorted = [...members].sort(
+        (a, b) =>
+          (b.item.stackRank ?? 0) - (a.item.stackRank ?? 0) ||
+          b.item.modifiedAt - a.item.modifiedAt ||
+          b.item.id - a.item.id,
+      );
+      const head = sorted[0];
+      out.push({
+        item: head.item,
+        sourceIndex: head.sourceIndex,
+        stackHead: true,
+        stackCount: sorted.length,
+        stackChild: false,
+        stackKey: gKey,
+      });
+      if (expandedStacks.has(gKey)) {
+        for (let j = 1; j < sorted.length; j++) {
+          out.push({
+            item: sorted[j].item,
+            sourceIndex: sorted[j].sourceIndex,
+            stackHead: false,
+            stackCount: 0,
+            stackChild: true,
+            stackKey: gKey,
+          });
+        }
+      }
+    }
+    return out;
+  });
 
   let rowHeight = $derived(
     density === "compact" ? COMPACT_ROW_HEIGHT : COMFORTABLE_ROW_HEIGHT,
@@ -52,8 +166,8 @@
   let scrollTop = $state(0);
   let viewportHeight = $state(480);
 
-  let isVirtualized = $derived(items.length > VIRTUAL_THRESHOLD);
-  let totalHeight = $derived(items.length * rowHeight);
+  let isVirtualized = $derived(flattened.length > VIRTUAL_THRESHOLD);
+  let totalHeight = $derived(flattened.length * rowHeight);
 
   let startIndex = $derived(
     isVirtualized
@@ -63,12 +177,12 @@
   let endIndex = $derived(
     isVirtualized
       ? Math.min(
-          items.length,
+          flattened.length,
           Math.ceil((scrollTop + viewportHeight) / rowHeight) + OVERSCAN,
         )
-      : items.length,
+      : flattened.length,
   );
-  let visibleSlice = $derived(items.slice(startIndex, endIndex));
+  let visibleSlice = $derived(flattened.slice(startIndex, endIndex));
 
   $effect(() => {
     const el = viewportEl;
@@ -85,7 +199,9 @@
     const idx = selectedIndex;
     const el = viewportEl;
     if (!el || idx < 0 || idx >= items.length) return;
-    const top = idx * rowHeight;
+    const flatPos = flattened.findIndex((f) => f.sourceIndex === idx);
+    if (flatPos < 0) return;
+    const top = flatPos * rowHeight;
     const bottom = top + rowHeight;
     if (top < el.scrollTop) {
       el.scrollTop = top;
@@ -110,10 +226,13 @@
   }
 
   function formatSubtitle(item: FileRow): string {
+    const parts: string[] = [];
     const folder = formatFolderLabel(item);
+    if (folder) parts.push(folder);
+    if (item.provenance?.agent) parts.push(item.provenance.agent);
     const preview = item.previewText?.trim() ?? "";
-    if (folder && preview) return `${folder} · ${preview}`;
-    return folder || preview;
+    if (preview) parts.push(preview);
+    return parts.join(" · ");
   }
 
   function formatDiffCount(item: FileRow): string {
@@ -205,27 +324,48 @@
         ? `translateY(${startIndex * rowHeight}px)`
         : undefined}
     >
-      {#each visibleSlice as item, offset (item.id)}
+      {#each visibleSlice as row (row.item.id)}
+        {@const item = row.item}
+        {@const sourceIdx = row.sourceIndex}
         <div
           role="option"
-          aria-selected={isRowSelected(item, startIndex + offset)}
+          aria-selected={isRowSelected(item, sourceIdx)}
           tabindex="-1"
           data-file-id={item.id}
           class={[
             "file-row",
             {
-              selected: isRowSelected(item, startIndex + offset),
+              selected: isRowSelected(item, sourceIdx),
               compact: density === "compact",
+              "stack-child": row.stackChild,
             },
           ]}
           style:height={`${rowHeight}px`}
-          oncontextmenu={(e) =>
-            handleRowContextMenu(item, startIndex + offset, e)}
+          oncontextmenu={(e) => handleRowContextMenu(item, sourceIdx, e)}
         >
+          {#if row.stackHead && row.stackKey}
+            <button
+              type="button"
+              class="stack-chevron"
+              aria-label={expandedStacks.has(row.stackKey) ? "Collapse versions" : "Expand versions"}
+              aria-expanded={expandedStacks.has(row.stackKey)}
+              onclick={(e) => {
+                e.stopPropagation();
+                toggleStack(row.stackKey!);
+              }}
+            >
+              {#if expandedStacks.has(row.stackKey)}
+                <ChevronDown size={13} strokeWidth={1.75} />
+              {:else}
+                <ChevronRight size={13} strokeWidth={1.75} />
+              {/if}
+            </button>
+          {/if}
+
           <button
             type="button"
             class="file-row-hit"
-            onclick={(e) => handleRowClick(item, startIndex + offset, e)}
+            onclick={(e) => handleRowClick(item, sourceIdx, e)}
           >
             <span class="dot-slot">
               {#if item.status === "unread"}
@@ -237,6 +377,11 @@
 
             <span class="file-row-main">
               <span class="file-row-top">
+                {#if item.pinned}
+                  <span class="pin-mark" aria-label="Pinned" title="Pinned">
+                    <Pin size={11} strokeWidth={2} />
+                  </span>
+                {/if}
                 <span
                   class={[
                     "file-row-name",
@@ -245,6 +390,11 @@
                 >
                   {displayTitle(item)}
                 </span>
+                {#if row.stackHead}
+                  <span class="stack-count-badge" title={`${row.stackCount} related versions`}>
+                    {row.stackCount}
+                  </span>
+                {/if}
                 {#if item.status === "changed" && formatDiffCount(item)}
                   <span
                     class="row-diff-count"
@@ -258,9 +408,29 @@
                 </span>
               </span>
               {#if density !== "compact"}
-                <span class="file-row-sub-row">
-                  <span class="file-row-sub">{formatSubtitle(item)}</span>
-                </span>
+                <span class="file-row-sub">{formatSubtitle(item)}</span>
+                {#if effectiveTriage(item) === "decision" || (item.tags && item.tags.length > 0)}
+                  <span class="file-row-meta-row">
+                    {#if effectiveTriage(item) === "decision"}
+                      <span
+                        class="triage-badge"
+                        title={item.triageReason ?? "Needs your decision"}
+                      >
+                        Decision
+                      </span>
+                    {/if}
+                    {#if item.tags && item.tags.length > 0}
+                      <span class="inline-tags">
+                        {#each item.tags.slice(0, 3) as tg (tg)}
+                          <span class="mini-tag">#{tg}</span>
+                        {/each}
+                        {#if item.tags.length > 3}
+                          <span class="mini-tag">+{item.tags.length - 3}</span>
+                        {/if}
+                      </span>
+                    {/if}
+                  </span>
+                {/if}
               {/if}
             </span>
           </button>
@@ -273,12 +443,11 @@
               data-tooltip
               onclick={(e) => {
                 e.stopPropagation();
-                const idx = startIndex + offset;
-                onSelect(idx);
+                onSelect(sourceIdx);
                 if (onOpenDiff) {
-                  onOpenDiff(item.id, idx);
+                  onOpenDiff(item.id, sourceIdx);
                 } else {
-                  onOpen(item.id, idx);
+                  onOpen(item.id, sourceIdx);
                 }
               }}
             >
@@ -332,7 +501,7 @@
     background: transparent;
     color: var(--text);
     border-radius: 6px;
-    padding: 8px 4px 8px 8px;
+    padding: 7px 4px 7px 8px;
     display: flex;
     align-items: flex-start;
     gap: 8px;
@@ -346,11 +515,12 @@
     align-items: center;
   }
 
-  .file-row-sub-row {
+  .file-row-meta-row {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 4px;
     min-width: 0;
+    overflow: hidden;
   }
 
   .row-diff-count {
@@ -410,7 +580,7 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 3px;
   }
 
   .file-row-top {
@@ -449,5 +619,95 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  .file-row.stack-child {
+    padding-left: 16px;
+    position: relative;
+  }
+
+  .file-row.stack-child::before {
+    content: "";
+    position: absolute;
+    left: 11px;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--line);
+  }
+
+  .stack-chevron {
+    appearance: none;
+    width: 18px;
+    height: 24px;
+    padding: 0;
+    margin-left: 2px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .stack-chevron:hover {
+    background: var(--sidebar);
+    color: var(--text);
+  }
+
+  .stack-count-badge {
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 14px;
+    padding: 0 5px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    color: var(--muted);
+    background: var(--reader);
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pin-mark {
+    display: inline-flex;
+    align-items: center;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .triage-badge {
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 14px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: color-mix(in srgb, #e67e22 18%, transparent);
+    color: #c76b14;
+    flex-shrink: 0;
+  }
+
+  :global(:root[data-theme="dark"]) .triage-badge {
+    color: #f5b067;
+  }
+
+  .inline-tags {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .mini-tag {
+    font-size: 10px;
+    line-height: 14px;
+    padding: 0 4px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    white-space: nowrap;
   }
 </style>
