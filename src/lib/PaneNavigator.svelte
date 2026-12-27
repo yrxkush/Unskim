@@ -14,6 +14,7 @@
     stepSpring,
     type Spring,
   } from "$lib/spring";
+  import { buildTranslateSpringKeyframes } from "$lib/springKeyframes";
   import type { DocumentPaneState } from "$lib/types";
 
   type ElementAttachment = (node: HTMLElement) => () => void;
@@ -103,6 +104,8 @@
     shadowSpring: Spring;
     velocity: VelocityTracker;
     reduced: boolean;
+    settleAnimations: Animation[];
+    settleToken: number;
   }
 
   let activeDrag: ActiveDrag | null = null;
@@ -113,6 +116,7 @@
 
   onMount(() => {
     return () => {
+      if (activeDrag) cancelSettleAnimations(activeDrag);
       clearAllDragListeners();
       activeDrag = null;
     };
@@ -266,10 +270,23 @@
     return moved;
   }
 
+  function cancelSettleAnimations(drag: ActiveDrag): void {
+    drag.settleToken += 1;
+    for (const anim of drag.settleAnimations) {
+      try {
+        anim.cancel();
+      } catch {
+        // Ignore already-finished animations.
+      }
+    }
+    drag.settleAnimations = [];
+  }
+
   function flushSettleImmediately(cancelled: boolean): void {
     const drag = activeDrag;
     clearAllDragListeners();
     if (!drag) return;
+    cancelSettleAnimations(drag);
     const wasDragging = drag.phase !== "pending";
     activeDrag = null;
 
@@ -370,48 +387,6 @@
           }
         }
         keepRunning = true;
-      } else {
-        const dragSnap = drag.snaps.get(drag.paneId);
-        const targetDocLeft =
-          drag.targetDocLefts.get(drag.paneId) ?? dragSnap?.docLeft ?? 0;
-        const targetX = targetDocLeft - drag.currentScrollLeft;
-        const targetY = dragSnap?.top ?? drag.proxyY;
-
-        stepSpring(
-          drag.proxyXSpring,
-          targetX,
-          SPRING_DROP.response,
-          SPRING_DROP.bounce,
-          dt,
-        );
-        stepSpring(
-          drag.proxyYSpring,
-          targetY,
-          SPRING_DROP.response,
-          SPRING_DROP.bounce,
-          dt,
-        );
-        stepSpring(
-          drag.scaleSpring,
-          1,
-          SPRING_DROP.response,
-          SPRING_DROP.bounce,
-          dt,
-        );
-        stepSpring(
-          drag.shadowSpring,
-          0,
-          SPRING_DROP.response,
-          SPRING_DROP.bounce,
-          dt,
-        );
-
-        const settled =
-          isSpringSettled(drag.proxyXSpring, targetX) &&
-          isSpringSettled(drag.proxyYSpring, targetY) &&
-          isSpringSettled(drag.scaleSpring, 1, 0.001, 0.005) &&
-          isSpringSettled(drag.shadowSpring, 0, 0.01, 0.02);
-        if (!settled) keepRunning = true;
       }
 
       if (!drag.reduced) {
@@ -444,12 +419,6 @@
       }
 
       applyProxyVisual(drag);
-
-      if (drag.phase === "settling" && !keepRunning) {
-        stopDragLoop = null;
-        flushSettleImmediately(drag.cancelled);
-        return false;
-      }
 
       if (!keepRunning) {
         stopDragLoop = null;
@@ -546,6 +515,7 @@
   function beginSettle(cancelled: boolean): void {
     const drag = activeDrag;
     clearDragPointerListeners();
+    stopDragLoopTask();
     if (!drag) return;
     if (drag.phase === "pending") {
       clearDragEscapeListener();
@@ -565,22 +535,88 @@
       computeTargetDocLefts(drag);
     }
 
-    if (drag.reduced) {
+    if (drag.reduced || !proxyEl || typeof proxyEl.animate !== "function") {
       flushSettleImmediately(cancelled);
       return;
     }
 
-    const { vx } = cancelled
-      ? { vx: 0 }
-      : drag.velocity.velocity(performance.now());
-    drag.proxyXSpring = { x: drag.proxyX, v: vx };
-    drag.proxyYSpring = { x: drag.proxyY, v: 0 };
+    const durationMs = 320;
+    const token = drag.settleToken + 1;
+    drag.settleToken = token;
+    drag.settleAnimations = [];
     drag.phase = "settling";
     dragActive = false;
-    if (proxyEl) {
-      proxyEl.style.pointerEvents = "auto";
+    proxyEl.style.pointerEvents = "auto";
+
+    const dragSnap = drag.snaps.get(drag.paneId);
+    const targetDocLeft =
+      drag.targetDocLefts.get(drag.paneId) ?? dragSnap?.docLeft ?? 0;
+    const targetX = targetDocLeft - drag.currentScrollLeft;
+    const targetY = dragSnap?.top ?? drag.proxyY;
+
+    const anims: Animation[] = [
+      proxyEl.animate(
+        buildTranslateSpringKeyframes(drag.proxyX, drag.proxyY, targetX, targetY, {
+          fromScale: drag.scaleSpring.x,
+          toScale: 1,
+          durationMs,
+          response: SPRING_DROP.response,
+          bounce: SPRING_DROP.bounce,
+        }),
+        { duration: durationMs, easing: "linear", fill: "forwards" },
+      ),
+    ];
+
+    if (proxyShadowEl && typeof proxyShadowEl.animate === "function") {
+      const fromShadow = Math.max(0, Math.min(1, drag.shadowSpring.x));
+      anims.push(
+        proxyShadowEl.animate(
+          [{ opacity: fromShadow }, { opacity: 0 }],
+          { duration: durationMs, easing: "cubic-bezier(0.2, 0, 0, 1)", fill: "forwards" },
+        ),
+      );
     }
-    ensureDragLoop();
+
+    for (const [id, snap] of drag.snaps) {
+      if (id === drag.paneId) continue;
+      const spring = drag.neighborSprings.get(id);
+      const fromDx = spring?.x ?? 0;
+      const targetDx =
+        (drag.targetDocLefts.get(id) ?? snap.docLeft) - snap.docLeft;
+      if (Math.abs(targetDx - fromDx) < 0.25) {
+        if (spring) snapSpring(spring, targetDx);
+        snap.el.style.transform =
+          Math.abs(targetDx) < 0.25
+            ? ""
+            : `translate3d(${targetDx.toFixed(2)}px, 0, 0)`;
+        continue;
+      }
+      if (typeof snap.el.animate === "function") {
+        anims.push(
+          snap.el.animate(
+            buildTranslateSpringKeyframes(fromDx, 0, targetDx, 0, {
+              fromScale: 1,
+              toScale: 1,
+              durationMs,
+              response: SPRING_NEIGHBOUR.response,
+              bounce: SPRING_NEIGHBOUR.bounce,
+            }),
+            { duration: durationMs, easing: "linear", fill: "forwards" },
+          ),
+        );
+      } else {
+        snap.el.style.transform =
+          Math.abs(targetDx) < 0.25
+            ? ""
+            : `translate3d(${targetDx.toFixed(2)}px, 0, 0)`;
+      }
+    }
+
+    drag.settleAnimations = anims;
+    void Promise.all(anims.map((a) => a.finished.catch(() => {}))).then(() => {
+      if (activeDrag !== drag || drag.settleToken !== token) return;
+      flushSettleImmediately(drag.cancelled);
+    });
   }
 
   function attachWindowListeners(): void {
@@ -652,11 +688,51 @@
 
   function handleProxyPointerDown(event: PointerEvent): void {
     const drag = activeDrag;
-    if (!drag || drag.phase !== "settling" || event.button !== 0) return;
+    if (!drag || drag.phase !== "settling" || event.button !== 0 || !proxyEl) {
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
-    drag.proxyX = drag.proxyXSpring.x;
-    drag.proxyY = drag.proxyYSpring.x;
+
+    const proxyRect = proxyEl.getBoundingClientRect();
+    const dragSnap = drag.snaps.get(drag.paneId);
+    const baseW = dragSnap?.width ?? proxyView?.width ?? proxyRect.width;
+    const baseH = dragSnap?.height ?? proxyView?.height ?? proxyRect.height;
+    const liveProxyX = proxyRect.left + proxyRect.width / 2 - baseW / 2;
+    const liveProxyY = proxyRect.top + proxyRect.height / 2 - baseH / 2;
+    const liveScale = baseW > 0 ? Math.max(1, proxyRect.width / baseW) : 1;
+    const liveShadow = proxyShadowEl
+      ? Number.parseFloat(getComputedStyle(proxyShadowEl).opacity) || 0
+      : 0;
+    const liveNeighbors = new Map<string, number>();
+    for (const [id, snap] of drag.snaps) {
+      if (id === drag.paneId) continue;
+      const t = getComputedStyle(snap.el).transform;
+      const m = t && t !== "none" ? new DOMMatrixReadOnly(t) : null;
+      liveNeighbors.set(id, m ? m.m41 : 0);
+    }
+
+    cancelSettleAnimations(drag);
+
+    for (const [id, dx] of liveNeighbors) {
+      const spring = drag.neighborSprings.get(id);
+      if (spring) {
+        spring.x = dx;
+        spring.v = 0;
+      }
+      const snap = drag.snaps.get(id);
+      if (snap) {
+        snap.el.style.transform =
+          Math.abs(dx) < 0.25 ? "" : `translate3d(${dx.toFixed(2)}px, 0, 0)`;
+      }
+    }
+
+    drag.proxyX = liveProxyX;
+    drag.proxyY = liveProxyY;
+    drag.proxyXSpring = { x: liveProxyX, v: 0 };
+    drag.proxyYSpring = { x: liveProxyY, v: 0 };
+    drag.scaleSpring = { x: liveScale, v: 0 };
+    drag.shadowSpring = { x: liveShadow, v: 0 };
     drag.grabOffsetX = event.clientX - drag.proxyX;
     drag.pointerClientX = event.clientX;
     drag.pointerId = event.pointerId;
@@ -664,7 +740,8 @@
     drag.phase = "dragging";
     dragActive = true;
     drag.velocity.reset(event.clientX, drag.proxyY);
-    if (proxyEl) proxyEl.style.pointerEvents = "none";
+    proxyEl.style.pointerEvents = "none";
+    applyProxyVisual(drag);
     attachWindowListeners();
     ensureDragLoop();
   }
@@ -704,6 +781,8 @@
       shadowSpring: { x: 0, v: 0 },
       velocity: new VelocityTracker(),
       reduced: false,
+      settleAnimations: [],
+      settleToken: 0,
     };
     attachWindowListeners();
   }
