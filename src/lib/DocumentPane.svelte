@@ -48,6 +48,7 @@
     docRenderKey?: number;
     copiedFeedback?: boolean;
     translucent?: boolean;
+    vimMode?: boolean;
     onDragPointerDown?: (event: PointerEvent) => void;
     onDragPointerMove?: (event: PointerEvent) => void;
     onDragPointerUp?: (event: PointerEvent) => void;
@@ -116,6 +117,7 @@
     docRenderKey = 0,
     copiedFeedback = false,
     translucent = false,
+    vimMode = false,
     onDragPointerDown,
     onDragPointerMove,
     onDragPointerUp,
@@ -932,6 +934,7 @@
             {historyBackupAvailable}
             {translucent}
             {fontSize}
+            {vimMode}
             conflict={pane.editorConflict}
             saveError={pane.editorSaveError}
             previewDoc={pane.editorPreviewDoc}

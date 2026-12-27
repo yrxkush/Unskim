@@ -97,7 +97,7 @@
   } from "$lib/types";
 
   type ViewMode = "inbox" | "all" | number;
-  type ThemePref = "system" | "light" | "dark";
+  type ThemePref = "system" | "light" | "dark" | "sepia" | "high-contrast";
   type SurfaceMode = "solid" | "translucent";
   type TranslucentArea = "full" | "sidebars" | "document";
 
@@ -235,6 +235,7 @@
   let autoHideCtrl: AutoHideSidebarController | null = null;
   let isNarrow = $state(false);
   let theme = $state<ThemePref>("system");
+  let vimMode = $state(false);
   let surface = $state<SurfaceMode>("solid");
   let translucentArea = $state<TranslucentArea>("sidebars");
   let blurRadius = $state(DEFAULT_BLUR_RADIUS);
@@ -778,13 +779,19 @@
         drawerWidth: number;
         drawerProjectsHeight: number;
         drawerPinned: boolean;
+        vimMode: boolean;
       }>;
       if (
         parsed.theme === "system" ||
         parsed.theme === "light" ||
-        parsed.theme === "dark"
+        parsed.theme === "dark" ||
+        parsed.theme === "sepia" ||
+        parsed.theme === "high-contrast"
       ) {
         theme = parsed.theme;
+      }
+      if (typeof parsed.vimMode === "boolean") {
+        vimMode = parsed.vimMode;
       }
       const savedSurface = parsed.surface ?? parsed.sidebarMaterial;
       if (savedSurface === "solid" || savedSurface === "translucent") {
@@ -836,6 +843,7 @@
           drawerWidth,
           drawerProjectsHeight,
           drawerPinned,
+          vimMode,
         }),
       );
     } catch {
@@ -1275,6 +1283,11 @@
     if (panes.some((p) => p.document?.hasMermaid)) {
       docRenderKey += 1;
     }
+  }
+
+  function setVimMode(next: boolean): void {
+    vimMode = next;
+    saveUiPrefs();
   }
 
   function applyCornerRadius(radius: number): void {
@@ -4425,6 +4438,7 @@
     {docRenderKey}
     {copiedFeedback}
     translucent={readerTranslucent}
+    {vimMode}
     onDragPointerDown={ctx.startDragReorder}
     onDragPointerMove={ctx.moveDragReorder}
     onDragPointerUp={ctx.endDragReorder}
@@ -5426,6 +5440,20 @@
               >
                 Dark
               </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: theme === "sepia" }]}
+                onclick={() => setTheme("sepia")}
+              >
+                Sepia
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: theme === "high-contrast" }]}
+                onclick={() => setTheme("high-contrast")}
+              >
+                High contrast
+              </button>
             </div>
           </div>
 
@@ -5626,6 +5654,26 @@
                 onclick={() => setLineWidth(84)}
               >
                 84ch
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <span>Vim keys in editor</span>
+            <div class="segmented" role="group" aria-label="Vim keys in editor">
+              <button
+                type="button"
+                class={["seg-opt", { active: !vimMode }]}
+                onclick={() => setVimMode(false)}
+              >
+                Off
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: vimMode }]}
+                onclick={() => setVimMode(true)}
+              >
+                On
               </button>
             </div>
           </div>
@@ -6021,6 +6069,40 @@
     --diff-add-word: #2e603c;
     --diff-del-word: #6e333a;
     --window-hairline: rgba(255, 255, 255, 0.14);
+    color-scheme: dark;
+  }
+
+  :global(html[data-theme="sepia"]) {
+    --reader: #f7f1e3;
+    --list: #efe7d6;
+    --sidebar: #e6dcc8;
+    --line: #d4c8b0;
+    --selected: #ddd2bc;
+    --text: #3b2f1e;
+    --muted: #6e5f4b;
+    --accent: #8c4a12;
+    --diff-add: #dfe9d3;
+    --diff-del: #f0d7d1;
+    --diff-add-word: #c5dba9;
+    --diff-del-word: #e5b3a7;
+    --window-hairline: rgba(59, 47, 30, 0.12);
+    color-scheme: light;
+  }
+
+  :global(html[data-theme="high-contrast"]) {
+    --reader: #000000;
+    --list: #0a0a0a;
+    --sidebar: #111111;
+    --line: #6e6e73;
+    --selected: #26262a;
+    --text: #ffffff;
+    --muted: #e5e5ea;
+    --accent: #66b3ff;
+    --diff-add: #0f3d1e;
+    --diff-del: #4a1219;
+    --diff-add-word: #1b6b35;
+    --diff-del-word: #82202c;
+    --window-hairline: rgba(255, 255, 255, 0.35);
     color-scheme: dark;
   }
 

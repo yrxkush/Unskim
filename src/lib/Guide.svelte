@@ -21,7 +21,7 @@
   }
 
   interface Props {
-    themeMode: "system" | "light" | "dark";
+    themeMode: "system" | "light" | "dark" | "sepia" | "high-contrast";
     demoState: DemoState;
     demoBusy: boolean;
     onClose: () => void;

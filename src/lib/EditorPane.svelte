@@ -26,6 +26,7 @@
     historyBackupAvailable: boolean;
     translucent?: boolean;
     fontSize?: number;
+    vimMode?: boolean;
     conflict: { diskHash: string; diskContent: string | null } | null;
     saveError: string | null;
     previewDoc: RenderedDocument | null;
@@ -46,6 +47,7 @@
     historyBackupAvailable,
     translucent = false,
     fontSize = 17,
+    vimMode = false,
     conflict,
     saveError,
     previewDoc,
@@ -71,6 +73,9 @@
   let view: EditorView | null = null;
   const readOnlyCompartment = new Compartment();
   const fontSizeCompartment = new Compartment();
+  const vimCompartment = new Compartment();
+  let lastAppliedVim = false;
+  let vimLoadToken = 0;
   let applyingExternalReset = false;
   let lastSourceKey = "";
   let lastReadOnly: boolean | null = null;
@@ -233,6 +238,7 @@
     const state = EditorState.create({
       doc: initialContent,
       extensions: [
+        vimCompartment.of([]),
         lineNumbers(),
         drawSelection(),
         highlightActiveLine(),
@@ -339,6 +345,23 @@
       const maxNext = Math.max(0, s.scrollHeight - s.clientHeight);
       s.scrollTop = maxPrev > 0 ? Math.round(ratio * maxNext) : prevTop;
     });
+  });
+
+  $effect(() => {
+    const enabled = vimMode;
+    if (!view || enabled === lastAppliedVim) return;
+    lastAppliedVim = enabled;
+    const token = ++vimLoadToken;
+    if (!enabled) {
+      view.dispatch({ effects: vimCompartment.reconfigure([]) });
+      return;
+    }
+    void import("@replit/codemirror-vim")
+      .then(({ vim }) => {
+        if (!view || token !== vimLoadToken || !vimMode) return;
+        view.dispatch({ effects: vimCompartment.reconfigure(vim()) });
+      })
+      .catch(() => {});
   });
 
   $effect(() => {

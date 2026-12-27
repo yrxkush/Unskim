@@ -32,16 +32,18 @@ const URL_FUNC_PATTERN = /url\(\s*([^)]*?)\s*\)/gi;
 let currentTheme: "dark" | "neutral" | null = null;
 let diagramCounter = 0;
 
-function resolveIsDark(mode: "system" | "light" | "dark"): boolean {
-  if (mode === "dark") return true;
-  if (mode === "light") return false;
+type MermaidThemeMode = "system" | "light" | "dark" | "sepia" | "high-contrast";
+
+function resolveIsDark(mode: MermaidThemeMode): boolean {
+  if (mode === "dark" || mode === "high-contrast") return true;
+  if (mode === "light" || mode === "sepia") return false;
   return (
     typeof window !== "undefined" &&
     window.matchMedia("(prefers-color-scheme: dark)").matches
   );
 }
 
-function configureMermaid(themeMode: "system" | "light" | "dark"): void {
+function configureMermaid(themeMode: MermaidThemeMode): void {
   const theme = resolveIsDark(themeMode) ? "dark" : "neutral";
   if (currentTheme === theme) return;
   currentTheme = theme;
@@ -127,7 +129,7 @@ function sanitizeSvgTree(rawSvg: string): SVGElement | null {
 export async function renderMermaidBlocks(
   container: HTMLElement,
   isStale: () => boolean,
-  themeMode: "system" | "light" | "dark" = "system",
+  themeMode: MermaidThemeMode = "system",
 ): Promise<void> {
   const blocks = container.querySelectorAll<HTMLElement>(
     "pre > code.language-mermaid",
