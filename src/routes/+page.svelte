@@ -40,6 +40,7 @@
     type DrawerState,
   } from "$lib/autoHideSidebar";
   import { formatDisplayFileName } from "$lib/fileLabels";
+  import { extractPlainLines, paneFolderLabel } from "$lib/previewText";
   import {
     isNativeMenuOpen,
     showFileListMenu,
@@ -4290,6 +4291,11 @@
           onReorder={handleReorderPanes}
           getMinimizedLabel={(p) =>
             formatDisplayFileName(p.fileName, p.relPath, p.projectName)}
+          getDragProxyInfo={(p) => ({
+            title: formatDisplayFileName(p.fileName, p.relPath, p.projectName),
+            subtitle: paneFolderLabel(p),
+            lines: extractPlainLines(p, 5),
+          })}
           ariaLabel="Open documents"
           translucent={readerTranslucent}
           header={paneCardHeader}

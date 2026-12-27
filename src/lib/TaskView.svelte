@@ -1,22 +1,28 @@
 <script lang="ts">
-  import { flip } from "svelte/animate";
-  import { onMount, tick } from "svelte";
+  import { flushSync, onMount } from "svelte";
   import type { TransitionConfig } from "svelte/transition";
   import GripVertical from "@lucide/svelte/icons/grip-vertical";
   import X from "@lucide/svelte/icons/x";
   import { formatDisplayFileName } from "$lib/fileLabels";
+  import { motionDuration, motionEase } from "$lib/motion";
+  import { extractPlainPreview, paneFolderLabel } from "$lib/previewText";
   import {
-    MOTION_DURATION_MS,
-    motionDuration,
-    motionEase,
-    playDropSettle,
+    DRAG_HYSTERESIS_PX,
+    SPRING_DROP,
+    SPRING_LIFT,
+    SPRING_NEIGHBOUR,
+    VelocityTracker,
+    isSpringSettled,
     prefersReducedMotion,
-  } from "$lib/motion";
+    scheduleSpringTask,
+    snapSpring,
+    stepSpring,
+    type Spring,
+  } from "$lib/spring";
   import type { DocumentPaneState } from "$lib/types";
 
   type ElementAttachment = (node: HTMLElement) => () => void;
 
-  const MAX_PREVIEW_CHARS = 280;
   const AUTO_SCROLL_EDGE_PX = 48;
   const AUTO_SCROLL_MAX_PX = 14;
 
@@ -48,24 +54,76 @@
   let selectedIndex = $state(0);
   let sectionEl = $state<HTMLElement | null>(null);
   let gridEl = $state<HTMLDivElement | null>(null);
+  let proxyEl = $state<HTMLDivElement | null>(null);
+  let proxyShadowEl = $state<HTMLDivElement | null>(null);
+
   const tileEls = new Map<string, HTMLElement>();
   const tileBtnEls = new Map<string, HTMLElement>();
   const tileAttachments = new Map<string, ElementAttachment>();
   const tileBtnAttachments = new Map<string, ElementAttachment>();
 
-  let dragState = $state<{
+  let dragActive = $state(false);
+  let gapPaneId = $state<string | null>(null);
+  let proxyView = $state<{
+    num: number;
+    displayName: string;
+    folder: string;
+    modTime: string;
+    preview: string;
+    dirty: boolean;
+    hasChanges: boolean;
+    missing: boolean;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  interface TileSnap {
+    id: string;
+    el: HTMLElement;
+    slotIndex: number;
+    left: number;
+    docTop: number;
+    width: number;
+    height: number;
+  }
+
+  interface NeighborSpring {
+    x: Spring;
+    y: Spring;
+  }
+
+  interface ActiveDrag {
+    phase: "dragging" | "settling";
+    cancelled: boolean;
     paneId: string;
     pointerId: number;
     originalOrder: string[];
-    grabCenterOffsetX: number;
-    grabCenterOffsetY: number;
+    virtualOrder: string[];
+    slotRects: Array<{ left: number; docTop: number; width: number; height: number }>;
+    snaps: Map<string, TileSnap>;
+    neighborSprings: Map<string, NeighborSpring>;
+    sectionTop: number;
+    sectionBottom: number;
+    maxScrollTop: number;
+    currentScrollTop: number;
+    grabOffsetX: number;
+    grabOffsetY: number;
     pointerClientX: number;
     pointerClientY: number;
-    offsetX: number;
-    offsetY: number;
-  } | null>(null);
+    proxyX: number;
+    proxyY: number;
+    proxyXSpring: Spring;
+    proxyYSpring: Spring;
+    scaleSpring: Spring;
+    shadowSpring: Spring;
+    velocity: VelocityTracker;
+    reduced: boolean;
+  }
+
+  let activeDrag: ActiveDrag | null = null;
   let dragWindowCleanup: (() => void) | null = null;
-  let dragAutoScrollRaf: number | null = null;
+  let dragEscapeCleanup: (() => void) | null = null;
+  let stopDragLoop: (() => void) | null = null;
 
   let tileEntries = $derived(
     panes.map((pane, idx) => ({
@@ -83,9 +141,8 @@
         pane.indexedFileId !== null
           ? formatRelativeTime(modifiedAtByFileId[pane.indexedFileId])
           : "",
-      folder: folderLabel(pane),
+      folder: paneFolderLabel(pane),
       preview: extractPlainPreview(pane),
-      isDragging: dragState?.paneId === pane.paneId,
     })),
   );
 
@@ -93,7 +150,7 @@
     return {
       duration: motionDuration(),
       easing: motionEase,
-      css: (t) => `opacity: ${t}; transform: scale(${0.97 + 0.03 * t});`,
+      css: (t) => `opacity: ${t};`,
     };
   }
 
@@ -106,7 +163,8 @@
       else sectionEl?.focus();
     });
     return () => {
-      clearDragListeners();
+      clearAllDragListeners();
+      activeDrag = null;
     };
   });
 
@@ -123,6 +181,9 @@
     }
     for (const id of tileBtnAttachments.keys()) {
       if (!liveIds.has(id)) tileBtnAttachments.delete(id);
+    }
+    if (activeDrag && !liveIds.has(activeDrag.paneId)) {
+      flushSettleImmediately(true);
     }
   });
 
@@ -152,50 +213,6 @@
     return attachment;
   }
 
-  function decodeEntities(raw: string): string {
-    return raw
-      .replace(/&nbsp;/gi, " ")
-      .replace(/&amp;/gi, "&")
-      .replace(/&lt;/gi, "<")
-      .replace(/&gt;/gi, ">")
-      .replace(/&quot;/gi, '"')
-      .replace(/&#39;|&apos;/gi, "'");
-  }
-
-  // Lightweight plain-text snippet without mounting Markdown, Mermaid, or CodeMirror.
-  function extractPlainPreview(pane: DocumentPaneState): string {
-    let raw = "";
-    if (pane.editMode && pane.editorCurrentText) {
-      raw = pane.editorCurrentText;
-    } else if (pane.editorSource?.content && pane.editorDirty) {
-      raw = pane.editorSource.content;
-    } else if (pane.document?.mode === "plainText") {
-      raw = pane.document.plainText;
-    } else if (pane.document?.html) {
-      raw = decodeEntities(
-        pane.document.html
-          .slice(0, 4096)
-          .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, " ")
-          .replace(/<\/(h[1-6]|p|li|tr|div|blockquote|pre)>/gi, " ")
-          .replace(/<[^>]+>/g, " "),
-      );
-    }
-    const collapsed = raw.replace(/\s+/g, " ").trim();
-    if (!collapsed) return pane.loading ? "Loading…" : "Empty document";
-    if (collapsed.length <= MAX_PREVIEW_CHARS) return collapsed;
-    return `${collapsed.slice(0, MAX_PREVIEW_CHARS).trimEnd()}…`;
-  }
-
-  function folderLabel(pane: DocumentPaneState): string {
-    const parts = pane.relPath.split(/[\\/]/).filter(Boolean);
-    if (parts.length >= 2) {
-      return pane.projectName
-        ? `${pane.projectName} / ${parts[parts.length - 2]}`
-        : parts[parts.length - 2];
-    }
-    return pane.projectName || "File";
-  }
-
   function formatRelativeTime(unixSecs: number | undefined): string {
     if (!unixSecs) return "";
     const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
@@ -205,210 +222,526 @@
     return `${Math.floor(diff / 86400)}d`;
   }
 
-  function stopAutoScroll(): void {
-    if (dragAutoScrollRaf !== null) {
-      cancelAnimationFrame(dragAutoScrollRaf);
-      dragAutoScrollRaf = null;
+  function stopDragLoopTask(): void {
+    if (stopDragLoop) {
+      stopDragLoop();
+      stopDragLoop = null;
     }
   }
 
-  function clearDragListeners(): void {
-    stopAutoScroll();
+  function clearDragPointerListeners(): void {
     if (dragWindowCleanup) {
       dragWindowCleanup();
       dragWindowCleanup = null;
     }
   }
 
-  function syncDraggedOffset(pointerId: number): void {
-    const current = dragState;
-    if (!current || current.pointerId !== pointerId || !gridEl) return;
-    const draggedEl = tileEls.get(current.paneId);
-    if (!draggedEl) return;
-    const freshRect = gridEl.getBoundingClientRect();
-    const desiredCenterX =
-      current.pointerClientX - freshRect.left - current.grabCenterOffsetX;
-    const desiredCenterY =
-      current.pointerClientY - freshRect.top - current.grabCenterOffsetY;
-    const offsetX =
-      desiredCenterX - (draggedEl.offsetLeft + draggedEl.offsetWidth / 2);
-    const offsetY =
-      desiredCenterY - (draggedEl.offsetTop + draggedEl.offsetHeight / 2);
-    dragState = {
-      ...current,
-      offsetX,
-      offsetY,
-    };
+  function clearDragEscapeListener(): void {
+    if (dragEscapeCleanup) {
+      dragEscapeCleanup();
+      dragEscapeCleanup = null;
+    }
   }
 
-  function updateDragFromPointer(clientX: number, clientY: number): void {
-    const current = dragState;
-    if (!current || !gridEl) return;
+  function clearAllDragListeners(): void {
+    stopDragLoopTask();
+    clearDragPointerListeners();
+    clearDragEscapeListener();
+  }
 
-    const ids = panes.map((p) => p.paneId);
-    const curIdx = ids.indexOf(current.paneId);
-    if (curIdx === -1) return;
+  function applyProxyVisual(drag: ActiveDrag): void {
+    if (proxyEl) {
+      const x = drag.phase === "settling" ? drag.proxyXSpring.x : drag.proxyX;
+      const y = drag.phase === "settling" ? drag.proxyYSpring.x : drag.proxyY;
+      proxyEl.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) scale(${drag.scaleSpring.x.toFixed(4)})`;
+    }
+    if (proxyShadowEl) {
+      const o = Math.max(0, Math.min(1, drag.shadowSpring.x));
+      proxyShadowEl.style.opacity = o.toFixed(3);
+    }
+  }
 
-    const gridRect = gridEl.getBoundingClientRect();
-    const px = clientX - gridRect.left;
-    const py = clientY - gridRect.top;
+  function updateVirtualOrder(drag: ActiveDrag): boolean {
+    const dragSnap = drag.snaps.get(drag.paneId);
+    if (!dragSnap) return false;
+    const cx = drag.proxyX + dragSnap.width / 2;
+    const cy = drag.proxyY + dragSnap.height / 2 + drag.currentScrollTop;
+    const curSlotIdx = drag.virtualOrder.indexOf(drag.paneId);
+    if (curSlotIdx === -1) return false;
 
-    // Hit-test against layout offsetLeft/offsetTop so flip transforms never cause swap jitter.
     let hitIdx = -1;
-    for (let i = 0; i < ids.length; i++) {
-      const el = tileEls.get(ids[i]);
-      if (!el) continue;
+    for (let i = 0; i < drag.slotRects.length; i++) {
+      if (i === curSlotIdx) continue;
+      const r = drag.slotRects[i];
+      const padX = Math.min(DRAG_HYSTERESIS_PX, r.width * 0.15);
+      const padY = Math.min(DRAG_HYSTERESIS_PX, r.height * 0.15);
       if (
-        px >= el.offsetLeft &&
-        px <= el.offsetLeft + el.offsetWidth &&
-        py >= el.offsetTop &&
-        py <= el.offsetTop + el.offsetHeight
+        cx >= r.left + padX &&
+        cx <= r.left + r.width - padX &&
+        cy >= r.docTop + padY &&
+        cy <= r.docTop + r.height - padY
       ) {
         hitIdx = i;
         break;
       }
     }
 
-    const pointerId = current.pointerId;
-    dragState = {
-      ...current,
-      pointerClientX: clientX,
-      pointerClientY: clientY,
-    };
+    if (hitIdx === -1) return false;
 
-    if (hitIdx !== -1 && hitIdx !== curIdx) {
-      const next = [...ids];
-      const [moved] = next.splice(curIdx, 1);
-      next.splice(hitIdx, 0, moved);
-      selectedIndex = hitIdx;
-      onReorder(next);
-      // Wait for Svelte to move the DOM slot before reading offsetLeft/offsetTop.
-      void tick().then(() => syncDraggedOffset(pointerId));
-    } else {
-      syncDraggedOffset(pointerId);
+    const [moved] = drag.virtualOrder.splice(curSlotIdx, 1);
+    drag.virtualOrder.splice(hitIdx, 0, moved);
+
+    if (drag.reduced) {
+      for (let slotIdx = 0; slotIdx < drag.virtualOrder.length; slotIdx++) {
+        const id = drag.virtualOrder[slotIdx];
+        if (id === drag.paneId) continue;
+        const snap = drag.snaps.get(id);
+        const dest = drag.slotRects[slotIdx];
+        if (!snap || !dest) continue;
+        const dx = dest.left - snap.left;
+        const dy = dest.docTop - snap.docTop;
+        snap.el.style.transform =
+          Math.abs(dx) < 0.25 && Math.abs(dy) < 0.25
+            ? ""
+            : `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0)`;
+      }
     }
+    return true;
   }
 
-  function stepAutoScroll(): void {
-    const current = dragState;
-    if (!current || !sectionEl) {
-      dragAutoScrollRaf = null;
+  function flushSettleImmediately(cancelled: boolean): void {
+    const drag = activeDrag;
+    clearAllDragListeners();
+    if (!drag) return;
+    activeDrag = null;
+
+    const changed =
+      !cancelled &&
+      drag.virtualOrder.length === drag.originalOrder.length &&
+      drag.virtualOrder.some((id, idx) => id !== drag.originalOrder[idx]);
+
+    if (changed) {
+      const nextSelected = drag.virtualOrder.indexOf(drag.paneId);
+      flushSync(() => {
+        if (nextSelected >= 0) selectedIndex = nextSelected;
+        onReorder(drag.virtualOrder);
+      });
+    } else if (cancelled) {
+      const restored = drag.originalOrder.indexOf(drag.paneId);
+      if (restored >= 0) selectedIndex = restored;
+    }
+
+    for (const el of tileEls.values()) {
+      el.style.transform = "";
+      el.classList.remove("tile-gap");
+    }
+    if (proxyEl) {
+      proxyEl.style.pointerEvents = "none";
+      proxyEl.style.transform = "";
+    }
+    if (proxyShadowEl) {
+      proxyShadowEl.style.opacity = "0";
+    }
+    dragActive = false;
+    gapPaneId = null;
+    proxyView = null;
+  }
+
+  function ensureDragLoop(): void {
+    if (stopDragLoop) return;
+    stopDragLoop = scheduleSpringTask((dt) => {
+      const drag = activeDrag;
+      if (!drag) {
+        stopDragLoop = null;
+        return false;
+      }
+
+      let keepRunning = false;
+
+      if (drag.phase === "dragging" && sectionEl && drag.maxScrollTop > 0) {
+        let deltaY = 0;
+        if (drag.pointerClientY < drag.sectionTop + AUTO_SCROLL_EDGE_PX) {
+          const ratio = Math.min(
+            1,
+            (drag.sectionTop + AUTO_SCROLL_EDGE_PX - drag.pointerClientY) /
+              AUTO_SCROLL_EDGE_PX,
+          );
+          deltaY = -Math.ceil(ratio * AUTO_SCROLL_MAX_PX);
+        } else if (
+          drag.pointerClientY >
+          drag.sectionBottom - AUTO_SCROLL_EDGE_PX
+        ) {
+          const ratio = Math.min(
+            1,
+            (drag.pointerClientY - (drag.sectionBottom - AUTO_SCROLL_EDGE_PX)) /
+              AUTO_SCROLL_EDGE_PX,
+          );
+          deltaY = Math.ceil(ratio * AUTO_SCROLL_MAX_PX);
+        }
+        if (deltaY !== 0) {
+          const nextScroll = Math.max(
+            0,
+            Math.min(drag.maxScrollTop, drag.currentScrollTop + deltaY),
+          );
+          if (nextScroll !== drag.currentScrollTop) {
+            drag.currentScrollTop = nextScroll;
+            sectionEl.scrollTop = nextScroll;
+            updateVirtualOrder(drag);
+          }
+        }
+        keepRunning = true;
+      }
+
+      if (drag.phase === "dragging") {
+        if (!drag.reduced) {
+          stepSpring(
+            drag.scaleSpring,
+            1.03,
+            SPRING_LIFT.response,
+            SPRING_LIFT.bounce,
+            dt,
+          );
+          stepSpring(
+            drag.shadowSpring,
+            1,
+            SPRING_LIFT.response,
+            SPRING_LIFT.bounce,
+            dt,
+          );
+          if (
+            !isSpringSettled(drag.scaleSpring, 1.03, 0.0005, 0.002) ||
+            !isSpringSettled(drag.shadowSpring, 1, 0.005, 0.01)
+          ) {
+            keepRunning = true;
+          } else {
+            snapSpring(drag.scaleSpring, 1.03);
+            snapSpring(drag.shadowSpring, 1);
+          }
+        }
+        keepRunning = true;
+      } else {
+        const curSlotIdx = drag.virtualOrder.indexOf(drag.paneId);
+        const dest = drag.slotRects[curSlotIdx] ?? drag.snaps.get(drag.paneId);
+        const targetX = dest?.left ?? drag.proxyX;
+        const targetY = (dest?.docTop ?? 0) - drag.currentScrollTop;
+
+        stepSpring(
+          drag.proxyXSpring,
+          targetX,
+          SPRING_DROP.response,
+          SPRING_DROP.bounce,
+          dt,
+        );
+        stepSpring(
+          drag.proxyYSpring,
+          targetY,
+          SPRING_DROP.response,
+          SPRING_DROP.bounce,
+          dt,
+        );
+        stepSpring(
+          drag.scaleSpring,
+          1,
+          SPRING_DROP.response,
+          SPRING_DROP.bounce,
+          dt,
+        );
+        stepSpring(
+          drag.shadowSpring,
+          0,
+          SPRING_DROP.response,
+          SPRING_DROP.bounce,
+          dt,
+        );
+
+        const settled =
+          isSpringSettled(drag.proxyXSpring, targetX) &&
+          isSpringSettled(drag.proxyYSpring, targetY) &&
+          isSpringSettled(drag.scaleSpring, 1, 0.001, 0.005) &&
+          isSpringSettled(drag.shadowSpring, 0, 0.01, 0.02);
+        if (!settled) keepRunning = true;
+      }
+
+      if (!drag.reduced) {
+        for (let slotIdx = 0; slotIdx < drag.virtualOrder.length; slotIdx++) {
+          const id = drag.virtualOrder[slotIdx];
+          if (id === drag.paneId) continue;
+          const snap = drag.snaps.get(id);
+          const spring = drag.neighborSprings.get(id);
+          const dest = drag.slotRects[slotIdx];
+          if (!snap || !spring || !dest) continue;
+          const targetDx = dest.left - snap.left;
+          const targetDy = dest.docTop - snap.docTop;
+          const settledX = isSpringSettled(spring.x, targetDx);
+          const settledY = isSpringSettled(spring.y, targetDy);
+          if (settledX && settledY) {
+            if (
+              spring.x.x !== targetDx ||
+              spring.y.x !== targetDy ||
+              spring.x.v !== 0 ||
+              spring.y.v !== 0
+            ) {
+              snapSpring(spring.x, targetDx);
+              snapSpring(spring.y, targetDy);
+              snap.el.style.transform =
+                Math.abs(targetDx) < 0.25 && Math.abs(targetDy) < 0.25
+                  ? ""
+                  : `translate3d(${targetDx.toFixed(2)}px, ${targetDy.toFixed(2)}px, 0)`;
+            }
+          } else {
+            stepSpring(
+              spring.x,
+              targetDx,
+              SPRING_NEIGHBOUR.response,
+              SPRING_NEIGHBOUR.bounce,
+              dt,
+            );
+            stepSpring(
+              spring.y,
+              targetDy,
+              SPRING_NEIGHBOUR.response,
+              SPRING_NEIGHBOUR.bounce,
+              dt,
+            );
+            snap.el.style.transform = `translate3d(${spring.x.x.toFixed(2)}px, ${spring.y.x.toFixed(2)}px, 0)`;
+            keepRunning = true;
+          }
+        }
+      }
+
+      applyProxyVisual(drag);
+
+      if (drag.phase === "settling" && !keepRunning) {
+        stopDragLoop = null;
+        flushSettleImmediately(drag.cancelled);
+        return false;
+      }
+
+      if (!keepRunning) {
+        stopDragLoop = null;
+      }
+      return keepRunning;
+    });
+  }
+
+  function beginSettle(cancelled: boolean): void {
+    const drag = activeDrag;
+    clearDragPointerListeners();
+    if (!drag || drag.phase === "settling") return;
+    drag.cancelled = cancelled;
+    if (cancelled) {
+      drag.virtualOrder = [...drag.originalOrder];
+    }
+    if (drag.reduced) {
+      flushSettleImmediately(cancelled);
       return;
     }
-    const rect = sectionEl.getBoundingClientRect();
-    let deltaY = 0;
-    if (current.pointerClientY < rect.top + AUTO_SCROLL_EDGE_PX) {
-      const ratio = Math.min(
-        1,
-        (rect.top + AUTO_SCROLL_EDGE_PX - current.pointerClientY) /
-          AUTO_SCROLL_EDGE_PX,
-      );
-      deltaY = -Math.ceil(ratio * AUTO_SCROLL_MAX_PX);
-    } else if (current.pointerClientY > rect.bottom - AUTO_SCROLL_EDGE_PX) {
-      const ratio = Math.min(
-        1,
-        (current.pointerClientY - (rect.bottom - AUTO_SCROLL_EDGE_PX)) /
-          AUTO_SCROLL_EDGE_PX,
-      );
-      deltaY = Math.ceil(ratio * AUTO_SCROLL_MAX_PX);
-    }
-    if (deltaY !== 0) {
-      const prev = sectionEl.scrollTop;
-      sectionEl.scrollTop += deltaY;
-      if (sectionEl.scrollTop !== prev) {
-        updateDragFromPointer(current.pointerClientX, current.pointerClientY);
-      }
-    }
-    dragAutoScrollRaf = requestAnimationFrame(stepAutoScroll);
+    const { vx, vy } = cancelled
+      ? { vx: 0, vy: 0 }
+      : drag.velocity.velocity(performance.now());
+    drag.proxyXSpring = { x: drag.proxyX, v: vx };
+    drag.proxyYSpring = { x: drag.proxyY, v: vy };
+    drag.phase = "settling";
+    dragActive = false;
+    if (proxyEl) proxyEl.style.pointerEvents = "auto";
+    ensureDragLoop();
   }
 
-  function finishDrag(cancelled: boolean): void {
-    const current = dragState;
-    clearDragListeners();
-    if (!current) return;
-    const draggedEl = tileEls.get(current.paneId);
-    const fromTransform = `translate3d(${current.offsetX}px, ${current.offsetY}px, 0) scale(1.03)`;
-    dragState = null;
-
-    if (cancelled) {
-      const curIds = panes.map((p) => p.paneId);
-      const changed =
-        curIds.length !== current.originalOrder.length ||
-        curIds.some((id, idx) => id !== current.originalOrder[idx]);
-      if (changed) {
-        onReorder(current.originalOrder);
-        const restoredIdx = current.originalOrder.indexOf(current.paneId);
-        if (restoredIdx >= 0) selectedIndex = restoredIdx;
-      }
-    }
-    playDropSettle(draggedEl, fromTransform);
-  }
-
-  function handleGripPointerDown(paneId: string, event: PointerEvent): void {
-    if (event.button !== 0 || panes.length < 2 || !gridEl) return;
-    const tileEl = tileEls.get(paneId);
-    if (!tileEl) return;
-    event.preventDefault();
-    event.stopPropagation();
-
-    clearDragListeners();
-    const gridRect = gridEl.getBoundingClientRect();
-    const grabCenterOffsetX =
-      event.clientX - gridRect.left - (tileEl.offsetLeft + tileEl.offsetWidth / 2);
-    const grabCenterOffsetY =
-      event.clientY - gridRect.top - (tileEl.offsetTop + tileEl.offsetHeight / 2);
-
-    dragState = {
-      paneId,
-      pointerId: event.pointerId,
-      originalOrder: panes.map((p) => p.paneId),
-      grabCenterOffsetX,
-      grabCenterOffsetY,
-      pointerClientX: event.clientX,
-      pointerClientY: event.clientY,
-      offsetX: 0,
-      offsetY: 0,
-    };
-
+  function attachDragWindowListeners(drag: ActiveDrag): void {
+    clearDragPointerListeners();
     const onWindowMove = (moveEvent: PointerEvent) => {
-      if (!dragState || moveEvent.pointerId !== dragState.pointerId) return;
+      if (!activeDrag || activeDrag.phase !== "dragging") return;
+      if (moveEvent.pointerId !== activeDrag.pointerId) return;
       moveEvent.preventDefault();
-      updateDragFromPointer(moveEvent.clientX, moveEvent.clientY);
+      activeDrag.pointerClientX = moveEvent.clientX;
+      activeDrag.pointerClientY = moveEvent.clientY;
+      activeDrag.proxyX = moveEvent.clientX - activeDrag.grabOffsetX;
+      activeDrag.proxyY = moveEvent.clientY - activeDrag.grabOffsetY;
+      activeDrag.velocity.push(
+        moveEvent.clientX,
+        moveEvent.clientY,
+        performance.now(),
+      );
+      applyProxyVisual(activeDrag);
+      if (updateVirtualOrder(activeDrag) && !activeDrag.reduced) {
+        ensureDragLoop();
+      }
     };
     const onWindowUp = (upEvent: PointerEvent) => {
-      if (!dragState || upEvent.pointerId !== dragState.pointerId) return;
-      finishDrag(false);
+      if (!activeDrag || activeDrag.phase !== "dragging") return;
+      if (upEvent.pointerId !== activeDrag.pointerId) return;
+      beginSettle(false);
     };
     const onWindowCancel = (cancelEvent: PointerEvent) => {
-      if (!dragState || cancelEvent.pointerId !== dragState.pointerId) return;
-      finishDrag(true);
+      if (!activeDrag || activeDrag.phase !== "dragging") return;
+      if (cancelEvent.pointerId !== activeDrag.pointerId) return;
+      beginSettle(true);
     };
     const onWindowBlur = () => {
-      finishDrag(false);
-    };
-    const onWindowKeydown = (keyEvent: KeyboardEvent) => {
-      if (keyEvent.key === "Escape" && dragState) {
-        keyEvent.preventDefault();
-        keyEvent.stopPropagation();
-        finishDrag(true);
-      }
+      if (!activeDrag || activeDrag.phase !== "dragging") return;
+      beginSettle(false);
     };
 
     window.addEventListener("pointermove", onWindowMove, { passive: false });
     window.addEventListener("pointerup", onWindowUp);
     window.addEventListener("pointercancel", onWindowCancel);
     window.addEventListener("blur", onWindowBlur);
-    window.addEventListener("keydown", onWindowKeydown, true);
 
     dragWindowCleanup = () => {
       window.removeEventListener("pointermove", onWindowMove);
       window.removeEventListener("pointerup", onWindowUp);
       window.removeEventListener("pointercancel", onWindowCancel);
       window.removeEventListener("blur", onWindowBlur);
-      window.removeEventListener("keydown", onWindowKeydown, true);
     };
 
-    dragAutoScrollRaf = requestAnimationFrame(stepAutoScroll);
+    if (!dragEscapeCleanup) {
+      const onWindowKeydown = (keyEvent: KeyboardEvent) => {
+        if (keyEvent.key === "Escape" && activeDrag) {
+          keyEvent.preventDefault();
+          keyEvent.stopPropagation();
+          if (activeDrag.phase === "settling") {
+            flushSettleImmediately(true);
+          } else {
+            beginSettle(true);
+          }
+        }
+      };
+      window.addEventListener("keydown", onWindowKeydown, true);
+      dragEscapeCleanup = () => {
+        window.removeEventListener("keydown", onWindowKeydown, true);
+      };
+    }
+
+    drag.velocity.reset(drag.pointerClientX, drag.pointerClientY);
+  }
+
+  function handleProxyPointerDown(event: PointerEvent): void {
+    const drag = activeDrag;
+    if (!drag || drag.phase !== "settling" || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    drag.proxyX = drag.proxyXSpring.x;
+    drag.proxyY = drag.proxyYSpring.x;
+    drag.grabOffsetX = event.clientX - drag.proxyX;
+    drag.grabOffsetY = event.clientY - drag.proxyY;
+    drag.pointerClientX = event.clientX;
+    drag.pointerClientY = event.clientY;
+    drag.pointerId = event.pointerId;
+    drag.cancelled = false;
+    drag.phase = "dragging";
+    dragActive = true;
+    if (proxyEl) proxyEl.style.pointerEvents = "none";
+    attachDragWindowListeners(drag);
+    ensureDragLoop();
+  }
+
+  function handleGripPointerDown(paneId: string, event: PointerEvent): void {
+    if (event.button !== 0 || panes.length < 2 || !gridEl || !sectionEl) return;
+    if (activeDrag) {
+      flushSettleImmediately(false);
+    }
+
+    const tileEl = tileEls.get(paneId);
+    const entry = tileEntries.find((e) => e.pane.paneId === paneId);
+    if (!tileEl || !entry) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    const sectionRect = sectionEl.getBoundingClientRect();
+    const startScrollTop = sectionEl.scrollTop;
+    const maxScrollTop = Math.max(0, sectionEl.scrollHeight - sectionEl.clientHeight);
+
+    const snaps = new Map<string, TileSnap>();
+    const slotRects: Array<{
+      left: number;
+      docTop: number;
+      width: number;
+      height: number;
+    }> = [];
+    const orderedIds: string[] = [];
+    const neighborSprings = new Map<string, NeighborSpring>();
+
+    panes.forEach((pane, idx) => {
+      const el = tileEls.get(pane.paneId);
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const docTop = r.top + startScrollTop;
+      slotRects.push({
+        left: r.left,
+        docTop,
+        width: r.width,
+        height: r.height,
+      });
+      snaps.set(pane.paneId, {
+        id: pane.paneId,
+        el,
+        slotIndex: idx,
+        left: r.left,
+        docTop,
+        width: r.width,
+        height: r.height,
+      });
+      orderedIds.push(pane.paneId);
+      if (pane.paneId !== paneId) {
+        neighborSprings.set(pane.paneId, {
+          x: { x: 0, v: 0 },
+          y: { x: 0, v: 0 },
+        });
+      }
+    });
+
+    const dragSnap = snaps.get(paneId);
+    if (!dragSnap || orderedIds.length < 2) return;
+
+    const drag: ActiveDrag = {
+      phase: "dragging",
+      cancelled: false,
+      paneId,
+      pointerId: event.pointerId,
+      originalOrder: [...orderedIds],
+      virtualOrder: [...orderedIds],
+      slotRects,
+      snaps,
+      neighborSprings,
+      sectionTop: sectionRect.top,
+      sectionBottom: sectionRect.bottom,
+      maxScrollTop,
+      currentScrollTop: startScrollTop,
+      grabOffsetX: event.clientX - dragSnap.left,
+      grabOffsetY: event.clientY - (dragSnap.docTop - startScrollTop),
+      pointerClientX: event.clientX,
+      pointerClientY: event.clientY,
+      proxyX: dragSnap.left,
+      proxyY: dragSnap.docTop - startScrollTop,
+      proxyXSpring: { x: dragSnap.left, v: 0 },
+      proxyYSpring: { x: dragSnap.docTop - startScrollTop, v: 0 },
+      scaleSpring: { x: 1, v: 0 },
+      shadowSpring: { x: 0, v: 0 },
+      velocity: new VelocityTracker(),
+      reduced: prefersReducedMotion(),
+    };
+    activeDrag = drag;
+
+    flushSync(() => {
+      dragActive = true;
+      gapPaneId = paneId;
+      proxyView = {
+        num: entry.idx + 1,
+        displayName: entry.displayName,
+        folder: entry.folder,
+        modTime: entry.modTime,
+        preview: entry.preview,
+        dirty: entry.pane.editorDirty,
+        hasChanges: entry.hasChanges,
+        missing: entry.pane.fileMissing,
+        width: dragSnap.width,
+        height: dragSnap.height,
+      };
+    });
+
+    applyProxyVisual(drag);
+    attachDragWindowListeners(drag);
+    ensureDragLoop();
   }
 
   function handleGripKeydown(paneId: string, event: KeyboardEvent): void {
@@ -505,7 +838,7 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
-  class={["task-view", { translucent, dragging: dragState !== null }]}
+  class={["task-view", { translucent, dragging: dragActive }]}
   aria-label="Task view"
   tabindex="-1"
   bind:this={sectionEl}
@@ -525,16 +858,10 @@
           {
             selected: entry.isSelected,
             focused: entry.isFocused,
-            dragging: entry.isDragging,
+            "tile-gap": gapPaneId === entry.pane.paneId,
           },
         ]}
-        style:transform={entry.isDragging && dragState
-          ? `translate3d(${dragState.offsetX}px, ${dragState.offsetY}px, 0) scale(1.03)`
-          : undefined}
-        animate:flip={{
-          duration: entry.isDragging || prefersReducedMotion() ? 0 : MOTION_DURATION_MS,
-          easing: motionEase,
-        }}
+        data-pane-id={entry.pane.paneId}
         {@attach getTileAttachment(entry.pane.paneId)}
       >
         <button
@@ -594,6 +921,41 @@
   </div>
 </section>
 
+{#if proxyView}
+  <div
+    class={["task-proxy-tile", { translucent }]}
+    style:width={`${proxyView.width}px`}
+    style:height={`${proxyView.height}px`}
+    aria-hidden="true"
+    bind:this={proxyEl}
+    onpointerdown={handleProxyPointerDown}
+  >
+    <div class="task-proxy-shadow" bind:this={proxyShadowEl}></div>
+    <div class="tile-open-btn proxy-inner">
+      <span class="tile-header">
+        <span class="tile-num">{proxyView.num}</span>
+        <span class="tile-name">{proxyView.displayName}</span>
+        {#if proxyView.dirty}
+          <span class="tile-dot dot-unsaved"></span>
+        {/if}
+        {#if proxyView.hasChanges}
+          <span class="tile-dot dot-changed"></span>
+        {/if}
+        {#if proxyView.missing}
+          <span class="tile-missing">missing</span>
+        {/if}
+      </span>
+      <span class="tile-meta">
+        <span class="tile-folder">{proxyView.folder}</span>
+        {#if proxyView.modTime}
+          <span class="tile-time">{proxyView.modTime}</span>
+        {/if}
+      </span>
+      <span class="tile-preview">{proxyView.preview}</span>
+    </div>
+  </div>
+{/if}
+
 <style>
   .task-view {
     flex: 1;
@@ -633,12 +995,9 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    transform-origin: center center;
-    transition:
-      background-color var(--motion-duration, 200ms)
-        var(--motion-ease, cubic-bezier(0.2, 0, 0, 1)),
-      box-shadow var(--motion-duration, 200ms)
-        var(--motion-ease, cubic-bezier(0.2, 0, 0, 1));
+    contain: layout paint style;
+    transition: background-color var(--motion-duration, 200ms)
+      var(--motion-ease, cubic-bezier(0.2, 0, 0, 1));
   }
 
   .task-view.translucent .task-tile {
@@ -659,12 +1018,44 @@
     outline-offset: -1px;
   }
 
-  .task-tile.dragging {
-    z-index: 20;
+  .task-tile.tile-gap {
+    opacity: 0.35;
+  }
+
+  .task-proxy-tile {
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 90;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    background: var(--reader);
+    color: var(--text);
     pointer-events: none;
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
-    border-color: var(--accent);
-    transition: none;
+    transform-origin: center center;
+    will-change: transform;
+    contain: layout style;
+  }
+
+  .task-proxy-tile.translucent {
+    background: color-mix(in srgb, var(--reader) 90%, transparent);
+  }
+
+  .task-proxy-shadow {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: 8px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.24);
+    opacity: 0;
+    pointer-events: none;
+    will-change: opacity;
+  }
+
+  .proxy-inner {
+    cursor: grabbing;
   }
 
   .tile-open-btn {

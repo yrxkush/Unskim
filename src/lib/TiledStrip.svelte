@@ -32,24 +32,31 @@
     index: number;
     isActive: boolean;
   }
+
+  export interface DragProxyInfo {
+    title: string;
+    subtitle?: string;
+    lines?: string[];
+    accent?: string | null;
+  }
 </script>
 
 <script lang="ts" generics="T, Id extends string | number">
-  import { flip } from "svelte/animate";
-  import { onMount, tick, untrack } from "svelte";
+  import { flushSync, onMount, tick, untrack } from "svelte";
   import type { Snippet } from "svelte";
   import type { TransitionConfig } from "svelte/transition";
+  import { motionDuration, motionEase } from "$lib/motion";
   import {
-    MOTION_DURATION_MS,
-    motionDuration,
-    motionEase,
-    playDropSettle,
-    prefersReducedMotion,
-  } from "$lib/motion";
-  import {
+    DRAG_HYSTERESIS_PX,
+    SPRING_DROP,
+    SPRING_LIFT,
+    SPRING_NEIGHBOUR,
     SPRING_SHEET,
+    VelocityTracker,
     isSpringSettled,
+    prefersReducedMotion,
     scheduleSpringTask,
+    snapSpring,
     stepSpring,
     type Spring,
   } from "$lib/spring";
@@ -77,6 +84,7 @@
     emptyText?: string;
     getAccent?: (item: T) => string | null | undefined;
     getMinimizedLabel?: (item: T) => string | undefined;
+    getDragProxyInfo?: (item: T) => DragProxyInfo;
     ariaLabel?: string;
     translucent?: boolean;
     header: Snippet<[TiledHeaderContext<T, Id>]>;
@@ -104,6 +112,7 @@
     emptyText = "",
     getAccent,
     getMinimizedLabel,
+    getDragProxyInfo,
     ariaLabel = "Open cards",
     translucent = false,
     header,
@@ -128,24 +137,68 @@
     startWidth: number;
   } | null>(null);
 
-  let dragState = $state<{
-    id: Id;
-    key: string;
-    pointerId: number;
-    originalOrder: Id[];
-    grabCenterOffsetX: number;
-    grabCenterOffsetY: number;
-    pointerClientX: number;
-    pointerClientY: number;
-    offsetX: number;
-    offsetY: number;
+  let dragActive = $state(false);
+  let dragKey = $state<string | null>(null);
+  let proxyView = $state<{
+    title: string;
+    subtitle: string;
+    lines: string[];
+    accent: string | null;
+    width: number;
+    height: number;
   } | null>(null);
 
   let stageEl = $state<HTMLDivElement | null>(null);
   let rowEl = $state<HTMLDivElement | null>(null);
+  let proxyEl = $state<HTMLDivElement | null>(null);
+  let proxyShadowEl = $state<HTMLDivElement | null>(null);
+
+  interface CardSnap {
+    id: Id;
+    key: string;
+    el: HTMLElement;
+    docLeft: number;
+    top: number;
+    width: number;
+    height: number;
+  }
+
+  interface ActiveDrag {
+    phase: "dragging" | "settling";
+    cancelled: boolean;
+    id: Id;
+    key: string;
+    pointerId: number;
+    originalOrder: Id[];
+    originalKeys: string[];
+    virtualOrder: string[];
+    snaps: Map<string, CardSnap>;
+    targetDocLefts: Map<string, number>;
+    neighborSprings: Map<string, Spring>;
+    gapPx: number;
+    rowStartDocLeft: number;
+    stageLeft: number;
+    stageRight: number;
+    maxScrollLeft: number;
+    currentScrollLeft: number;
+    grabOffsetX: number;
+    grabOffsetY: number;
+    pointerClientX: number;
+    pointerClientY: number;
+    proxyX: number;
+    proxyY: number;
+    proxyXSpring: Spring;
+    proxyYSpring: Spring;
+    scaleSpring: Spring;
+    shadowSpring: Spring;
+    velocity: VelocityTracker;
+    reduced: boolean;
+  }
+
+  let activeDrag: ActiveDrag | null = null;
   let dragWindowCleanup: (() => void) | null = null;
-  let dragAutoScrollRaf: number | null = null;
-  let suppressNextTransitionIds = $state(false);
+  let dragEscapeCleanup: (() => void) | null = null;
+  let stopDragLoop: (() => void) | null = null;
 
   const cardEls = new Map<string, HTMLElement>();
   const scrollBodyEls = new Map<string, HTMLElement>();
@@ -181,7 +234,7 @@
       const isHiddenByMax = hasActiveMaximize && !isMaximized;
       const isFullWidth = isMaximized || isSingleFillActive;
       const isActive = activeId !== null && toKey(activeId) === key;
-      const isDragging = dragState?.key === key;
+      const isDragging = dragKey === key;
       const width = getWidthForKey(key);
       const accent = getAccent?.(item) ?? null;
       const resizeLabel = getMinimizedLabel?.(item) ?? "card";
@@ -409,7 +462,7 @@
     if (sig === lastMinimizedSig) return;
     const isInitial = lastMinimizedSig === "";
     lastMinimizedSig = sig;
-    if (isInitial || prefersReducedMotion() || dragState !== null) return;
+    if (isInitial || prefersReducedMotion() || activeDrag !== null) return;
 
     const prevLefts = new Map<string, number>();
     for (const [key, el] of cardEls) {
@@ -541,220 +594,572 @@
     };
   }
 
-  function stopAutoScroll(): void {
-    if (dragAutoScrollRaf !== null) {
-      cancelAnimationFrame(dragAutoScrollRaf);
-      dragAutoScrollRaf = null;
+  function stopDragLoopTask(): void {
+    if (stopDragLoop) {
+      stopDragLoop();
+      stopDragLoop = null;
     }
   }
 
-  function clearDragListeners(): void {
-    stopAutoScroll();
+  function clearDragPointerListeners(): void {
     if (dragWindowCleanup) {
       dragWindowCleanup();
       dragWindowCleanup = null;
     }
   }
 
-  function syncDraggedOffset(pointerId: number): void {
-    const current = dragState;
-    if (!current || current.pointerId !== pointerId || !rowEl) return;
-    const draggedEl = cardEls.get(current.key);
-    if (!draggedEl) return;
-    const rowRect = rowEl.getBoundingClientRect();
-    const desiredCenterX =
-      current.pointerClientX - rowRect.left - current.grabCenterOffsetX;
-    const desiredCenterY =
-      current.pointerClientY - rowRect.top - current.grabCenterOffsetY;
-    const offsetX =
-      desiredCenterX - (draggedEl.offsetLeft + draggedEl.offsetWidth / 2);
-    const offsetY =
-      desiredCenterY - (draggedEl.offsetTop + draggedEl.offsetHeight / 2);
-    dragState = {
-      ...current,
-      offsetX,
-      offsetY,
-    };
+  function clearDragEscapeListener(): void {
+    if (dragEscapeCleanup) {
+      dragEscapeCleanup();
+      dragEscapeCleanup = null;
+    }
   }
 
-  function updateDragFromPointer(clientX: number, clientY: number): void {
-    const current = dragState;
-    if (!current || !rowEl) return;
+  function clearAllDragListeners(): void {
+    stopDragLoopTask();
+    clearDragPointerListeners();
+    clearDragEscapeListener();
+  }
 
-    const ids = items.map((item) => getId(item));
-    const currentIdx = ids.indexOf(current.id);
-    if (currentIdx === -1) return;
+  function applyProxyVisual(drag: ActiveDrag): void {
+    if (proxyEl) {
+      const x = drag.phase === "settling" ? drag.proxyXSpring.x : drag.proxyX;
+      const y = drag.phase === "settling" ? drag.proxyYSpring.x : drag.proxyY;
+      proxyEl.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) scale(${drag.scaleSpring.x.toFixed(4)})`;
+    }
+    if (proxyShadowEl) {
+      const o = Math.max(0, Math.min(1, drag.shadowSpring.x));
+      proxyShadowEl.style.opacity = o.toFixed(3);
+    }
+  }
 
-    const rowRect = rowEl.getBoundingClientRect();
-    const pointerInRowX = clientX - rowRect.left;
+  function computeTargetDocLefts(drag: ActiveDrag): void {
+    let cursor = drag.rowStartDocLeft;
+    drag.targetDocLefts.clear();
+    for (const key of drag.virtualOrder) {
+      const snap = drag.snaps.get(key);
+      if (!snap) continue;
+      drag.targetDocLefts.set(key, cursor);
+      cursor += snap.width + drag.gapPx;
+    }
+  }
 
-    // Use layout offsetLeft/offsetWidth so active flip animations never perturb swap checks.
-    let targetIdx = currentIdx;
-    for (let i = 0; i < ids.length; i++) {
-      const id = ids[i];
-      if (id === current.id) continue;
-      const el = cardEls.get(toKey(id));
-      if (!el) continue;
-      const midX = el.offsetLeft + el.offsetWidth / 2;
-      if (i < currentIdx && pointerInRowX < midX) {
-        targetIdx = i;
+  function updateVirtualOrder(drag: ActiveDrag): boolean {
+    const dragSnap = drag.snaps.get(drag.key);
+    if (!dragSnap) return false;
+    const proxyCenterX = drag.proxyX + dragSnap.width / 2;
+    let moved = false;
+
+    // Step left only while crossing left neighbor center minus hysteresis slack.
+    let curIdx = drag.virtualOrder.indexOf(drag.key);
+    while (curIdx > 0) {
+      const leftKey = drag.virtualOrder[curIdx - 1];
+      const leftSnap = drag.snaps.get(leftKey);
+      const leftDocLeft = drag.targetDocLefts.get(leftKey);
+      if (!leftSnap || leftDocLeft === undefined) break;
+      const leftCenterX = leftDocLeft - drag.currentScrollLeft + leftSnap.width / 2;
+      if (proxyCenterX < leftCenterX - DRAG_HYSTERESIS_PX) {
+        drag.virtualOrder[curIdx - 1] = drag.key;
+        drag.virtualOrder[curIdx] = leftKey;
+        computeTargetDocLefts(drag);
+        curIdx -= 1;
+        moved = true;
+      } else {
         break;
       }
-      if (i > currentIdx && pointerInRowX > midX) {
-        targetIdx = i;
+    }
+
+    if (!moved) {
+      while (curIdx >= 0 && curIdx < drag.virtualOrder.length - 1) {
+        const rightKey = drag.virtualOrder[curIdx + 1];
+        const rightSnap = drag.snaps.get(rightKey);
+        const rightDocLeft = drag.targetDocLefts.get(rightKey);
+        if (!rightSnap || rightDocLeft === undefined) break;
+        const rightCenterX =
+          rightDocLeft - drag.currentScrollLeft + rightSnap.width / 2;
+        if (proxyCenterX > rightCenterX + DRAG_HYSTERESIS_PX) {
+          drag.virtualOrder[curIdx + 1] = drag.key;
+          drag.virtualOrder[curIdx] = rightKey;
+          computeTargetDocLefts(drag);
+          curIdx += 1;
+          moved = true;
+        } else {
+          break;
+        }
       }
     }
 
-    const pointerId = current.pointerId;
-    dragState = {
-      ...current,
-      pointerClientX: clientX,
-      pointerClientY: clientY,
-    };
-
-    if (targetIdx !== currentIdx) {
-      const next = [...ids];
-      const [moved] = next.splice(currentIdx, 1);
-      next.splice(targetIdx, 0, moved);
-      onReorder?.(next);
-      // Wait for Svelte to move the DOM slot before reading offsetLeft so the card never jumps.
-      void tick().then(() => syncDraggedOffset(pointerId));
-    } else {
-      syncDraggedOffset(pointerId);
-    }
-  }
-
-  function stepAutoScroll(): void {
-    const current = dragState;
-    if (!current || !stageEl) {
-      dragAutoScrollRaf = null;
-      return;
-    }
-    const stageRect = stageEl.getBoundingClientRect();
-    let delta = 0;
-    if (current.pointerClientX < stageRect.left + AUTO_SCROLL_EDGE_PX) {
-      const ratio = Math.min(
-        1,
-        (stageRect.left + AUTO_SCROLL_EDGE_PX - current.pointerClientX) /
-          AUTO_SCROLL_EDGE_PX,
-      );
-      delta = -Math.ceil(ratio * AUTO_SCROLL_MAX_PX);
-    } else if (current.pointerClientX > stageRect.right - AUTO_SCROLL_EDGE_PX) {
-      const ratio = Math.min(
-        1,
-        (current.pointerClientX - (stageRect.right - AUTO_SCROLL_EDGE_PX)) /
-          AUTO_SCROLL_EDGE_PX,
-      );
-      delta = Math.ceil(ratio * AUTO_SCROLL_MAX_PX);
-    }
-
-    if (delta !== 0) {
-      const prev = stageEl.scrollLeft;
-      stageEl.scrollLeft += delta;
-      if (stageEl.scrollLeft !== prev) {
-        updateDragFromPointer(current.pointerClientX, current.pointerClientY);
+    if (moved && drag.reduced) {
+      for (const [key, snap] of drag.snaps) {
+        if (key === drag.key) continue;
+        const dx = (drag.targetDocLefts.get(key) ?? snap.docLeft) - snap.docLeft;
+        snap.el.style.transform =
+          Math.abs(dx) < 0.25 ? "" : `translate3d(${dx.toFixed(2)}px, 0, 0)`;
       }
     }
 
-    dragAutoScrollRaf = requestAnimationFrame(stepAutoScroll);
+    return moved;
   }
 
-  function finishDrag(cancelled: boolean): void {
-    const current = dragState;
-    clearDragListeners();
-    if (!current) return;
-    const draggedEl = cardEls.get(current.key);
-    const fromTransform = `translate3d(${current.offsetX}px, ${current.offsetY}px, 0) scale(1.03)`;
-    dragState = null;
+  function flushSettleImmediately(cancelled: boolean): void {
+    const drag = activeDrag;
+    clearAllDragListeners();
+    if (!drag) return;
+    activeDrag = null;
 
-    if (cancelled) {
-      const currentIds = items.map((item) => getId(item));
-      const changed =
-        currentIds.length !== current.originalOrder.length ||
-        currentIds.some((id, idx) => id !== current.originalOrder[idx]);
-      if (changed) {
-        onReorder?.(current.originalOrder);
+    const finalIds = drag.virtualOrder
+      .map((k) => drag.snaps.get(k)?.id)
+      .filter((id): id is Id => id !== undefined);
+    const changed =
+      !cancelled &&
+      finalIds.length === drag.originalOrder.length &&
+      finalIds.some((id, idx) => id !== drag.originalOrder[idx]);
+
+    // Apply the real DOM order once, synchronously, right before clearing transforms.
+    if (changed) {
+      flushSync(() => {
+        onReorder?.(finalIds);
+      });
+    }
+
+    for (const snap of drag.snaps.values()) {
+      snap.el.style.transform = "";
+      snap.el.classList.remove("slot-gap");
+    }
+    for (const el of cardEls.values()) {
+      el.style.transform = "";
+      el.classList.remove("slot-gap");
+    }
+    if (proxyEl) {
+      proxyEl.style.pointerEvents = "none";
+      proxyEl.style.transform = "";
+    }
+    if (proxyShadowEl) {
+      proxyShadowEl.style.opacity = "0";
+    }
+    dragActive = false;
+    dragKey = null;
+    proxyView = null;
+  }
+
+  function ensureDragLoop(): void {
+    if (stopDragLoop) return;
+    stopDragLoop = scheduleSpringTask((dt) => {
+      const drag = activeDrag;
+      if (!drag) {
+        stopDragLoop = null;
+        return false;
       }
-    }
-    playDropSettle(draggedEl, fromTransform);
-  }
 
-  function startDragReorder(id: Id, key: string, event: PointerEvent): void {
-    if (event.button !== 0 || hasActiveMaximize || items.length < 2 || !rowEl) {
-      return;
-    }
-    const cardEl = cardEls.get(key);
-    if (!cardEl) return;
-    event.preventDefault();
-    event.stopPropagation();
+      let keepRunning = false;
 
-    // Always tear down any prior drag so state can never get stuck.
-    clearDragListeners();
-    suppressNextTransitionIds = true;
-    queueMicrotask(() => {
-      suppressNextTransitionIds = false;
+      if (drag.phase === "dragging" && stageEl && drag.maxScrollLeft > 0) {
+        let delta = 0;
+        if (drag.pointerClientX < drag.stageLeft + AUTO_SCROLL_EDGE_PX) {
+          const ratio = Math.min(
+            1,
+            (drag.stageLeft + AUTO_SCROLL_EDGE_PX - drag.pointerClientX) /
+              AUTO_SCROLL_EDGE_PX,
+          );
+          delta = -Math.ceil(ratio * AUTO_SCROLL_MAX_PX);
+        } else if (drag.pointerClientX > drag.stageRight - AUTO_SCROLL_EDGE_PX) {
+          const ratio = Math.min(
+            1,
+            (drag.pointerClientX - (drag.stageRight - AUTO_SCROLL_EDGE_PX)) /
+              AUTO_SCROLL_EDGE_PX,
+          );
+          delta = Math.ceil(ratio * AUTO_SCROLL_MAX_PX);
+        }
+        if (delta !== 0) {
+          const nextScroll = Math.max(
+            0,
+            Math.min(drag.maxScrollLeft, drag.currentScrollLeft + delta),
+          );
+          if (nextScroll !== drag.currentScrollLeft) {
+            drag.currentScrollLeft = nextScroll;
+            stageEl.scrollLeft = nextScroll;
+            updateVirtualOrder(drag);
+          }
+        }
+        keepRunning = true;
+      }
+
+      if (drag.phase === "dragging") {
+        if (!drag.reduced) {
+          stepSpring(
+            drag.scaleSpring,
+            1.03,
+            SPRING_LIFT.response,
+            SPRING_LIFT.bounce,
+            dt,
+          );
+          stepSpring(
+            drag.shadowSpring,
+            1,
+            SPRING_LIFT.response,
+            SPRING_LIFT.bounce,
+            dt,
+          );
+          if (
+            !isSpringSettled(drag.scaleSpring, 1.03, 0.0005, 0.002) ||
+            !isSpringSettled(drag.shadowSpring, 1, 0.005, 0.01)
+          ) {
+            keepRunning = true;
+          } else {
+            snapSpring(drag.scaleSpring, 1.03);
+            snapSpring(drag.shadowSpring, 1);
+          }
+        }
+        keepRunning = true;
+      } else {
+        // Settling into target slot (or original slot on cancel).
+        const dragSnap = drag.snaps.get(drag.key);
+        const targetDocLeft =
+          drag.targetDocLefts.get(drag.key) ?? dragSnap?.docLeft ?? 0;
+        const targetX = targetDocLeft - drag.currentScrollLeft;
+        const targetY = dragSnap?.top ?? drag.proxyY;
+
+        stepSpring(
+          drag.proxyXSpring,
+          targetX,
+          SPRING_DROP.response,
+          SPRING_DROP.bounce,
+          dt,
+        );
+        stepSpring(
+          drag.proxyYSpring,
+          targetY,
+          SPRING_DROP.response,
+          SPRING_DROP.bounce,
+          dt,
+        );
+        stepSpring(
+          drag.scaleSpring,
+          1,
+          SPRING_DROP.response,
+          SPRING_DROP.bounce,
+          dt,
+        );
+        stepSpring(
+          drag.shadowSpring,
+          0,
+          SPRING_DROP.response,
+          SPRING_DROP.bounce,
+          dt,
+        );
+
+        const settled =
+          isSpringSettled(drag.proxyXSpring, targetX) &&
+          isSpringSettled(drag.proxyYSpring, targetY) &&
+          isSpringSettled(drag.scaleSpring, 1, 0.001, 0.005) &&
+          isSpringSettled(drag.shadowSpring, 0, 0.01, 0.02);
+        if (!settled) keepRunning = true;
+      }
+
+      if (!drag.reduced) {
+        for (const [key, snap] of drag.snaps) {
+          if (key === drag.key) continue;
+          const spring = drag.neighborSprings.get(key);
+          if (!spring) continue;
+          const targetDx =
+            (drag.targetDocLefts.get(key) ?? snap.docLeft) - snap.docLeft;
+          if (isSpringSettled(spring, targetDx)) {
+            if (spring.x !== targetDx || spring.v !== 0) {
+              snapSpring(spring, targetDx);
+              snap.el.style.transform =
+                Math.abs(targetDx) < 0.25
+                  ? ""
+                  : `translate3d(${targetDx.toFixed(2)}px, 0, 0)`;
+            }
+          } else {
+            stepSpring(
+              spring,
+              targetDx,
+              SPRING_NEIGHBOUR.response,
+              SPRING_NEIGHBOUR.bounce,
+              dt,
+            );
+            snap.el.style.transform = `translate3d(${spring.x.toFixed(2)}px, 0, 0)`;
+            keepRunning = true;
+          }
+        }
+      }
+
+      applyProxyVisual(drag);
+
+      if (drag.phase === "settling" && !keepRunning) {
+        stopDragLoop = null;
+        flushSettleImmediately(drag.cancelled);
+        return false;
+      }
+
+      if (!keepRunning) {
+        stopDragLoop = null;
+      }
+      return keepRunning;
     });
+  }
 
-    const rowRect = rowEl.getBoundingClientRect();
-    const grabCenterOffsetX =
-      event.clientX - rowRect.left - (cardEl.offsetLeft + cardEl.offsetWidth / 2);
-    const grabCenterOffsetY =
-      event.clientY - rowRect.top - (cardEl.offsetTop + cardEl.offsetHeight / 2);
-    const pointerId = event.pointerId;
+  function beginSettle(cancelled: boolean): void {
+    const drag = activeDrag;
+    clearDragPointerListeners();
+    if (!drag || drag.phase === "settling") return;
 
-    onFocusItem?.(id);
-    dragState = {
-      id,
-      key,
-      pointerId,
-      originalOrder: items.map((item) => getId(item)),
-      grabCenterOffsetX,
-      grabCenterOffsetY,
-      pointerClientX: event.clientX,
-      pointerClientY: event.clientY,
-      offsetX: 0,
-      offsetY: 0,
-    };
+    drag.cancelled = cancelled;
+    if (cancelled) {
+      drag.virtualOrder = [...drag.originalKeys];
+      computeTargetDocLefts(drag);
+    }
 
+    if (drag.reduced) {
+      flushSettleImmediately(cancelled);
+      return;
+    }
+
+    const { vx, vy } = cancelled
+      ? { vx: 0, vy: 0 }
+      : drag.velocity.velocity(performance.now());
+    drag.proxyXSpring = { x: drag.proxyX, v: vx };
+    drag.proxyYSpring = { x: drag.proxyY, v: vy };
+    drag.phase = "settling";
+    dragActive = false;
+
+    if (proxyEl) {
+      proxyEl.style.pointerEvents = "auto";
+    }
+    ensureDragLoop();
+  }
+
+  function attachDragWindowListeners(drag: ActiveDrag): void {
+    clearDragPointerListeners();
     const onWindowMove = (moveEvent: PointerEvent) => {
-      if (!dragState || moveEvent.pointerId !== dragState.pointerId) return;
+      if (!activeDrag || activeDrag.phase !== "dragging") return;
+      if (moveEvent.pointerId !== activeDrag.pointerId) return;
       moveEvent.preventDefault();
-      updateDragFromPointer(moveEvent.clientX, moveEvent.clientY);
+      // Zero Svelte $state writes or layout reads inside pointermove.
+      activeDrag.pointerClientX = moveEvent.clientX;
+      activeDrag.pointerClientY = moveEvent.clientY;
+      activeDrag.proxyX = moveEvent.clientX - activeDrag.grabOffsetX;
+      activeDrag.proxyY = moveEvent.clientY - activeDrag.grabOffsetY;
+      activeDrag.velocity.push(
+        moveEvent.clientX,
+        moveEvent.clientY,
+        performance.now(),
+      );
+      applyProxyVisual(activeDrag);
+      if (updateVirtualOrder(activeDrag) && !activeDrag.reduced) {
+        ensureDragLoop();
+      }
     };
     const onWindowUp = (upEvent: PointerEvent) => {
-      if (!dragState || upEvent.pointerId !== dragState.pointerId) return;
-      finishDrag(false);
+      if (!activeDrag || activeDrag.phase !== "dragging") return;
+      if (upEvent.pointerId !== activeDrag.pointerId) return;
+      beginSettle(false);
     };
     const onWindowCancel = (cancelEvent: PointerEvent) => {
-      if (!dragState || cancelEvent.pointerId !== dragState.pointerId) return;
-      finishDrag(true);
+      if (!activeDrag || activeDrag.phase !== "dragging") return;
+      if (cancelEvent.pointerId !== activeDrag.pointerId) return;
+      beginSettle(true);
     };
     const onWindowBlur = () => {
-      finishDrag(false);
-    };
-    const onWindowKeydown = (keyEvent: KeyboardEvent) => {
-      if (keyEvent.key === "Escape" && dragState) {
-        keyEvent.preventDefault();
-        keyEvent.stopPropagation();
-        finishDrag(true);
-      }
+      if (!activeDrag || activeDrag.phase !== "dragging") return;
+      beginSettle(false);
     };
 
     window.addEventListener("pointermove", onWindowMove, { passive: false });
     window.addEventListener("pointerup", onWindowUp);
     window.addEventListener("pointercancel", onWindowCancel);
     window.addEventListener("blur", onWindowBlur);
-    window.addEventListener("keydown", onWindowKeydown, true);
 
     dragWindowCleanup = () => {
       window.removeEventListener("pointermove", onWindowMove);
       window.removeEventListener("pointerup", onWindowUp);
       window.removeEventListener("pointercancel", onWindowCancel);
       window.removeEventListener("blur", onWindowBlur);
-      window.removeEventListener("keydown", onWindowKeydown, true);
     };
 
-    dragAutoScrollRaf = requestAnimationFrame(stepAutoScroll);
+    if (!dragEscapeCleanup) {
+      const onWindowKeydown = (keyEvent: KeyboardEvent) => {
+        if (keyEvent.key === "Escape" && activeDrag) {
+          keyEvent.preventDefault();
+          keyEvent.stopPropagation();
+          if (activeDrag.phase === "settling") {
+            flushSettleImmediately(true);
+          } else {
+            beginSettle(true);
+          }
+        }
+      };
+      window.addEventListener("keydown", onWindowKeydown, true);
+      dragEscapeCleanup = () => {
+        window.removeEventListener("keydown", onWindowKeydown, true);
+      };
+    }
+
+    if (drag.phase === "dragging") {
+      drag.velocity.reset(drag.pointerClientX, drag.pointerClientY);
+    }
+  }
+
+  function handleProxyPointerDown(event: PointerEvent): void {
+    const drag = activeDrag;
+    if (!drag || drag.phase !== "settling" || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    // Seamless re-grab during settle: keep live {x, y, scale, shadow} and neighbor springs.
+    drag.proxyX = drag.proxyXSpring.x;
+    drag.proxyY = drag.proxyYSpring.x;
+    drag.grabOffsetX = event.clientX - drag.proxyX;
+    drag.grabOffsetY = event.clientY - drag.proxyY;
+    drag.pointerClientX = event.clientX;
+    drag.pointerClientY = event.clientY;
+    drag.pointerId = event.pointerId;
+    drag.cancelled = false;
+    drag.phase = "dragging";
+    dragActive = true;
+    if (proxyEl) proxyEl.style.pointerEvents = "none";
+    attachDragWindowListeners(drag);
+    ensureDragLoop();
+  }
+
+  function startDragReorder(id: Id, key: string, event: PointerEvent): void {
+    if (
+      event.button !== 0 ||
+      hasActiveMaximize ||
+      isSingleFillActive ||
+      items.length < 2 ||
+      !stageEl ||
+      !rowEl
+    ) {
+      return;
+    }
+
+    // Flush any prior settling card first so dragging another card never corrupts state.
+    if (activeDrag) {
+      flushSettleImmediately(false);
+    }
+
+    const dragCardEl = cardEls.get(key);
+    if (!dragCardEl) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    // Cancel any active minimise FLIP spring before taking the one-time snapshot.
+    stopFlipLoop?.();
+    stopFlipLoop = null;
+    for (const [k, el] of cardEls) {
+      if (flipSprings.has(k)) {
+        el.style.transform = "";
+      }
+    }
+    flipSprings.clear();
+
+    const stageRect = stageEl.getBoundingClientRect();
+    const startScrollLeft = stageEl.scrollLeft;
+    const maxScrollLeft = Math.max(0, stageEl.scrollWidth - stageEl.clientWidth);
+
+    const snaps = new Map<string, CardSnap>();
+    const orderedKeys: string[] = [];
+    const orderedIds: Id[] = [];
+    const neighborSprings = new Map<string, Spring>();
+
+    for (const item of items) {
+      const itemId = getId(item);
+      const itemKey = toKey(itemId);
+      const el = cardEls.get(itemKey);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      snaps.set(itemKey, {
+        id: itemId,
+        key: itemKey,
+        el,
+        docLeft: rect.left + startScrollLeft,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      });
+      orderedKeys.push(itemKey);
+      orderedIds.push(itemId);
+      if (itemKey !== key) {
+        neighborSprings.set(itemKey, { x: 0, v: 0 });
+      }
+    }
+
+    const dragSnap = snaps.get(key);
+    if (!dragSnap || orderedKeys.length < 2) return;
+
+    const firstSnap = snaps.get(orderedKeys[0])!;
+    const secondSnap = snaps.get(orderedKeys[1]);
+    const gapPx = secondSnap
+      ? Math.max(0, secondSnap.docLeft - (firstSnap.docLeft + firstSnap.width))
+      : 8;
+
+    const draggedItem = items.find((it) => toKey(getId(it)) === key);
+    const info: DragProxyInfo =
+      draggedItem && getDragProxyInfo
+        ? getDragProxyInfo(draggedItem)
+        : {
+            title:
+              (draggedItem && getMinimizedLabel?.(draggedItem)) ?? "Card",
+            subtitle: "",
+            lines: [],
+            accent: draggedItem ? getAccent?.(draggedItem) ?? null : null,
+          };
+
+    onFocusItem?.(id);
+    const reduced = prefersReducedMotion();
+
+    const drag: ActiveDrag = {
+      phase: "dragging",
+      cancelled: false,
+      id,
+      key,
+      pointerId: event.pointerId,
+      originalOrder: orderedIds,
+      originalKeys: [...orderedKeys],
+      virtualOrder: [...orderedKeys],
+      snaps,
+      targetDocLefts: new Map(),
+      neighborSprings,
+      gapPx,
+      rowStartDocLeft: firstSnap.docLeft,
+      stageLeft: stageRect.left,
+      stageRight: stageRect.right,
+      maxScrollLeft,
+      currentScrollLeft: startScrollLeft,
+      grabOffsetX: event.clientX - (dragSnap.docLeft - startScrollLeft),
+      grabOffsetY: event.clientY - dragSnap.top,
+      pointerClientX: event.clientX,
+      pointerClientY: event.clientY,
+      proxyX: dragSnap.docLeft - startScrollLeft,
+      proxyY: dragSnap.top,
+      proxyXSpring: { x: dragSnap.docLeft - startScrollLeft, v: 0 },
+      proxyYSpring: { x: dragSnap.top, v: 0 },
+      scaleSpring: { x: 1, v: 0 },
+      shadowSpring: { x: 0, v: 0 },
+      velocity: new VelocityTracker(),
+      reduced,
+    };
+    computeTargetDocLefts(drag);
+    activeDrag = drag;
+
+    flushSync(() => {
+      dragActive = true;
+      dragKey = key;
+      proxyView = {
+        title: info.title,
+        subtitle: info.subtitle ?? "",
+        lines: info.lines ?? [],
+        accent: info.accent ?? null,
+        width: dragSnap.width,
+        height: dragSnap.height,
+      };
+    });
+
+    applyProxyVisual(drag);
+    attachDragWindowListeners(drag);
+    ensureDragLoop();
   }
 
   function moveDragReorder(_event: PointerEvent): void {
@@ -873,17 +1278,15 @@
 
   $effect(() => {
     const liveKeys = new Set(items.map((item) => toKey(getId(item))));
-    const drag = dragState;
-    if (drag) {
+    if (activeDrag) {
       const isInvalid =
-        !liveKeys.has(drag.key) ||
-        minimizedKeySet.has(drag.key) ||
+        !liveKeys.has(activeDrag.key) ||
+        minimizedKeySet.has(activeDrag.key) ||
         hasActiveMaximize ||
         items.length < 2 ||
         isSingleFillActive;
       if (isInvalid) {
-        clearDragListeners();
-        dragState = null;
+        flushSettleImmediately(true);
       }
     }
     const resize = resizeState;
@@ -920,7 +1323,7 @@
     }
     const key = toKey(activeId);
     if (key === lastScrolledActiveKey) return;
-    if (dragState !== null || resizeState !== null) return;
+    if (activeDrag !== null || resizeState !== null) return;
     if (!items.some((item) => toKey(getId(item)) === key)) return;
     lastScrolledActiveKey = key;
     scrollCardIntoView(key);
@@ -938,7 +1341,8 @@
 
   onMount(() => {
     return () => {
-      clearDragListeners();
+      clearAllDragListeners();
+      activeDrag = null;
       stopFlipLoop?.();
       stopFlipLoop = null;
       flipSprings.clear();
@@ -957,7 +1361,7 @@
     "cards-stage",
     translucent && "translucent",
     resizeState !== null && "is-resizing",
-    dragState !== null && "is-dragging",
+    dragActive && "is-dragging",
   ]}
   role="region"
   aria-label={ariaLabel}
@@ -982,7 +1386,7 @@
             entry.isMinimized && !entry.isHiddenByMax && "slot-minimized",
             entry.isFullWidth && "slot-fill",
             entry.isHiddenByMax && "slot-hidden",
-            entry.isDragging && "slot-dragging",
+            dragKey === entry.key && "slot-gap",
           ]}
           style:width={entry.isFullWidth
             ? undefined
@@ -992,19 +1396,6 @@
           style:min-width={entry.isFullWidth || entry.isMinimized
             ? undefined
             : `${resolvedMinWidth}px`}
-          style:transform={entry.isDragging && dragState
-            ? `translate3d(${dragState.offsetX}px, ${dragState.offsetY}px, 0) scale(1.03)`
-            : undefined}
-          animate:flip={{
-            duration:
-              entry.isDragging ||
-              resizeState !== null ||
-              suppressNextTransitionIds ||
-              prefersReducedMotion()
-                ? 0
-                : MOTION_DURATION_MS,
-            easing: motionEase,
-          }}
           transition:paneTransition
           {@attach getCardElAttachment(entry.key)}
         >
@@ -1118,6 +1509,37 @@
   {/if}
 </div>
 
+{#if proxyView}
+  <div
+    class={["drag-proxy", translucent && "translucent", proxyView.accent && "has-accent"]}
+    style:width={`${proxyView.width}px`}
+    style:height={`${proxyView.height}px`}
+    style:--card-accent={proxyView.accent ?? undefined}
+    aria-hidden="true"
+    bind:this={proxyEl}
+    onpointerdown={handleProxyPointerDown}
+  >
+    <div class="drag-proxy-shadow" bind:this={proxyShadowEl}></div>
+    <div class="drag-proxy-header">
+      <span class="drag-proxy-title">{proxyView.title}</span>
+      {#if proxyView.subtitle}
+        <span class="drag-proxy-subtitle">{proxyView.subtitle}</span>
+      {/if}
+    </div>
+    <div class="drag-proxy-body">
+      {#if proxyView.lines.length > 0}
+        {#each proxyView.lines as line}
+          <p class="drag-proxy-line">{line}</p>
+        {/each}
+      {:else}
+        <div class="drag-proxy-bar bar-long"></div>
+        <div class="drag-proxy-bar bar-med"></div>
+        <div class="drag-proxy-bar bar-short"></div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
 <style>
   .cards-stage {
     flex: 1;
@@ -1196,20 +1618,113 @@
     contain: layout paint style;
   }
 
-  .card-slot::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    border-radius: 8px;
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity var(--motion-duration, 200ms)
-      var(--motion-ease, cubic-bezier(0.2, 0, 0, 1));
+  .card-slot.slot-gap {
+    opacity: 0.35;
   }
 
-  .card-slot.slot-dragging::after {
-    opacity: 1;
+  .drag-proxy {
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 90;
+    display: flex;
+    flex-direction: column;
+    border-radius: 8px;
+    border: 1px solid var(--accent);
+    background: var(--reader);
+    color: var(--text);
+    pointer-events: none;
+    transform-origin: center center;
+    will-change: transform;
+    contain: layout style;
+  }
+
+  .drag-proxy.translucent {
+    background: color-mix(in srgb, var(--reader) 90%, transparent);
+  }
+
+  .drag-proxy.has-accent {
+    border-top: 3px solid var(--card-accent);
+  }
+
+  .drag-proxy-shadow {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: 8px;
+    box-shadow:
+      0 18px 42px rgba(0, 0, 0, 0.28),
+      0 4px 12px rgba(0, 0, 0, 0.14);
+    opacity: 0;
+    pointer-events: none;
+    will-change: opacity;
+  }
+
+  .drag-proxy-header {
+    height: 52px;
+    padding: 0 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    border-bottom: 1px solid var(--line);
+    flex-shrink: 0;
+    overflow: hidden;
+  }
+
+  .drag-proxy-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .drag-proxy-subtitle {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .drag-proxy-body {
+    flex: 1;
+    min-height: 0;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow: hidden;
+  }
+
+  .drag-proxy-line {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .drag-proxy-bar {
+    height: 10px;
+    border-radius: 4px;
+    background: var(--selected);
+  }
+
+  .drag-proxy-bar.bar-long {
+    width: 82%;
+  }
+
+  .drag-proxy-bar.bar-med {
+    width: 66%;
+  }
+
+  .drag-proxy-bar.bar-short {
+    width: 48%;
   }
 
   .card-slot.slot-fill {
@@ -1220,11 +1735,6 @@
 
   .card-slot.slot-hidden {
     display: none;
-  }
-
-  .card-slot.slot-dragging {
-    z-index: 20;
-    pointer-events: none;
   }
 
   .card-minimized {

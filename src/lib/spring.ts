@@ -7,10 +7,53 @@ export const SPRING_SHEET = { response: 0.35, bounce: 0 } as const;
 export const SPRING_FLIGHT = { response: 0.45, bounce: 0.1 } as const;
 
 export const SPRING_STAGGER_MS = 30;
+export const DRAG_HYSTERESIS_PX = 8;
 const SUBSTEP = 1 / 240;
 const MAX_DT = 0.05;
 const EPS_X = 0.25;
 const EPS_V = 0.5;
+const MAX_VELOCITY = 3000;
+const VELOCITY_WINDOW_MS = 100;
+const VELOCITY_SAMPLES = 4;
+
+/** Tracks recent pointer samples to hand off release velocity (px/s) into a drop spring. */
+export class VelocityTracker {
+  private samples: Array<{ t: number; x: number; y: number }> = [];
+
+  reset(x: number, y: number, t = performance.now()): void {
+    this.samples = [{ t, x, y }];
+  }
+
+  push(x: number, y: number, t = performance.now()): void {
+    const last = this.samples[this.samples.length - 1];
+    if (last && t - last.t < 4) {
+      last.x = x;
+      last.y = y;
+      last.t = t;
+      return;
+    }
+    this.samples.push({ t, x, y });
+    if (this.samples.length > VELOCITY_SAMPLES) {
+      this.samples.shift();
+    }
+  }
+
+  velocity(now = performance.now()): { vx: number; vy: number } {
+    const cutoff = now - VELOCITY_WINDOW_MS;
+    const recent = this.samples.filter((s) => s.t >= cutoff);
+    if (recent.length < 2) return { vx: 0, vy: 0 };
+    const first = recent[0];
+    const last = recent[recent.length - 1];
+    const dtSec = (last.t - first.t) / 1000;
+    if (dtSec < 0.004) return { vx: 0, vy: 0 };
+    const clamp = (v: number) =>
+      Math.max(-MAX_VELOCITY, Math.min(MAX_VELOCITY, v));
+    return {
+      vx: clamp((last.x - first.x) / dtSec),
+      vy: clamp((last.y - first.y) / dtSec),
+    };
+  }
+}
 
 /** Critically/under-damped spring integrator matching docs/motion-spec.md Rule 3. */
 export function stepSpring(
