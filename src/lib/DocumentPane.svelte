@@ -15,6 +15,7 @@
   import Minus from "@lucide/svelte/icons/minus";
   import Pencil from "@lucide/svelte/icons/pencil";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Share from "@lucide/svelte/icons/share";
   import SquarePen from "@lucide/svelte/icons/square-pen";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import X from "@lucide/svelte/icons/x";
@@ -66,6 +67,8 @@
       newPane: boolean,
     ) => void;
     onOpenExternal?: (paneId: string) => void;
+    onShare?: (paneId: string, event: MouseEvent) => void;
+    onToggleCheckbox?: (paneId: string, taskIndex: number) => void;
     onToggleMaximize?: (paneId: string) => void;
     onMinimize?: (paneId: string) => void;
     onClose?: (paneId: string) => void;
@@ -127,6 +130,8 @@
     onOpenHistory,
     onInternalLinkClick,
     onOpenExternal,
+    onShare,
+    onToggleCheckbox,
     onToggleMaximize,
     onMinimize,
     onClose,
@@ -536,6 +541,39 @@
     });
   });
 
+  // Enable GFM task checkboxes for indexed, non-missing, read-mode documents and delegate writes.
+  $effect(() => {
+    const el = articleEl;
+    const doc = pane.document;
+    const interactive =
+      !isEditing &&
+      !pane.showDiff &&
+      pane.indexedFileId !== null &&
+      !pane.fileMissing &&
+      doc?.mode === "markdown";
+    const _html = doc?.html;
+    const _key = docRenderKey;
+    if (!el || !_html) return;
+    const inputs = el.querySelectorAll<HTMLInputElement>(
+      'input[type="checkbox"][data-task-index]',
+    );
+    const cleanups: Array<() => void> = [];
+    for (const input of inputs) {
+      input.disabled = !interactive;
+      if (!interactive) continue;
+      const idx = Number.parseInt(input.dataset.taskIndex ?? "", 10);
+      if (!Number.isFinite(idx) || idx < 0) continue;
+      const handler = () => {
+        onToggleCheckbox?.(pane.paneId, idx);
+      };
+      input.addEventListener("change", handler);
+      cleanups.push(() => input.removeEventListener("change", handler));
+    }
+    return () => {
+      for (const off of cleanups) off();
+    };
+  });
+
   function updateActiveHeading(): void {
     if (!bodyEl || !articleEl || outlineHeadings.length === 0) return;
     const nodes = articleEl.querySelectorAll<HTMLElement>(
@@ -754,6 +792,18 @@
         onclick={() => onOpenHistory?.(pane.paneId)}
       >
         <History size={16} strokeWidth={1.75} />
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        disabled={!pane.document}
+        aria-label="Share"
+        title="Share, export, or print"
+        data-tooltip
+        onclick={(e) => onShare?.(pane.paneId, e)}
+      >
+        <Share size={16} strokeWidth={1.75} />
       </button>
 
       <button
@@ -2389,5 +2439,47 @@
     border-top: 1px solid var(--line);
     font-size: 0.88em;
     color: var(--muted);
+  }
+
+  .doc-body :global(input[type="checkbox"][data-task-index]:not(:disabled)) {
+    cursor: pointer;
+    accent-color: var(--accent);
+  }
+
+  @media print {
+    .document-pane:not(.focused) {
+      display: none !important;
+    }
+
+    .pane-toolbar,
+    .outline-panel,
+    .pane-footer,
+    .comments-panel {
+      display: none !important;
+    }
+
+    .document-pane,
+    .pane-body,
+    .doc-body {
+      background: #ffffff !important;
+      color: #111111 !important;
+      overflow: visible !important;
+      height: auto !important;
+      max-height: none !important;
+      padding: 0 !important;
+    }
+
+    .doc-body :global(h1),
+    .doc-body :global(h2),
+    .doc-body :global(h3) {
+      break-after: avoid;
+    }
+
+    .doc-body :global(pre),
+    .doc-body :global(table),
+    .doc-body :global(.markdown-alert),
+    .doc-body :global(.math-block) {
+      break-inside: avoid;
+    }
   }
 </style>

@@ -57,6 +57,7 @@
     showPaneToolbarMenu,
     showProjectMenu,
     showReaderMenu,
+    showShareMenu,
     showSidebarMenu,
   } from "$lib/contextMenus";
   import type {
@@ -1528,6 +1529,7 @@
         showComments: nextComments.some((c) => c.status !== "resolved"),
         fileMissing: false,
         loading: false,
+        diskHash: result.diskHash ?? null,
       });
       schedulePersistOpenPanes();
     } catch (err) {
@@ -2118,6 +2120,7 @@
             showDiff: !!(result.diff && result.diff.hunkCount > 0 && prev.showDiff),
             comments: nextComments,
             fileMissing: false,
+            diskHash: result.diskHash ?? prev.diskHash ?? null,
             scrollTop: preserveScroll ? prev.scrollTop : 0,
           }));
         } else if (result.status === "unchanged" && pane.fileMissing) {
@@ -2272,6 +2275,7 @@
         return;
       }
       updatePane(paneId, {
+        diskHash: resp.newHash,
         editorSaving: false,
         editorConflict: null,
         editorSource: {
@@ -3572,6 +3576,107 @@
     }
   }
 
+  async function handleToggleCheckbox(
+    paneId: string,
+    taskIndex: number,
+  ): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) return;
+    if (!pane.diskHash) {
+      await reloadPaneDocument(paneId, true);
+      updatePane(paneId, {
+        errorMsg: "File changed on disk. Reloaded without saving.",
+      });
+      return;
+    }
+    try {
+      const resp = await invoke<SaveFileResponse>("toggle_task_checkbox", {
+        fileId: pane.indexedFileId,
+        taskIndex,
+        expectedHash: pane.diskHash,
+      });
+      if (resp.status === "conflict") {
+        await reloadPaneDocument(paneId, true);
+        updatePane(paneId, {
+          errorMsg: "File changed on disk. Reloaded without saving.",
+        });
+        return;
+      }
+      updatePane(paneId, { diskHash: resp.newHash });
+      await reloadPaneDocument(paneId, true);
+    } catch (err) {
+      await reloadPaneDocument(paneId, true);
+      updatePane(paneId, { errorMsg: String(err) });
+    }
+  }
+
+  async function handleExportHtml(paneId: string): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || (!pane.indexedFileId && !pane.sessionFileId)) return;
+    try {
+      const saved = await invoke<boolean>("export_document_html", {
+        indexedFileId: pane.indexedFileId,
+        sessionFileId: pane.sessionFileId,
+      });
+      if (saved) {
+        paneNotice = `Exported ${pane.fileName} as HTML.`;
+      }
+    } catch (err) {
+      globalError = String(err);
+    }
+  }
+
+  async function handlePrintDocument(paneId?: string): Promise<void> {
+    if (paneId) {
+      focusedPaneId = paneId;
+      await tick();
+    }
+    try {
+      await invoke("print_document");
+    } catch (err) {
+      globalError = String(err);
+    }
+  }
+
+  async function handleCopyRichText(paneId: string): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane?.document) return;
+    const html =
+      pane.document.mode === "markdown"
+        ? pane.document.html
+        : `<pre>${pane.document.plainText.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>`;
+    const plain =
+      pane.document.mode === "markdown"
+        ? pane.document.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()
+        : pane.document.plainText;
+    try {
+      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            "text/html": new Blob([html], { type: "text/html" }),
+            "text/plain": new Blob([plain], { type: "text/plain" }),
+          }),
+        ]);
+      } else {
+        await navigator.clipboard.writeText(plain);
+      }
+      paneNotice = "Copied as rich text.";
+    } catch (err) {
+      globalError = `Could not copy rich text: ${String(err)}`;
+    }
+  }
+
+  function handlePaneShareMenu(paneId: string, event: MouseEvent): void {
+    const pane = panes.find((p) => p.paneId === paneId);
+    void showShareMenu(event, {
+      canExport: Boolean(pane?.document),
+      onExportHtml: () => void handleExportHtml(paneId),
+      onExportPdf: () => void handlePrintDocument(paneId),
+      onPrint: () => void handlePrintDocument(paneId),
+      onCopyRichText: () => void handleCopyRichText(paneId),
+    });
+  }
+
   function handleToggleOutline(paneId: string): void {
     updatePane(paneId, (p) => ({ ...p, showOutline: !p.showOutline }));
   }
@@ -3848,6 +3953,13 @@
         event.preventDefault();
         if (paletteOpen && paletteMode === "search") closePalette();
         else openPalette("search");
+        return;
+      }
+      if (key.toLowerCase() === "p" && event.shiftKey && !event.altKey) {
+        if (focusedPane?.document) {
+          event.preventDefault();
+          void handlePrintDocument(focusedPane.paneId);
+        }
         return;
       }
       if (key.toLowerCase() === "p" && !event.shiftKey && !event.altKey) {
@@ -4327,6 +4439,8 @@
     onToggleEdit={(id) => void togglePaneEdit(id)}
     onToggleOutline={handleToggleOutline}
     onOpenHistory={(id) => void openCompareViewForPane(id)}
+    onShare={handlePaneShareMenu}
+    onToggleCheckbox={(id, idx) => void handleToggleCheckbox(id, idx)}
     onInternalLinkClick={(id, target, anchor, newPane) =>
       void handleInternalLinkClick(id, target, anchor, newPane)}
     onOpenExternal={(id) => void openExternalForPane(id)}
@@ -5993,6 +6107,46 @@
     border: 1px solid var(--line);
     background: var(--reader);
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
+  }
+
+  @media print {
+    :global(body),
+    :global(html),
+    .workspace,
+    .col-reader,
+    .reader-strip-wrap,
+    :global(.cards-stage),
+    :global(.cards-row),
+    :global(.card-slot) {
+      background: #ffffff !important;
+      color: #111111 !important;
+      display: block !important;
+      position: static !important;
+      width: 100% !important;
+      height: auto !important;
+      overflow: visible !important;
+      padding: 0 !important;
+      margin: 0 !important;
+      border: 0 !important;
+    }
+
+    :global(.col-sidebar),
+    :global(.col-list),
+    :global(.col-drawer),
+    :global(.sidebar-edge-trigger),
+    :global(.col-resizer),
+    :global(.reader-top),
+    :global(.pane-nav-wrap),
+    :global(.task-view-wrap),
+    :global(.resize-handle),
+    .focus-exit-btn,
+    .notice-strip,
+    .modal-backdrop,
+    :global(.compare-shell),
+    :global(.perf-overlay),
+    :global(.card-minimized) {
+      display: none !important;
+    }
   }
 
   .workspace.resizing {

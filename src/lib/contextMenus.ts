@@ -566,3 +566,42 @@ export async function showPaneNavigatorMenu(
     }),
   ]);
 }
+
+export interface ShareMenuOptions {
+  canExport: boolean;
+  onExportHtml: () => void;
+  onExportPdf: () => void;
+  onPrint: () => void;
+  onCopyRichText: () => void;
+}
+
+export async function showShareMenu(
+  event: MouseEvent,
+  opts: ShareMenuOptions,
+): Promise<void> {
+  event.preventDefault();
+  event.stopPropagation();
+  await createAndPopup((f) => [
+    f.item({
+      text: "Export HTML…",
+      enabled: opts.canExport,
+      action: () => opts.onExportHtml(),
+    }),
+    f.item({
+      text: "Export PDF…",
+      enabled: opts.canExport,
+      action: () => opts.onExportPdf(),
+    }),
+    f.separator(),
+    f.item({
+      text: "Print…",
+      enabled: opts.canExport,
+      action: () => opts.onPrint(),
+    }),
+    f.item({
+      text: "Copy as rich text",
+      enabled: opts.canExport,
+      action: () => opts.onCopyRichText(),
+    }),
+  ]);
+}

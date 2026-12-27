@@ -157,12 +157,14 @@ export interface IndexedOpenResult {
   indexedFileId: number;
   document: RenderedDocument;
   diff: DocumentDiff | null;
+  diskHash?: string | null;
 }
 
 export interface IndexedReloadResult {
   status: "unchanged" | "missing" | "updated";
   document: RenderedDocument | null;
   diff: DocumentDiff | null;
+  diskHash?: string | null;
 }
 
 export type CommentStatus = "open" | "outdated" | "resolved";
@@ -387,6 +389,7 @@ export interface DocumentPaneState {
   editorPreviewDoc: RenderedDocument | null;
   editorSavedSinceOpen: boolean;
   visibleMarkedRead: boolean;
+  diskHash?: string | null;
   fontSize?: number;
   showOutline?: boolean;
 }

@@ -254,7 +254,8 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
     let with_images = replace_local_image_slots(&sanitized, &nonce, &pending_slots);
     let with_anchors = replace_heading_anchor_slots(&with_images, &nonce, &pending_anchors);
     let with_links = replace_internal_link_slots(&with_anchors, &nonce, &pending_links);
-    let final_html = replace_math_slots(&with_links, &nonce, &pending_math);
+    let with_math = replace_math_slots(&with_links, &nonce, &pending_math);
+    let final_html = assign_task_checkbox_indices(&with_math);
 
     RenderedMarkdown {
         html: final_html,
@@ -570,6 +571,133 @@ fn is_relative_markdown_link(raw: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
 }
 
+fn assign_task_checkbox_indices(html: &str) -> String {
+    let needle = "type=\"checkbox\" disabled=\"\">";
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut rest = html;
+    let mut idx = 0usize;
+    while let Some(pos) = rest.find(needle) {
+        out.push_str(&rest[..pos]);
+        out.push_str("data-task-index=\"");
+        out.push_str(&idx.to_string());
+        out.push_str("\" ");
+        out.push_str(needle);
+        idx += 1;
+        rest = &rest[pos + needle.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Flips only the `task_index`-th GFM task list checkbox (`[ ]` <-> `[x]`) in raw Markdown bytes,
+/// skipping fenced code blocks and preserving line endings, spacing, and trailing newline.
+pub fn toggle_markdown_task_checkbox(bytes: &[u8], task_index: usize) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut current_task = 0usize;
+    let mut changed = false;
+
+    for segment in text.split_inclusive('\n') {
+        let (line, eol) = if let Some(stripped) = segment.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = segment.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (segment, "")
+        };
+
+        let trimmed = line.trim_start();
+        if let Some(fence_ch) = trimmed.chars().next().filter(|c| *c == '`' || *c == '~') {
+            let count = trimmed.chars().take_while(|c| *c == fence_ch).count();
+            if count >= 3 {
+                match in_fence {
+                    None => in_fence = Some((fence_ch, count)),
+                    Some((open_ch, open_len))
+                        if open_ch == fence_ch
+                            && count >= open_len
+                            && trimmed[count..].trim().is_empty() =>
+                    {
+                        in_fence = None;
+                    }
+                    _ => {}
+                }
+                out.push_str(line);
+                out.push_str(eol);
+                continue;
+            }
+        }
+
+        if in_fence.is_none()
+            && let Some(bracket_byte) = find_task_checkbox_byte(line)
+        {
+            if current_task == task_index {
+                let b = line.as_bytes()[bracket_byte + 1];
+                let replacement = if b == b' ' { 'x' } else { ' ' };
+                out.push_str(&line[..bracket_byte + 1]);
+                out.push(replacement);
+                out.push_str(&line[bracket_byte + 2..]);
+                out.push_str(eol);
+                changed = true;
+                current_task += 1;
+                continue;
+            }
+            current_task += 1;
+        }
+
+        out.push_str(line);
+        out.push_str(eol);
+    }
+
+    if changed {
+        Some(out.into_bytes())
+    } else {
+        None
+    }
+}
+
+fn find_task_checkbox_byte(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    // Allow optional leading spaces / blockquote markers.
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'>') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    if matches!(bytes[i], b'-' | b'*' | b'+') {
+        i += 1;
+    } else {
+        let digits_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digits_start || i >= bytes.len() || !matches!(bytes[i], b'.' | b')') {
+            return None;
+        }
+        i += 1;
+    }
+    if i >= bytes.len() || !matches!(bytes[i], b' ' | b'\t') {
+        return None;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i + 2 >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b'['
+        && matches!(bytes[i + 1], b' ' | b'x' | b'X')
+        && bytes[i + 2] == b']'
+        && (i + 3 == bytes.len() || matches!(bytes[i + 3], b' ' | b'\t'))
+    {
+        Some(i)
+    } else {
+        None
+    }
+}
+
 fn sanitize_math_source(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("javascript:")
@@ -835,6 +963,26 @@ fn escape_html(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggle_task_checkbox_preserves_crlf_and_skips_code_fences() {
+        let md = b"# Tasks\r\n\r\n```md\r\n- [ ] fake inside fence\r\n```\r\n\r\n- [ ] First\r\n- [x] Second";
+        let toggled0 = toggle_markdown_task_checkbox(md, 0).expect("task 0 must toggle");
+        assert_eq!(
+            String::from_utf8(toggled0.clone()).unwrap(),
+            "# Tasks\r\n\r\n```md\r\n- [ ] fake inside fence\r\n```\r\n\r\n- [x] First\r\n- [x] Second"
+        );
+        let toggled1 = toggle_markdown_task_checkbox(&toggled0, 1).expect("task 1 must toggle");
+        assert_eq!(
+            String::from_utf8(toggled1).unwrap(),
+            "# Tasks\r\n\r\n```md\r\n- [ ] fake inside fence\r\n```\r\n\r\n- [x] First\r\n- [ ] Second"
+        );
+        assert!(toggle_markdown_task_checkbox(md, 5).is_none());
+
+        let html = render_markdown("- [ ] One\n- [x] Two\n").html;
+        assert!(html.contains("data-task-index=\"0\""));
+        assert!(html.contains("data-task-index=\"1\""));
+    }
 
     #[test]
     fn renders_heading_anchors_internal_links_and_word_count() {

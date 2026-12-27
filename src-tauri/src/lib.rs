@@ -280,6 +280,7 @@ struct IndexedOpenResult {
     indexed_file_id: i64,
     document: RenderedDocument,
     diff: Option<DocumentDiff>,
+    disk_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -288,6 +289,7 @@ struct IndexedReloadResult {
     status: &'static str,
     document: Option<RenderedDocument>,
     diff: Option<DocumentDiff>,
+    disk_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1525,6 +1527,211 @@ async fn remove_project(app: AppHandle, project_id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn toggle_task_checkbox(
+    app: AppHandle,
+    file_id: i64,
+    task_index: usize,
+    expected_hash: String,
+) -> Result<SaveFileResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer indexed. Refresh the list.".to_string())?
+        };
+        let (_, disk_bytes) = md_core::read_file_bytes_contained(
+            &target.canonical_path,
+            Some(&target.project_root),
+            false,
+            md_core::MAX_RENDER_BYTES as u64,
+        )
+        .map_err(|err| format!("Could not read file: {err}"))?
+        .ok_or_else(|| "File is missing or unreadable.".to_string())?;
+        let disk_hash = md_core::blake3_hex(&disk_bytes);
+        if disk_hash != expected_hash {
+            return Ok(SaveFileResponse::Conflict {
+                disk_hash,
+                disk_content: None,
+            });
+        }
+        let Some(next_bytes) = md_core::toggle_markdown_task_checkbox(&disk_bytes, task_index)
+        else {
+            return Err(
+                "Checkbox not found in the current file. Reload and try again.".to_string(),
+            );
+        };
+        let (resp, updated_baseline) = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            let mut hist_guard = state
+                .history
+                .lock()
+                .map_err(|_| "History lock failed. Restart the app.".to_string())?;
+            let mut self_writes = state
+                .last_app_written_hash
+                .lock()
+                .map_err(|_| "Internal lock failed. Restart the app.".to_string())?;
+            write_and_sync_file(
+                &db,
+                hist_guard.as_mut(),
+                &mut self_writes,
+                file_id,
+                target.project_id,
+                &target.project_root,
+                &target.canonical_path,
+                &next_bytes,
+                Some(&expected_hash),
+                false,
+            )
+            .map_err(|err| format!("Could not update checkbox: {err}"))?
+        };
+        if let Some(bytes) = updated_baseline
+            && let Ok(mut baselines) = state.session_baselines.lock()
+        {
+            baselines.insert(file_id, bytes);
+        }
+        let _ = app.emit("inbox-updated", ());
+        sync_dock_badge(&app);
+        Ok(resp)
+    })
+    .await
+    .map_err(|err| format!("Could not update checkbox: {err}"))?
+}
+
+fn build_standalone_export_html(title: &str, markdown: &str) -> String {
+    let rendered = md_core::render_markdown(markdown);
+    let safe_title = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let fm_block = rendered
+        .front_matter
+        .as_deref()
+        .map(|fm| {
+            let escaped = fm
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            format!(
+                "<details class=\"props\"><summary>Properties</summary><pre>{escaped}</pre></details>"
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{safe_title}</title>\n<style>body{{margin:40px auto;max-width:72ch;padding:0 24px;font:16px/1.6 Charter,ui-serif,Georgia,serif;color:#1d1d1f;background:#fff}}pre,code{{font-family:ui-monospace,Menlo,monospace;font-size:0.9em}}pre{{padding:12px;border:1px solid #e3e3e5;border-radius:6px;background:#fafafa;overflow-x:auto}}table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #e3e3e5;padding:6px 10px;text-align:left}}.markdown-alert{{margin:16px 0;padding:8px 16px;border-left:3px solid #5f5f66;background:#fafafa}}.props{{margin:0 0 16px;border:1px solid #e3e3e5;border-radius:6px;background:#fafafa;font:12px/1.5 -apple-system,sans-serif}}.props summary{{padding:6px 12px;cursor:pointer;color:#5f5f66}}.props pre{{margin:0;border:0;border-top:1px solid #e3e3e5;border-radius:0}}.footnotes{{margin-top:32px;padding-top:12px;border-top:1px solid #e3e3e5;font-size:0.88em;color:#5f5f66}}</style>\n</head>\n<body>\n{fm_block}\n{}\n</body>\n</html>\n",
+        rendered.html
+    )
+}
+
+#[tauri::command]
+async fn export_document_html(
+    app: AppHandle,
+    indexed_file_id: Option<i64>,
+    session_file_id: Option<u64>,
+) -> Result<bool, String> {
+    let (title, raw_bytes) = tauri::async_runtime::spawn_blocking({
+        let app = app.clone();
+        move || {
+            let state = app.state::<AppState>();
+            if let Some(fid) = indexed_file_id {
+                let target = {
+                    let db = state
+                        .db
+                        .lock()
+                        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+                    db.get_file_target(fid)
+                        .map_err(|err| format!("Could not look up file: {err}"))?
+                        .ok_or_else(|| "File is no longer indexed.".to_string())?
+                };
+                let (_, bytes) = md_core::read_file_bytes_contained(
+                    &target.canonical_path,
+                    Some(&target.project_root),
+                    false,
+                    md_core::MAX_RENDER_BYTES as u64,
+                )
+                .map_err(|err| format!("Could not read file: {err}"))?
+                .ok_or_else(|| "File is missing or unreadable.".to_string())?;
+                let name = target
+                    .canonical_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".to_string());
+                Ok::<_, String>((name, bytes))
+            } else if let Some(sid) = session_file_id {
+                let path = state
+                    .registry
+                    .lock()
+                    .map_err(|_| "Internal lock failed.".to_string())?
+                    .canonical_path(FileId(sid))
+                    .map(|p| p.to_path_buf())
+                    .ok_or_else(|| "File is no longer open.".to_string())?;
+                let bytes =
+                    std::fs::read(&path).map_err(|err| format!("Could not read file: {err}"))?;
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".to_string());
+                Ok((name, bytes))
+            } else {
+                Err("No open document to export.".to_string())
+            }
+        }
+    })
+    .await
+    .map_err(|err| format!("Export failed: {err}"))??;
+
+    let default_name = format!("{title}.html");
+    let app_for_dialog = app.clone();
+    let dest = tauri::async_runtime::spawn_blocking(move || {
+        app_for_dialog
+            .dialog()
+            .file()
+            .set_file_name(&default_name)
+            .add_filter("HTML", &["html"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|err| format!("Save dialog failed: {err}"))?;
+
+    let Some(file_path) = dest else {
+        return Ok(false);
+    };
+    let out_path = file_path
+        .into_path()
+        .map_err(|_| "Selected export path is not writable.".to_string())?;
+    let markdown = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let html = build_standalone_export_html(&title, &markdown);
+    std::fs::write(&out_path, html).map_err(|err| format!("Could not write HTML export: {err}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn print_document(app: AppHandle) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    let app_for_main = app.clone();
+    app.run_on_main_thread(move || {
+        let res = match app_for_main.get_webview_window("main") {
+            Some(window) => window.print().map_err(|err| format!("Print failed: {err}")),
+            None => Err("Main window is unavailable.".to_string()),
+        };
+        let _ = tx.send(res);
+    })
+    .map_err(|err| format!("Could not open print dialog: {err}"))?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|err| format!("Could not open print dialog: {err}"))?
+        .map_err(|_| "Print dialog interrupted.".to_string())?
+}
+
+#[tauri::command]
 async fn resolve_relative_link(
     app: AppHandle,
     indexed_file_id: i64,
@@ -1629,6 +1836,7 @@ async fn open_indexed_file(
             .ok()
             .and_then(|g| g.as_ref()?.is_enabled().ok())
             .unwrap_or(false);
+        let opened_hash = opened.raw_bytes.as_deref().map(md_core::blake3_hex);
         let (diff, baseline_to_store) = {
             let db = state
                 .db
@@ -1706,6 +1914,7 @@ async fn open_indexed_file(
             indexed_file_id: file_id,
             document: opened.document,
             diff,
+            disk_hash: opened_hash,
         })
     })
     .await
@@ -2018,13 +2227,16 @@ async fn reload_indexed_document(
                 status: "unchanged",
                 document: None,
                 diff: None,
+                disk_hash: None,
             }),
             ReloadResult::Missing => Ok(IndexedReloadResult {
                 status: "missing",
                 document: None,
                 diff: None,
+                disk_hash: None,
             }),
             ReloadResult::Updated { document } => {
+                let reloaded_hash = raw_bytes.as_deref().map(md_core::blake3_hex);
                 let baseline = state
                     .db
                     .lock()
@@ -2066,6 +2278,7 @@ async fn reload_indexed_document(
                     status: "updated",
                     document: Some(document),
                     diff,
+                    disk_hash: reloaded_hash,
                 })
             }
         }
@@ -3591,6 +3804,9 @@ pub fn run() {
             toggle_project_muted,
             remove_project,
             open_indexed_file,
+            toggle_task_checkbox,
+            export_document_html,
+            print_document,
             resolve_relative_link,
             mark_pane_visible_read,
             get_open_panes,
@@ -4136,5 +4352,18 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn standalone_html_export_is_self_contained_and_csp_locked() {
+        let html = build_standalone_export_html(
+            "Report <bad>",
+            "---\ntitle: \"x\"\n---\n\n# Hi\n\n<script>alert(1)</script>\n\n- [x] Done\n",
+        );
+        assert!(html.contains("Content-Security-Policy"));
+        assert!(html.contains("default-src 'none'"));
+        assert!(html.contains("<title>Report &lt;bad&gt;</title>"));
+        assert!(html.contains("<details class=\"props\">"));
+        assert!(!html.to_ascii_lowercase().contains("<script"));
     }
 }

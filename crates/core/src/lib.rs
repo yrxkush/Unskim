@@ -34,6 +34,7 @@ pub use registry::{
 pub use render::{
     Heading, LocalImageRef, MAX_PLAIN_TEXT_BYTES, MAX_RENDER_BYTES, RenderMode, RenderedDocument,
     RenderedMarkdown, render_document_bytes, render_markdown, sanitize_html,
+    toggle_markdown_task_checkbox,
 };
 pub use watcher::{
     DEFAULT_DEBOUNCE, EDITOR_TEMP_PREFIX, ProjectFsEvent, ProjectWatcher, SingleFileWatcher,
