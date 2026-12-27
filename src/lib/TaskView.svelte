@@ -31,6 +31,7 @@
     focusedPaneId: string | null;
     modifiedAtByFileId?: Record<number, number>;
     translucent?: boolean;
+    flightControlled?: boolean;
     onOpenPane: (paneId: string) => void;
     onClosePane: (paneId: string) => void;
     onReorder: (ids: string[]) => void;
@@ -42,6 +43,7 @@
     focusedPaneId,
     modifiedAtByFileId = {},
     translucent = false,
+    flightControlled = false,
     onOpenPane,
     onClosePane,
     onReorder,
@@ -148,10 +150,50 @@
 
   function taskViewTransition(_node: Element): TransitionConfig {
     return {
-      duration: motionDuration(),
+      duration: flightControlled ? 0 : motionDuration(),
       easing: motionEase,
       css: (t) => `opacity: ${t};`,
     };
+  }
+
+  export function getTileRects(): Map<string, DOMRect> {
+    const out = new Map<string, DOMRect>();
+    for (const [id, el] of tileEls) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) out.set(id, r);
+    }
+    return out;
+  }
+
+  export function setAllTilesFlightHidden(hidden: boolean): void {
+    for (const el of tileEls.values()) {
+      if (hidden) {
+        el.style.transition = "none";
+        el.style.opacity = "0";
+      } else {
+        el.style.transition = "opacity 140ms ease";
+        el.style.opacity = "1";
+        window.setTimeout(() => {
+          if (el.style.opacity === "1") {
+            el.style.transition = "";
+            el.style.opacity = "";
+          }
+        }, 170);
+      }
+    }
+  }
+
+  export function revealTileFromFlight(paneId: string): void {
+    const el = tileEls.get(paneId);
+    if (!el) return;
+    el.style.transition = "opacity 140ms ease";
+    el.style.opacity = "1";
+    window.setTimeout(() => {
+      if (el.style.opacity === "1") {
+        el.style.transition = "";
+        el.style.opacity = "";
+      }
+    }, 170);
   }
 
   onMount(() => {

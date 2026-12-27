@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { onMount, tick } from "svelte";
+  import { flushSync, onMount, tick } from "svelte";
   import Bell from "@lucide/svelte/icons/bell";
   import BellOff from "@lucide/svelte/icons/bell-off";
   import BookOpen from "@lucide/svelte/icons/book-open";
@@ -28,6 +28,10 @@
   import ImportProgressToast from "$lib/ImportProgressToast.svelte";
   import PaneNavigator from "$lib/PaneNavigator.svelte";
   import PerfOverlay from "$lib/PerfOverlay.svelte";
+  import ProxyFlightLayer, {
+    type FlightCardSpec,
+    type FlightRect,
+  } from "$lib/ProxyFlightLayer.svelte";
   import TaskView from "$lib/TaskView.svelte";
   import ToolbarToggle from "$lib/ToolbarToggle.svelte";
   import TiledStrip, { type TiledHeaderContext } from "$lib/TiledStrip.svelte";
@@ -41,6 +45,7 @@
   } from "$lib/autoHideSidebar";
   import { formatDisplayFileName } from "$lib/fileLabels";
   import { extractPlainLines, paneFolderLabel } from "$lib/previewText";
+  import { SPRING_STAGGER_MS, prefersReducedMotion } from "$lib/spring";
   import {
     isNativeMenuOpen,
     showFileListMenu,
@@ -146,7 +151,32 @@
   let visiblePaneIds = $state<string[]>([]);
   let taskViewOpen = $state(false);
   let panesSameWidth = $state(false);
-  let tiledStripRef = $state<{ focusItem: (id: string) => void } | null>(null);
+  let tiledStripRef = $state<{
+    focusItem: (id: string) => void;
+    getCardRect: (id: string) => DOMRect | null;
+    getVisibleCardRects: () => Map<string, DOMRect>;
+    setCardFlightHidden: (id: string, hidden: boolean) => void;
+    setAllCardsFlightHidden: (hidden: boolean) => void;
+    revealCardFromFlight: (key: string) => void;
+  } | null>(null);
+  let taskViewRef = $state<{
+    getTileRects: () => Map<string, DOMRect>;
+    setAllTilesFlightHidden: (hidden: boolean) => void;
+    revealTileFromFlight: (paneId: string) => void;
+  } | null>(null);
+  let flightLayerRef = $state<{
+    launch: (
+      specs: FlightCardSpec[],
+      options?: {
+        onComplete?: () => void;
+        onCardLand?: (id: string) => void;
+        preserveExisting?: boolean;
+      },
+    ) => void;
+    getCurrentRects: () => Map<string, FlightRect>;
+    isRunning: () => boolean;
+    cancel: () => void;
+  } | null>(null);
   let paneCounter = 0;
   let docRenderKey = $state(0);
   let stripHostEl = $state<HTMLDivElement | null>(null);
@@ -939,9 +969,153 @@
     void persistCoreSettings();
   }
 
+  function toFlightRect(r: DOMRect | FlightRect): FlightRect {
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  }
+
+  function findFileRowRect(fileId: number | null): FlightRect | null {
+    if (fileId === null) return null;
+    const el = document.querySelector<HTMLElement>(
+      `.file-row[data-file-id="${fileId}"]`,
+    );
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    return toFlightRect(r);
+  }
+
+  function setTaskViewOpen(next: boolean, focusPaneId?: string): void {
+    if (next && panes.length < 3) return;
+    if (next === taskViewOpen && !focusPaneId) return;
+
+    const liveRects = flightLayerRef?.isRunning()
+      ? flightLayerRef.getCurrentRects()
+      : null;
+    const isRedirect = liveRects !== null && liveRects.size > 0;
+    const paneRects = tiledStripRef?.getVisibleCardRects() ?? new Map<string, DOMRect>();
+    const stripFallback = stripHostEl?.getBoundingClientRect();
+
+    const makeFallbackPaneRect = (idx: number): FlightRect => {
+      if (stripFallback) {
+        return {
+          left: stripFallback.left + Math.min(idx * 448, stripFallback.width - 120),
+          top: stripFallback.top + 8,
+          width: Math.min(440, stripFallback.width),
+          height: Math.max(120, stripFallback.height - 16),
+        };
+      }
+      return { left: 100, top: 80, width: 400, height: 480 };
+    };
+
+    if (next) {
+      if (prefersReducedMotion() || !flightLayerRef) {
+        taskViewOpen = true;
+        return;
+      }
+      const fromMap = new Map<string, FlightRect>();
+      panes.forEach((p, idx) => {
+        const live = liveRects?.get(p.paneId);
+        const raw = paneRects.get(p.paneId);
+        fromMap.set(p.paneId, live ?? (raw ? toFlightRect(raw) : makeFallbackPaneRect(idx)));
+      });
+
+      flushSync(() => {
+        taskViewOpen = true;
+      });
+      taskViewRef?.setAllTilesFlightHidden(true);
+      const tileRects = taskViewRef?.getTileRects() ?? new Map<string, DOMRect>();
+      const specs: FlightCardSpec[] = [];
+      panes.forEach((p, idx) => {
+        const dest = tileRects.get(p.paneId);
+        const from = fromMap.get(p.paneId);
+        if (!dest || !from) return;
+        specs.push({
+          id: p.paneId,
+          title: formatDisplayFileName(p.fileName, p.relPath, p.projectName),
+          subtitle: paneFolderLabel(p),
+          lines: extractPlainLines(p, 4),
+          from,
+          to: toFlightRect(dest),
+          delayMs: isRedirect ? 0 : idx * SPRING_STAGGER_MS,
+        });
+      });
+
+      if (specs.length === 0) {
+        taskViewRef?.setAllTilesFlightHidden(false);
+        return;
+      }
+      flightLayerRef.launch(specs, {
+        onCardLand: (id) => taskViewRef?.revealTileFromFlight(id),
+        onComplete: () => taskViewRef?.setAllTilesFlightHidden(false),
+      });
+      return;
+    }
+
+    // Closing task view (reverses path back to real panes)
+    const tileRects = taskViewRef?.getTileRects() ?? new Map<string, DOMRect>();
+    if (focusPaneId && panes.some((p) => p.paneId === focusPaneId)) {
+      if (minimizedPaneIds.includes(focusPaneId)) {
+        minimizedPaneIds = minimizedPaneIds.filter((id) => id !== focusPaneId);
+      }
+      if (maximizedPaneId !== null && maximizedPaneId !== focusPaneId) {
+        maximizedPaneId = null;
+      }
+      focusedPaneId = focusPaneId;
+      schedulePersistOpenPanes();
+    }
+
+    if (prefersReducedMotion() || !flightLayerRef) {
+      taskViewOpen = false;
+      if (focusPaneId) void tick().then(() => tiledStripRef?.focusItem(focusPaneId));
+      return;
+    }
+
+    const fromMap = new Map<string, FlightRect>();
+    panes.forEach((p, idx) => {
+      const live = liveRects?.get(p.paneId);
+      const raw = tileRects.get(p.paneId);
+      fromMap.set(p.paneId, live ?? (raw ? toFlightRect(raw) : makeFallbackPaneRect(idx)));
+    });
+
+    flushSync(() => {
+      taskViewOpen = false;
+    });
+    if (focusPaneId) tiledStripRef?.focusItem(focusPaneId);
+    const destPaneRects = tiledStripRef?.getVisibleCardRects() ?? paneRects;
+    tiledStripRef?.setAllCardsFlightHidden(true);
+
+    const specs: FlightCardSpec[] = [];
+    panes.forEach((p, idx) => {
+      const dest = destPaneRects.get(p.paneId);
+      const from = fromMap.get(p.paneId);
+      if (!from) return;
+      specs.push({
+        id: p.paneId,
+        title: formatDisplayFileName(p.fileName, p.relPath, p.projectName),
+        subtitle: paneFolderLabel(p),
+        lines: extractPlainLines(p, 4),
+        from,
+        to: dest ? toFlightRect(dest) : makeFallbackPaneRect(idx),
+        delayMs: isRedirect ? 0 : idx * SPRING_STAGGER_MS,
+      });
+    });
+
+    if (specs.length === 0) {
+      tiledStripRef?.setAllCardsFlightHidden(false);
+      return;
+    }
+    flightLayerRef.launch(specs, {
+      onCardLand: (id) => tiledStripRef?.revealCardFromFlight(id),
+      onComplete: () => tiledStripRef?.setAllCardsFlightHidden(false),
+    });
+  }
+
   function jumpToPane(paneId: string): void {
     if (!panes.some((p) => p.paneId === paneId)) return;
-    taskViewOpen = false;
+    if (taskViewOpen) {
+      setTaskViewOpen(false, paneId);
+      return;
+    }
     if (minimizedPaneIds.includes(paneId)) {
       minimizedPaneIds = minimizedPaneIds.filter((id) => id !== paneId);
     }
@@ -1317,6 +1491,7 @@
     }
 
     const row = findFileRow(fileId);
+    const sourceRowRect = !taskViewOpen ? findFileRowRect(fileId) : null;
     const created = createEmptyPane({
       indexedFileId: fileId,
       projectName: row?.projectName ?? fallbackMeta?.projectName ?? "",
@@ -1325,16 +1500,55 @@
       navHistory: [fileId],
       navIndex: 0,
     });
-    if (mode === "beside" && focusedPaneId !== null) {
-      const idx = panes.findIndex((p) => p.paneId === focusedPaneId);
-      const next = [...panes];
-      next.splice(idx >= 0 ? idx + 1 : next.length, 0, created);
-      panes = next;
+    const nextPanes =
+      mode === "beside" && focusedPaneId !== null
+        ? (() => {
+            const idx = panes.findIndex((p) => p.paneId === focusedPaneId);
+            const next = [...panes];
+            next.splice(idx >= 0 ? idx + 1 : next.length, 0, created);
+            return next;
+          })()
+        : [...panes, created];
+
+    if (sourceRowRect && !prefersReducedMotion() && flightLayerRef) {
+      flushSync(() => {
+        panes = nextPanes;
+        if (maximizedPaneId !== null) maximizedPaneId = null;
+        focusedPaneId = created.paneId;
+      });
+      tiledStripRef?.setCardFlightHidden(created.paneId, true);
+      const destRect = tiledStripRef?.getCardRect(created.paneId);
+      if (destRect && destRect.width > 0 && destRect.height > 0) {
+        flightLayerRef.launch(
+          [
+            {
+              id: `open-${created.paneId}`,
+              title: formatDisplayFileName(
+                created.fileName,
+                created.relPath,
+                created.projectName,
+              ),
+              subtitle: paneFolderLabel(created),
+              lines: row?.previewText ? [row.previewText] : [],
+              from: sourceRowRect,
+              to: toFlightRect(destRect),
+              delayMs: 0,
+            },
+          ],
+          {
+            preserveExisting: true,
+            onCardLand: () => tiledStripRef?.revealCardFromFlight(created.paneId),
+            onComplete: () => tiledStripRef?.revealCardFromFlight(created.paneId),
+          },
+        );
+      } else {
+        tiledStripRef?.revealCardFromFlight(created.paneId);
+      }
     } else {
-      panes = [...panes, created];
+      panes = nextPanes;
+      if (maximizedPaneId !== null) maximizedPaneId = null;
+      focusedPaneId = created.paneId;
     }
-    if (maximizedPaneId !== null) maximizedPaneId = null;
-    focusedPaneId = created.paneId;
     await loadIndexedIntoPane(created.paneId, fileId, fallbackMeta, false, forceDiff);
   }
 
@@ -1485,6 +1699,12 @@
     }
     const idx = panes.findIndex((p) => p.paneId === paneId);
     if (idx === -1) return;
+    const closingPane = panes[idx];
+    const fromRectRaw = taskViewOpen
+      ? taskViewRef?.getTileRects().get(paneId) ?? null
+      : tiledStripRef?.getCardRect(paneId) ?? null;
+    const destRowRect = findFileRowRect(closingPane.indexedFileId);
+
     const nextPanes = panes.filter((p) => p.paneId !== paneId);
     panes = nextPanes;
     minimizedPaneIds = minimizedPaneIds.filter((id) => id !== paneId);
@@ -1492,6 +1712,34 @@
     if (focusedPaneId === paneId) {
       const fallback = nextPanes[Math.min(idx, nextPanes.length - 1)] ?? null;
       focusedPaneId = fallback?.paneId ?? null;
+    }
+
+    if (fromRectRaw && !prefersReducedMotion() && flightLayerRef) {
+      const fromRect = toFlightRect(fromRectRaw);
+      const toRect: FlightRect = destRowRect ?? {
+        left: fromRect.left + fromRect.width * 0.1,
+        top: fromRect.top + fromRect.height * 0.1,
+        width: Math.max(40, fromRect.width * 0.8),
+        height: Math.max(40, fromRect.height * 0.8),
+      };
+      flightLayerRef.launch(
+        [
+          {
+            id: `close-${paneId}`,
+            title: formatDisplayFileName(
+              closingPane.fileName,
+              closingPane.relPath,
+              closingPane.projectName,
+            ),
+            subtitle: paneFolderLabel(closingPane),
+            lines: extractPlainLines(closingPane, 4),
+            from: fromRect,
+            to: toRect,
+            targetOpacity: 0,
+          },
+        ],
+        { preserveExisting: true },
+      );
     }
     void flushPersistOpenPanes();
   }
@@ -3229,7 +3477,7 @@
       }
       if (taskViewOpen) {
         event.preventDefault();
-        taskViewOpen = false;
+        setTaskViewOpen(false);
         return;
       }
       if (focusedPane?.editMode) {
@@ -3330,7 +3578,7 @@
       if (key.toLowerCase() === "o" && event.shiftKey && !event.altKey) {
         if (panes.length >= 3 && !compareOpen) {
           event.preventDefault();
-          taskViewOpen = !taskViewOpen;
+          setTaskViewOpen(!taskViewOpen);
         }
         return;
       }
@@ -4176,7 +4424,7 @@
           <button
             type="button"
             class={["icon-btn", { active: taskViewOpen }]}
-            onclick={() => (taskViewOpen = !taskViewOpen)}
+            onclick={() => setTaskViewOpen(!taskViewOpen)}
             aria-label="Task view"
             aria-pressed={taskViewOpen}
             title="Task view (⇧⌘O)"
@@ -4307,14 +4555,16 @@
 
     {#if taskViewOpen && panes.length >= 3}
       <TaskView
+        bind:this={taskViewRef}
         {panes}
         {focusedPaneId}
         {modifiedAtByFileId}
         translucent={readerTranslucent}
+        flightControlled={true}
         onOpenPane={jumpToPane}
         onClosePane={requestClosePane}
         onReorder={handleReorderPanes}
-        onCloseView={() => (taskViewOpen = false)}
+        onCloseView={() => setTaskViewOpen(false)}
       />
     {/if}
 
@@ -5163,6 +5413,7 @@
 {/if}
 
 <Tooltip />
+<ProxyFlightLayer bind:this={flightLayerRef} translucent={readerTranslucent} />
 <PerfOverlay visible={perfOverlayOpen} />
 
 <style>
