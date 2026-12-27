@@ -158,8 +158,10 @@
   let taskViewOpen = $state(false);
   let taskViewMounted = $state(false);
   let taskViewMorphing = $state(false);
+  let taskViewReturnPaneId = $state<string | null>(null);
   let panesSameWidth = $state(false);
   let tiledStripRef = $state<{
+    centerPane: (id: string, instant?: boolean) => void;
     focusItem: (id: string) => void;
     focusItemInstant: (id: string) => void;
     getCardRect: (id: string) => DOMRect | null;
@@ -1157,18 +1159,29 @@
     return pairs;
   }
 
+  function centerPane(paneId: string, instant = false): void {
+    if (!panes.some((p) => p.paneId === paneId)) return;
+    tiledStripRef?.centerPane(paneId, instant);
+  }
+
   function setTaskViewOpen(next: boolean, focusPaneId?: string): void {
     if (next && panes.length < 3) return;
     if (next === taskViewOpen && !focusPaneId) return;
 
-    if (focusPaneId && panes.some((p) => p.paneId === focusPaneId)) {
-      if (minimizedPaneIds.includes(focusPaneId)) {
-        minimizedPaneIds = minimizedPaneIds.filter((id) => id !== focusPaneId);
+    if (next) {
+      taskViewReturnPaneId = focusedPaneId;
+    }
+    const targetPaneId =
+      focusPaneId ?? (!next ? taskViewReturnPaneId ?? focusedPaneId ?? undefined : undefined);
+
+    if (targetPaneId && panes.some((p) => p.paneId === targetPaneId)) {
+      if (minimizedPaneIds.includes(targetPaneId)) {
+        minimizedPaneIds = minimizedPaneIds.filter((id) => id !== targetPaneId);
       }
-      if (maximizedPaneId !== null && maximizedPaneId !== focusPaneId) {
+      if (maximizedPaneId !== null && maximizedPaneId !== targetPaneId) {
         maximizedPaneId = null;
       }
-      focusedPaneId = focusPaneId;
+      focusedPaneId = targetPaneId;
       schedulePersistOpenPanes();
     }
 
@@ -1176,8 +1189,8 @@
       cancelTaskMorph();
       taskViewOpen = next;
       taskViewMounted = next;
-      if (!next && focusPaneId) {
-        void tick().then(() => tiledStripRef?.focusItemInstant(focusPaneId));
+      if (!next && targetPaneId) {
+        void tick().then(() => centerPane(targetPaneId, true));
       }
       return;
     }
@@ -1208,16 +1221,19 @@
       return;
     }
 
-    // Closing Task View: keep TaskView mounted & inert until real panes finish zooming back.
+    // Closing Task View: clear flight overflow first so centerPane sets real scrollLeft while still covered.
+    tiledStripRef?.clearAllFlightStyles();
+    taskViewRef?.clearAllFlightStyles();
+    if (targetPaneId) {
+      centerPane(targetPaneId, true);
+    }
     flushSync(() => {
       taskViewOpen = false;
       taskViewMorphing = true;
     });
-    if (focusPaneId) {
-      tiledStripRef?.focusItemInstant(focusPaneId);
+    if (targetPaneId) {
+      centerPane(targetPaneId, true);
     }
-    tiledStripRef?.clearAllFlightStyles();
-    taskViewRef?.clearAllFlightStyles();
     const pairs = buildTaskMorphPairs();
     tiledStripRef?.setFlightMode(true);
     taskViewRef?.setFlightInteractive(false);
@@ -1240,7 +1256,7 @@
     }
     focusedPaneId = paneId;
     schedulePersistOpenPanes();
-    void tick().then(() => tiledStripRef?.focusItem(paneId));
+    void tick().then(() => centerPane(paneId));
   }
 
   async function setSortBy(next: SortMode): Promise<void> {
@@ -1422,6 +1438,7 @@
       maximizedPaneId = null;
     }
     schedulePersistOpenPanes();
+    void tick().then(() => centerPane(pane.paneId));
   }
 
   function findFileRow(fileId: number): FileRow | null {
@@ -1615,7 +1632,7 @@
       navHistory: [fileId],
       navIndex: 0,
     });
-    if (mode === "beside" && focusedPaneId !== null) {
+    if (focusedPaneId !== null) {
       const idx = panes.findIndex((p) => p.paneId === focusedPaneId);
       const next = [...panes];
       next.splice(idx >= 0 ? idx + 1 : next.length, 0, created);
@@ -1625,6 +1642,7 @@
     }
     if (maximizedPaneId !== null) maximizedPaneId = null;
     focusedPaneId = created.paneId;
+    void tick().then(() => centerPane(created.paneId));
     await loadIndexedIntoPane(created.paneId, fileId, fallbackMeta, false, forceDiff);
   }
 
@@ -4742,6 +4760,7 @@
             panesSameWidth = next;
           }}
           singleFill={true}
+          centerPadding={true}
           minWidth={320}
           defaultWidth={440}
           activeId={focusedPaneId}

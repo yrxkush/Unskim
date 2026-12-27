@@ -73,6 +73,7 @@
     sameWidth?: boolean;
     onSameWidthChange?: (next: boolean) => void;
     singleFill?: boolean;
+    centerPadding?: boolean;
     minWidth?: number;
     defaultWidth?: number;
     maxWidth?: number;
@@ -101,6 +102,7 @@
     sameWidth,
     onSameWidthChange,
     singleFill = false,
+    centerPadding = false,
     minWidth = 320,
     defaultWidth = 336,
     maxWidth = 1200,
@@ -220,8 +222,13 @@
   );
   let minimizedKeySet = $derived(new Set(minimizedIds.map((id) => toKey(id))));
   let maxKey = $derived(maximizedId !== null ? toKey(maximizedId) : null);
+  let renderedMaxKey = $state<string | null>(null);
+  let maxAnimToken = 0;
+  let maxAnimations: Animation[] = [];
+  let preMaxScrollLeft: number | null = null;
   let hasActiveMaximize = $derived(
-    maxKey !== null && items.some((item) => toKey(getId(item)) === maxKey),
+    renderedMaxKey !== null &&
+      items.some((item) => toKey(getId(item)) === renderedMaxKey),
   );
   let isSingleFillActive = $derived(
     singleFill &&
@@ -234,7 +241,7 @@
       const id = getId(item);
       const key = toKey(id);
       const isMinimized = minimizedKeySet.has(key);
-      const isMaximized = hasActiveMaximize && maxKey === key;
+      const isMaximized = hasActiveMaximize && renderedMaxKey === key;
       const isHiddenByMax = hasActiveMaximize && !isMaximized;
       const isFullWidth = isMaximized || isSingleFillActive;
       const isActive = activeId !== null && toKey(activeId) === key;
@@ -404,14 +411,120 @@
     saveWidthPrefs();
   }
 
-  function scrollCardIntoView(key: string): void {
-    const el = cardEls.get(key);
-    if (!el) return;
-    el.scrollIntoView({
-      inline: "nearest",
-      block: "nearest",
-      behavior: prefersReducedMotion() ? "auto" : "smooth",
+  let stageScrollLeft = $state(0);
+  let stageClientWidth = $state(1200);
+  let scrollSpring: Spring = { x: 0, v: 0 };
+  let scrollSpringTarget = 0;
+  let stopScrollLoop: (() => void) | null = null;
+
+  let stripPads = $derived.by(() => {
+    if (
+      !centerPadding ||
+      hasActiveMaximize ||
+      isSingleFillActive ||
+      renderedItems.length === 0
+    ) {
+      return { start: 0, end: 0 };
+    }
+    const first = renderedItems[0];
+    const last = renderedItems[renderedItems.length - 1];
+    const firstW = first.isMinimized ? 36 : first.width;
+    const lastW = last.isMinimized ? 36 : last.width;
+    return {
+      start: Math.max(0, Math.round((stageClientWidth - firstW) / 2 - 8)),
+      end: Math.max(0, Math.round((stageClientWidth - lastW) / 2 - 8)),
+    };
+  });
+
+  function stopScrollSpring(): void {
+    if (stopScrollLoop) {
+      stopScrollLoop();
+      stopScrollLoop = null;
+    }
+  }
+
+  function computeCenteredScrollLeft(key: string): number | null {
+    if (!stageEl) return null;
+    const idx = renderedItems.findIndex((entry) => entry.key === key);
+    if (idx === -1) return null;
+    const clientW = stageEl.clientWidth || stageClientWidth;
+    if (clientW <= 0) return null;
+    let cursor = 8 + stripPads.start;
+    let targetLeft = cursor;
+    let targetW = 0;
+    for (let i = 0; i < renderedItems.length; i++) {
+      const w = renderedItems[i].isMinimized ? 36 : renderedItems[i].width;
+      if (i === idx) {
+        targetLeft = cursor;
+        targetW = w;
+      }
+      cursor += w + 8;
+    }
+    const expectedScrollWidth = cursor - 8 + stripPads.end + 8;
+    const maxScroll = Math.max(
+      0,
+      Math.max(stageEl.scrollWidth, expectedScrollWidth) - clientW,
+    );
+    const center = targetLeft + targetW / 2;
+    return Math.max(0, Math.min(maxScroll, Math.round(center - clientW / 2)));
+  }
+
+  function scrollCardIntoView(key: string, instant = false): void {
+    if (!stageEl || hasActiveMaximize || isSingleFillActive) return;
+    if (!centerPadding) {
+      const el = cardEls.get(key);
+      if (!el) return;
+      el.scrollIntoView({
+        inline: "nearest",
+        block: "nearest",
+        behavior: instant || prefersReducedMotion() ? "auto" : "smooth",
+      });
+      return;
+    }
+    const target = computeCenteredScrollLeft(key);
+    if (target === null) return;
+    if (instant || prefersReducedMotion()) {
+      stopScrollSpring();
+      stageEl.scrollLeft = target;
+      stageScrollLeft = target;
+      scrollSpring = { x: target, v: 0 };
+      scrollSpringTarget = target;
+      return;
+    }
+    // Redirect smoothly mid-way using critically damped spring (bounce = 0, no overshoot).
+    scrollSpringTarget = target;
+    if (stopScrollLoop) return;
+    scrollSpring = { x: stageEl.scrollLeft, v: 0 };
+    stopScrollLoop = scheduleSpringTask((dt) => {
+      if (!stageEl) {
+        stopScrollLoop = null;
+        return false;
+      }
+      stepSpring(scrollSpring, scrollSpringTarget, 0.28, 0, dt);
+      if (isSpringSettled(scrollSpring, scrollSpringTarget, 0.5, 2)) {
+        stageEl.scrollLeft = scrollSpringTarget;
+        stageScrollLeft = scrollSpringTarget;
+        scrollSpring = { x: scrollSpringTarget, v: 0 };
+        stopScrollLoop = null;
+        return false;
+      }
+      const next = Math.max(0, scrollSpring.x);
+      stageEl.scrollLeft = next;
+      stageScrollLeft = next;
+      return true;
     });
+  }
+
+  function cancelMaxAnimations(): void {
+    maxAnimToken += 1;
+    for (const anim of maxAnimations) {
+      try {
+        anim.cancel();
+      } catch {
+        // Ignore finished animations.
+      }
+    }
+    maxAnimations = [];
   }
 
   function paneTransition(_node: Element): TransitionConfig {
@@ -424,10 +537,11 @@
     };
   }
 
-  // FLIP transform springs for minimise/restore (avoids animating `width` and reflowing 7 panes).
+  // FLIP transform springs for minimise/restore (keeps the toggled pane's centre pinned while neighbours close the gap).
   const flipSprings = new Map<string, Spring>();
   let stopFlipLoop: (() => void) | null = null;
   let lastMinimizedSig = "";
+  let prevMinimizedKeys = new Set<string>();
 
   function kickFlipLoop(): void {
     if (stopFlipLoop) return;
@@ -465,19 +579,27 @@
     const sig = minimizedIds.map((id) => toKey(id)).join("\0");
     if (sig === lastMinimizedSig) return;
     const isInitial = lastMinimizedSig === "";
+    const oldSet = prevMinimizedKeys;
+    const newSet = new Set(minimizedIds.map((id) => toKey(id)));
     lastMinimizedSig = sig;
+    prevMinimizedKeys = newSet;
     if (isInitial || prefersReducedMotion() || activeDrag !== null) return;
 
-    const prevLefts = new Map<string, number>();
+    const prevRects = new Map<string, { left: number; center: number }>();
     for (const [key, el] of cardEls) {
-      prevLefts.set(key, el.offsetLeft);
+      const r = el.getBoundingClientRect();
+      prevRects.set(key, { left: r.left, center: r.left + r.width / 2 });
     }
     void tick().then(() => {
       let started = false;
-      for (const [key, prevLeft] of prevLefts) {
+      for (const [key, prev] of prevRects) {
         const el = cardEls.get(key);
         if (!el) continue;
-        const dx = prevLeft - el.offsetLeft;
+        const r = el.getBoundingClientRect();
+        const toggled = oldSet.has(key) !== newSet.has(key);
+        const dx = toggled
+          ? prev.center - (r.left + r.width / 2)
+          : prev.left - r.left;
         const existing = flipSprings.get(key);
         if (Math.abs(dx) < 0.5 && !existing) continue;
         const spring: Spring = existing
@@ -491,22 +613,167 @@
     });
   });
 
-  export function focusItem(id: Id): void {
+  // Maximise/restore transitions: neighbours slide off left/right and target grows via clip-path without scaling text.
+  $effect(() => {
+    const target = maxKey;
+    const current = untrack(() => renderedMaxKey);
+    if (target === current) return;
+
+    cancelMaxAnimations();
+    const token = maxAnimToken;
+    const reduced = prefersReducedMotion() || !stageEl;
+
+    if (target !== null) {
+      // Maximising
+      const stageRect = stageEl?.getBoundingClientRect() ?? null;
+      const targetEl = cardEls.get(target) ?? null;
+      const targetRect = targetEl?.getBoundingClientRect() ?? null;
+      if (stageEl) {
+        preMaxScrollLeft = stageEl.scrollLeft;
+        stopScrollSpring();
+      }
+      if (reduced || !stageRect || !targetEl || !targetRect) {
+        renderedMaxKey = target;
+        return;
+      }
+      const targetIdx = renderedItems.findIndex((entry) => entry.key === target);
+      const anims: Animation[] = [];
+      for (let i = 0; i < renderedItems.length; i++) {
+        if (i === targetIdx) continue;
+        const el = cardEls.get(renderedItems[i].key);
+        if (!el || typeof el.animate !== "function") continue;
+        const r = el.getBoundingClientRect();
+        if (r.right < stageRect.left || r.left > stageRect.right) continue;
+        const dir = i < targetIdx ? -1 : 1;
+        const dist =
+          dir < 0
+            ? Math.max(120, targetRect.left - stageRect.left + 24)
+            : Math.max(120, stageRect.right - targetRect.right + 24);
+        anims.push(
+          el.animate(
+            [
+              { transform: "translate3d(0, 0, 0)", opacity: 1 },
+              {
+                transform: `translate3d(${(dir * dist).toFixed(1)}px, 0, 0)`,
+                opacity: 0,
+              },
+            ],
+            {
+              duration: 180,
+              easing: "cubic-bezier(0.2, 0, 0, 1)",
+              fill: "forwards",
+            },
+          ),
+        );
+      }
+      maxAnimations = anims;
+      const applyMax = () => {
+        if (maxAnimToken !== token) return;
+        for (const a of anims) {
+          try {
+            a.cancel();
+          } catch {}
+        }
+        maxAnimations = [];
+        flushSync(() => {
+          renderedMaxKey = target;
+        });
+        const grownEl = cardEls.get(target);
+        if (grownEl && typeof grownEl.animate === "function") {
+          const nextRect = grownEl.getBoundingClientRect();
+          const leftInset = Math.max(0, targetRect.left - nextRect.left);
+          const rightInset = Math.max(0, nextRect.right - targetRect.right);
+          if (leftInset > 1 || rightInset > 1) {
+            const grow = grownEl.animate(
+              [
+                {
+                  clipPath: `inset(0 ${rightInset.toFixed(1)}px 0 ${leftInset.toFixed(1)}px round 8px)`,
+                },
+                { clipPath: "inset(0 0 0 0 round 8px)" },
+              ],
+              { duration: 200, easing: "cubic-bezier(0.2, 0, 0, 1)" },
+            );
+            maxAnimations = [grow];
+            void grow.finished
+              .catch(() => {})
+              .then(() => {
+                if (maxAnimToken === token) maxAnimations = [];
+              });
+          }
+        }
+      };
+      if (anims.length === 0) {
+        applyMax();
+      } else {
+        void Promise.all(anims.map((a) => a.finished.catch(() => {}))).then(
+          applyMax,
+        );
+      }
+      return;
+    }
+
+    // Restoring from maximise back to exact scrollLeft and position.
+    const savedScroll = preMaxScrollLeft;
+    preMaxScrollLeft = null;
+    flushSync(() => {
+      renderedMaxKey = null;
+    });
+    if (stageEl && savedScroll !== null) {
+      stageEl.scrollLeft = savedScroll;
+      stageScrollLeft = savedScroll;
+      scrollSpring = { x: savedScroll, v: 0 };
+      scrollSpringTarget = savedScroll;
+    }
+    if (reduced || !stageEl) return;
+    const stageRect = stageEl.getBoundingClientRect();
+    const targetIdx =
+      current !== null
+        ? renderedItems.findIndex((entry) => entry.key === current)
+        : -1;
+    const anims: Animation[] = [];
+    for (let i = 0; i < renderedItems.length; i++) {
+      if (i === targetIdx) continue;
+      const el = cardEls.get(renderedItems[i].key);
+      if (!el || typeof el.animate !== "function") continue;
+      const r = el.getBoundingClientRect();
+      if (r.right < stageRect.left || r.left > stageRect.right) continue;
+      const dir = targetIdx !== -1 && i < targetIdx ? -1 : 1;
+      const dist = Math.min(360, Math.max(120, stageRect.width * 0.35));
+      anims.push(
+        el.animate(
+          [
+            {
+              transform: `translate3d(${(dir * dist).toFixed(1)}px, 0, 0)`,
+              opacity: 0,
+            },
+            { transform: "translate3d(0, 0, 0)", opacity: 1 },
+          ],
+          { duration: 220, easing: "cubic-bezier(0.2, 0, 0, 1)" },
+        ),
+      );
+    }
+    maxAnimations = anims;
+    if (anims.length > 0) {
+      void Promise.all(anims.map((a) => a.finished.catch(() => {}))).then(
+        () => {
+          if (maxAnimToken === token) maxAnimations = [];
+        },
+      );
+    }
+  });
+
+  export function centerPane(id: Id, instant = false): void {
     const key = toKey(id);
     lastScrolledActiveKey = key;
-    scrollCardIntoView(key);
+    scrollCardIntoView(key, instant);
+  }
+
+  export function focusItem(id: Id): void {
+    centerPane(id, false);
   }
 
   export function focusItemInstant(id: Id): void {
-    const key = toKey(id);
-    lastScrolledActiveKey = key;
-    const el = cardEls.get(key);
-    if (!el) return;
-    el.scrollIntoView({
-      inline: "nearest",
-      block: "nearest",
-      behavior: "auto",
-    });
+    centerPane(id, true);
   }
 
   export function getScrollBody(id: Id): HTMLElement | null {
@@ -542,16 +809,47 @@
     return stageEl ? stageEl.getBoundingClientRect() : null;
   }
 
+  let flightSavedScrollLeft: number | null = null;
+
   export function setFlightMode(active: boolean): void {
     if (!stageEl) return;
-    stageEl.style.overflow = active ? "visible" : "";
-    stageEl.style.background = active ? "transparent" : "";
+    if (active) {
+      if (flightSavedScrollLeft === null) {
+        flightSavedScrollLeft = stageEl.scrollLeft;
+      }
+      const saved = flightSavedScrollLeft;
+      stageEl.style.overflow = "visible";
+      stageEl.style.background = "transparent";
+      if (rowEl) {
+        rowEl.style.transform =
+          saved > 0 ? `translate3d(-${saved.toFixed(2)}px, 0, 0)` : "";
+      }
+    } else {
+      const saved = flightSavedScrollLeft;
+      flightSavedScrollLeft = null;
+      if (rowEl) rowEl.style.transform = "";
+      stageEl.style.overflow = "";
+      stageEl.style.background = "";
+      if (saved !== null) {
+        stageEl.scrollLeft = saved;
+        stageScrollLeft = saved;
+      }
+    }
   }
 
   export function clearAllFlightStyles(): void {
+    const saved = flightSavedScrollLeft;
+    flightSavedScrollLeft = null;
+    if (rowEl) {
+      rowEl.style.transform = "";
+    }
     if (stageEl) {
       stageEl.style.overflow = "";
       stageEl.style.background = "";
+      if (saved !== null) {
+        stageEl.scrollLeft = saved;
+        stageScrollLeft = saved;
+      }
     }
     for (const el of cardEls.values()) {
       el.style.transform = "";
@@ -1363,6 +1661,9 @@
     }
     resizeState = null;
     saveWidthPrefs();
+    if (centerPadding && activeId !== null) {
+      void tick().then(() => centerPane(activeId, false));
+    }
   }
 
   function handleResizeKeydown(
@@ -1468,9 +1769,6 @@
     }
   });
 
-  let stageScrollLeft = $state(0);
-  let stageClientWidth = $state(1200);
-
   let renderWindowRange = $derived.by(() => {
     if (hasActiveMaximize || isSingleFillActive) {
       return { start: 0, end: renderedItems.length - 1 };
@@ -1479,7 +1777,7 @@
     if (n === 0) return { start: 0, end: -1 };
     const leftEdge = stageScrollLeft;
     const rightEdge = stageScrollLeft + Math.max(320, stageClientWidth);
-    let cursor = 0;
+    let cursor = 8 + stripPads.start;
     let firstVis = -1;
     let lastVis = -1;
     for (let i = 0; i < n; i++) {
@@ -1502,14 +1800,35 @@
   });
 
   onMount(() => {
+    let lastClientW = 0;
     const updateMetrics = () => {
       if (!stageEl) return;
+      const nextW = stageEl.clientWidth || 1200;
+      const changed = lastClientW !== nextW;
+      lastClientW = nextW;
       stageScrollLeft = stageEl.scrollLeft;
-      stageClientWidth = stageEl.clientWidth || 1200;
+      stageClientWidth = nextW;
+      if (
+        changed &&
+        centerPadding &&
+        activeId !== null &&
+        activeDrag === null &&
+        resizeState === null &&
+        !hasActiveMaximize
+      ) {
+        void tick().then(() => {
+          if (activeId !== null && !hasActiveMaximize) {
+            scrollCardIntoView(toKey(activeId), true);
+          }
+        });
+      }
     };
     const onScroll = () => {
       if (!stageEl) return;
       stageScrollLeft = stageEl.scrollLeft;
+    };
+    const onUserIntent = () => {
+      stopScrollSpring();
     };
     const ro =
       typeof ResizeObserver !== "undefined"
@@ -1518,11 +1837,19 @@
     if (stageEl) {
       updateMetrics();
       stageEl.addEventListener("scroll", onScroll, { passive: true });
+      stageEl.addEventListener("wheel", onUserIntent, { passive: true });
+      stageEl.addEventListener("pointerdown", onUserIntent, { passive: true });
+      stageEl.addEventListener("touchstart", onUserIntent, { passive: true });
       ro?.observe(stageEl);
     }
     return () => {
       stageEl?.removeEventListener("scroll", onScroll);
+      stageEl?.removeEventListener("wheel", onUserIntent);
+      stageEl?.removeEventListener("pointerdown", onUserIntent);
+      stageEl?.removeEventListener("touchstart", onUserIntent);
       ro?.disconnect();
+      stopScrollSpring();
+      cancelMaxAnimations();
       if (activeDrag) cancelSettleAnimations(activeDrag);
       clearAllDragListeners();
       activeDrag = null;
@@ -1560,6 +1887,8 @@
         "cards-row",
         (hasActiveMaximize || isSingleFillActive) && "cards-row-fill",
       ]}
+      style:padding-left={stripPads.start > 0 ? `${stripPads.start}px` : undefined}
+      style:padding-right={stripPads.end > 0 ? `${stripPads.end}px` : undefined}
       bind:this={rowEl}
     >
       {#each renderedItems as entry (entry.id)}
