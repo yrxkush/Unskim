@@ -22,6 +22,8 @@ pub const MAX_FONT_SIZE: u32 = 24;
 pub const ALLOWED_EDITORS: &[&str] = &["default", "code", "cursor", "zed", "subl"];
 pub const DEFAULT_SIDEBAR_STYLE: &str = "classic";
 pub const ALLOWED_SIDEBAR_STYLES: &[&str] = &["classic", "combined"];
+pub const DEFAULT_ROW_DENSITY: &str = "comfortable";
+pub const ALLOWED_ROW_DENSITIES: &[&str] = &["comfortable", "compact"];
 pub const DEFAULT_SORT_BY: &str = "date";
 pub const ALLOWED_SORT_MODES: &[&str] = &["date", "name"];
 pub const DEFAULT_DOC_FONT: &str = "serif";
@@ -31,6 +33,10 @@ pub const ALLOWED_LINE_WIDTHS: &[u32] = &[60, 72, 84];
 
 fn default_sidebar_style() -> String {
     DEFAULT_SIDEBAR_STYLE.to_string()
+}
+
+fn default_row_density() -> String {
+    DEFAULT_ROW_DENSITY.to_string()
 }
 
 fn default_sort_by() -> String {
@@ -88,6 +94,8 @@ pub struct FileRow {
     pub missing: bool,
     pub diff_added: usize,
     pub diff_removed: usize,
+    #[serde(default)]
+    pub preview_text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -155,6 +163,8 @@ pub struct AppSettings {
     pub auto_hide_sidebar: bool,
     #[serde(default = "default_sidebar_style")]
     pub sidebar_style: String,
+    #[serde(default = "default_row_density")]
+    pub row_density: String,
     #[serde(default = "default_true")]
     pub show_pane_navigator: bool,
     #[serde(default = "default_true")]
@@ -175,6 +185,7 @@ impl Default for AppSettings {
             editor_command: "default".to_string(),
             auto_hide_sidebar: false,
             sidebar_style: default_sidebar_style(),
+            row_density: default_row_density(),
             show_pane_navigator: true,
             same_text_size: true,
             sort_by: default_sort_by(),
@@ -195,6 +206,9 @@ impl AppSettings {
         }
         if !ALLOWED_SIDEBAR_STYLES.contains(&self.sidebar_style.as_str()) {
             self.sidebar_style = default_sidebar_style();
+        }
+        if !ALLOWED_ROW_DENSITIES.contains(&self.row_density.as_str()) {
+            self.row_density = default_row_density();
         }
         if !ALLOWED_SORT_MODES.contains(&self.sort_by.as_str()) {
             self.sort_by = default_sort_by();
@@ -1099,9 +1113,10 @@ impl Database {
             "SELECT
                 f.id, f.project_id, p.name, f.rel_path, f.file_name,
                 f.size, f.modified_at, f.read_hash, f.current_hash, f.missing,
-                f.diff_added, f.diff_removed
+                f.diff_added, f.diff_removed, substr(COALESCE(si.content, ''), 1, 512)
              FROM files f
              JOIN projects p ON p.id = f.project_id
+             LEFT JOIN search_index si ON si.rowid = f.id
              WHERE f.missing = 0
              ORDER BY f.modified_at DESC, f.id DESC",
         )?;
@@ -1117,9 +1132,10 @@ impl Database {
             "SELECT
                 f.id, f.project_id, p.name, f.rel_path, f.file_name,
                 f.size, f.modified_at, f.read_hash, f.current_hash, f.missing,
-                f.diff_added, f.diff_removed
+                f.diff_added, f.diff_removed, substr(COALESCE(si.content, ''), 1, 512)
              FROM files f
              JOIN projects p ON p.id = f.project_id
+             LEFT JOIN search_index si ON si.rowid = f.id
              WHERE f.missing = 0
                AND p.muted = 0
                AND (f.read_hash IS NULL OR f.read_hash != f.current_hash)
@@ -1137,9 +1153,10 @@ impl Database {
             "SELECT
                 f.id, f.project_id, p.name, f.rel_path, f.file_name,
                 f.size, f.modified_at, f.read_hash, f.current_hash, f.missing,
-                f.diff_added, f.diff_removed
+                f.diff_added, f.diff_removed, substr(COALESCE(si.content, ''), 1, 512)
              FROM files f
              JOIN projects p ON p.id = f.project_id
+             LEFT JOIN search_index si ON si.rowid = f.id
              WHERE f.project_id = ?1 AND f.missing = 0
              ORDER BY
                CASE
@@ -1295,6 +1312,9 @@ impl Database {
                 "sidebar_style" => {
                     settings.sidebar_style = value;
                 }
+                "row_density" => {
+                    settings.row_density = value;
+                }
                 "show_pane_navigator" => {
                     settings.show_pane_navigator = !matches!(value.as_str(), "false" | "0");
                 }
@@ -1337,6 +1357,7 @@ impl Database {
             }
         ])?;
         stmt.execute(params!["sidebar_style", &clean.sidebar_style])?;
+        stmt.execute(params!["row_density", &clean.row_density])?;
         stmt.execute(params![
             "show_pane_navigator",
             if clean.show_pane_navigator {
@@ -1543,7 +1564,64 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
         missing: row.get::<_, i64>(9)? != 0,
         diff_added: nonneg_usize(row.get::<_, i64>(10)?),
         diff_removed: nonneg_usize(row.get::<_, i64>(11)?),
+        preview_text: row
+            .get::<_, Option<String>>(12)
+            .ok()
+            .flatten()
+            .map(|s| extract_first_preview(&s))
+            .unwrap_or_default(),
     })
+}
+
+fn extract_first_preview(raw: &str) -> String {
+    let mut in_frontmatter = false;
+    let mut first_non_empty: Option<String> = None;
+    for (idx, raw_line) in raw.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if idx == 0 && trimmed == "---" {
+            in_frontmatter = true;
+            continue;
+        }
+        if in_frontmatter {
+            if trimmed == "---" || trimmed == "..." {
+                in_frontmatter = false;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue;
+        }
+        let is_heading = trimmed.starts_with('#');
+        let cleaned = trimmed
+            .trim_start_matches(['#', '>', '-', '*', '+'])
+            .replace('`', "")
+            .replace("**", "")
+            .replace("__", "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
+            continue;
+        }
+        if is_heading {
+            return truncate_preview(&cleaned, 120);
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(cleaned);
+        }
+    }
+    first_non_empty
+        .map(|s| truncate_preview(&s, 120))
+        .unwrap_or_default()
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
 }
 
 fn sort_file_rows(rows: &mut [FileRow], sort_by: &str) {
@@ -1697,6 +1775,7 @@ mod tests {
         assert_eq!(defaults, AppSettings::default());
         assert!(!defaults.auto_hide_sidebar);
         assert_eq!(defaults.sidebar_style, "classic");
+        assert_eq!(defaults.row_density, "comfortable");
         assert!(defaults.show_pane_navigator);
         assert!(defaults.same_text_size);
         assert_eq!(defaults.sort_by, "date");
@@ -1709,6 +1788,7 @@ mod tests {
             editor_command: "cursor".to_string(),
             auto_hide_sidebar: true,
             sidebar_style: "combined".to_string(),
+            row_density: "compact".to_string(),
             show_pane_navigator: false,
             same_text_size: false,
             sort_by: "name".to_string(),
@@ -1724,6 +1804,7 @@ mod tests {
             editor_command: "invalid-editor".to_string(),
             auto_hide_sidebar: true,
             sidebar_style: "floating".to_string(),
+            row_density: "tiny".to_string(),
             show_pane_navigator: false,
             same_text_size: false,
             sort_by: "size".to_string(),
@@ -1736,6 +1817,7 @@ mod tests {
         assert_eq!(sanitized.editor_command, "default");
         assert!(sanitized.auto_hide_sidebar);
         assert_eq!(sanitized.sidebar_style, "classic");
+        assert_eq!(sanitized.row_density, "comfortable");
         assert!(!sanitized.show_pane_navigator);
         assert!(!sanitized.same_text_size);
         assert_eq!(sanitized.sort_by, "date");

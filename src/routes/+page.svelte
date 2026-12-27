@@ -76,6 +76,7 @@
     ReloadResult,
     RenderedDocument,
     RestoreResult,
+    RowDensity,
     SaveFileResponse,
     SearchHit,
     SidebarStyle,
@@ -163,6 +164,7 @@
   let editorCommand = $state("default");
   let autoHideSidebar = $state(false);
   let sidebarStyle = $state<SidebarStyle>("classic");
+  let rowDensity = $state<RowDensity>("comfortable");
   let showPaneNavigator = $state(true);
   let sortBy = $state<SortMode>("date");
   let docFont = $state<DocFont>("serif");
@@ -679,6 +681,7 @@
     editorCommand = s.editorCommand;
     autoHideSidebar = s.autoHideSidebar;
     sidebarStyle = s.sidebarStyle === "combined" ? "combined" : "classic";
+    rowDensity = s.rowDensity === "compact" ? "compact" : "comfortable";
     showPaneNavigator = s.showPaneNavigator !== false;
     sortBy = s.sortBy === "name" ? "name" : "date";
     docFont = s.docFont === "sans" ? "sans" : "serif";
@@ -692,6 +695,7 @@
       editorCommand,
       autoHideSidebar,
       sidebarStyle,
+      rowDensity,
       showPaneNavigator,
       sameTextSize,
       sortBy,
@@ -894,6 +898,11 @@
     if (next === "classic") {
       sidebarOpen = true;
     }
+    void persistCoreSettings();
+  }
+
+  function setRowDensity(next: RowDensity): void {
+    rowDensity = next;
     void persistCoreSettings();
   }
 
@@ -3420,6 +3429,42 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
+{#snippet sidebarFooter()}
+  <div class="sidebar-footer" role="presentation" oncontextmenu={handleSidebarContextMenu}>
+    <button
+      type="button"
+      class="sidebar-row footer-add"
+      onclick={() => void addFolder()}
+      aria-label="Add folder"
+      data-tooltip
+    >
+      <span class="sidebar-row-label">
+        <FolderPlus size={16} strokeWidth={1.75} />
+        <span>Add folder</span>
+      </span>
+    </button>
+    <button
+      type="button"
+      class="icon-btn"
+      onclick={() => void importProjectsFromFolder()}
+      disabled={importDiscovering}
+      aria-label="Import projects from a folder"
+      data-tooltip
+    >
+      <FolderTree size={16} strokeWidth={1.75} />
+    </button>
+    <button
+      type="button"
+      class="icon-btn"
+      onclick={openSettingsModal}
+      aria-label="Settings"
+      data-tooltip
+    >
+      <Settings size={16} strokeWidth={1.75} />
+    </button>
+  </div>
+{/snippet}
+
 {#snippet sidebarContent()}
   <div class="top-row sidebar-top" data-tauri-drag-region>
     <button
@@ -3498,39 +3543,7 @@
     {/if}
   </nav>
 
-  <div class="sidebar-footer" role="presentation" oncontextmenu={handleSidebarContextMenu}>
-    <button
-      type="button"
-      class="sidebar-row footer-add"
-      onclick={() => void addFolder()}
-      aria-label="Add folder"
-      data-tooltip
-    >
-      <span class="sidebar-row-label">
-        <FolderPlus size={16} strokeWidth={1.75} />
-        <span>Add folder</span>
-      </span>
-    </button>
-    <button
-      type="button"
-      class="icon-btn"
-      onclick={() => void importProjectsFromFolder()}
-      disabled={importDiscovering}
-      aria-label="Import projects from a folder"
-      data-tooltip
-    >
-      <FolderTree size={16} strokeWidth={1.75} />
-    </button>
-    <button
-      type="button"
-      class="icon-btn"
-      onclick={openSettingsModal}
-      aria-label="Settings"
-      data-tooltip
-    >
-      <Settings size={16} strokeWidth={1.75} />
-    </button>
-  </div>
+  {@render sidebarFooter()}
 {/snippet}
 
 {#snippet drawerContent()}
@@ -3626,29 +3639,6 @@
       </div>
     {/if}
 
-    <button
-      type="button"
-      class="sidebar-row drawer-add-folder"
-      onclick={() => void addFolder()}
-      aria-label="Add folder"
-    >
-      <span class="sidebar-row-label">
-        <FolderPlus size={16} strokeWidth={1.75} />
-        <span>Add folder</span>
-      </span>
-    </button>
-    <button
-      type="button"
-      class="sidebar-row drawer-add-folder"
-      onclick={() => void importProjectsFromFolder()}
-      disabled={importDiscovering}
-      aria-label="Import projects from a folder"
-    >
-      <span class="sidebar-row-label">
-        <FolderTree size={16} strokeWidth={1.75} />
-        <span>Import projects…</span>
-      </span>
-    </button>
   </nav>
 
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -3703,6 +3693,8 @@
         activeFileId={focusedPane?.indexedFileId ?? null}
         selectedIds={selectedFileIds}
         {selectionAnchorIndex}
+        density={rowDensity}
+        inProjectView={typeof viewMode === "number"}
         onSelect={(idx) => (selectedIndex = idx)}
         onSelectionChange={(ids, anchor) => {
           selectedFileIds = ids;
@@ -3715,6 +3707,8 @@
       />
     {/if}
   </section>
+
+  {@render sidebarFooter()}
 {/snippet}
 
 {#snippet paneCardHeader(ctx: TiledHeaderContext<DocumentPaneState, string>)}
@@ -3865,6 +3859,8 @@
         activeFileId={focusedPane?.indexedFileId ?? null}
         selectedIds={selectedFileIds}
         {selectionAnchorIndex}
+        density={rowDensity}
+        inProjectView={typeof viewMode === "number"}
         onSelect={(idx) => (selectedIndex = idx)}
         onSelectionChange={(ids, anchor) => {
           selectedFileIds = ids;
@@ -4618,6 +4614,26 @@
           </div>
 
           <div class="settings-row">
+            <span>Density</span>
+            <div class="segmented" role="group" aria-label="Row density">
+              <button
+                type="button"
+                class={["seg-opt", { active: rowDensity === "comfortable" }]}
+                onclick={() => setRowDensity("comfortable")}
+              >
+                Comfortable
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: rowDensity === "compact" }]}
+                onclick={() => setRowDensity("compact")}
+              >
+                Compact
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-row">
             <span>Pane navigator</span>
             <div class="segmented" role="group" aria-label="Pane navigator">
               <button
@@ -5366,12 +5382,6 @@
     pointer-events: auto;
   }
 
-  .divider-static {
-    width: 1px;
-    flex-shrink: 0;
-    background: var(--line);
-  }
-
   .drawer-top {
     padding-left: 84px;
     justify-content: flex-end;
@@ -5390,15 +5400,6 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-  }
-
-  .drawer-add-folder {
-    margin-top: 4px;
-    color: var(--muted);
-  }
-
-  .drawer-add-folder:hover {
-    color: var(--text);
   }
 
   .drawer-files {

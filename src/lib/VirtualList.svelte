@@ -4,11 +4,13 @@
     formatDisplayFileName,
     formatParentFolder,
     isNestedSpecialFile,
+    splitRelPathParts,
   } from "$lib/fileLabels";
-  import type { FileRow } from "$lib/types";
+  import type { FileRow, RowDensity } from "$lib/types";
 
   const VIRTUAL_THRESHOLD = 200;
-  const ROW_HEIGHT = 52;
+  const COMFORTABLE_ROW_HEIGHT = 52;
+  const COMPACT_ROW_HEIGHT = 32;
   const OVERSCAN = 8;
 
   interface Props {
@@ -17,6 +19,8 @@
     activeFileId: number | null;
     selectedIds?: number[];
     selectionAnchorIndex?: number | null;
+    density?: RowDensity;
+    inProjectView?: boolean;
     onSelect: (index: number) => void;
     onOpen: (fileId: number, index: number) => void;
     onOpenDiff?: (fileId: number, index: number) => void;
@@ -30,6 +34,8 @@
     activeFileId,
     selectedIds,
     selectionAnchorIndex = null,
+    density = "comfortable",
+    inProjectView = false,
     onSelect,
     onOpen,
     onOpenDiff,
@@ -37,6 +43,9 @@
     onRowContextMenu,
   }: Props = $props();
 
+  let rowHeight = $derived(
+    density === "compact" ? COMPACT_ROW_HEIGHT : COMFORTABLE_ROW_HEIGHT,
+  );
   let selectedIdSet = $derived(new Set(selectedIds ?? []));
 
   let viewportEl = $state<HTMLDivElement | null>(null);
@@ -44,18 +53,18 @@
   let viewportHeight = $state(480);
 
   let isVirtualized = $derived(items.length > VIRTUAL_THRESHOLD);
-  let totalHeight = $derived(items.length * ROW_HEIGHT);
+  let totalHeight = $derived(items.length * rowHeight);
 
   let startIndex = $derived(
     isVirtualized
-      ? Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
+      ? Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN)
       : 0,
   );
   let endIndex = $derived(
     isVirtualized
       ? Math.min(
           items.length,
-          Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN,
+          Math.ceil((scrollTop + viewportHeight) / rowHeight) + OVERSCAN,
         )
       : items.length,
   );
@@ -76,8 +85,8 @@
     const idx = selectedIndex;
     const el = viewportEl;
     if (!el || idx < 0 || idx >= items.length) return;
-    const top = idx * ROW_HEIGHT;
-    const bottom = top + ROW_HEIGHT;
+    const top = idx * rowHeight;
+    const bottom = top + rowHeight;
     if (top < el.scrollTop) {
       el.scrollTop = top;
     } else if (bottom > el.scrollTop + el.clientHeight) {
@@ -89,11 +98,22 @@
     return formatDisplayFileName(item.fileName, item.relPath, item.projectName);
   }
 
-  function formatSubtitle(item: FileRow): string {
+  function formatFolderLabel(item: FileRow): string {
+    const parts = splitRelPathParts(item.relPath);
     if (isNestedSpecialFile(item.fileName, item.relPath)) {
-      return item.projectName;
+      return inProjectView ? "" : item.projectName;
     }
-    return formatParentFolder(item.relPath, item.projectName);
+    if (parts.length <= 1) {
+      return inProjectView ? "" : item.projectName;
+    }
+    return formatParentFolder(item.relPath, inProjectView ? "" : item.projectName);
+  }
+
+  function formatSubtitle(item: FileRow): string {
+    const folder = formatFolderLabel(item);
+    const preview = item.previewText?.trim() ?? "";
+    if (folder && preview) return `${folder} · ${preview}`;
+    return folder || preview;
   }
 
   function formatDiffCount(item: FileRow): string {
@@ -182,7 +202,7 @@
     <div
       class="file-list-window"
       style:transform={isVirtualized
-        ? `translateY(${startIndex * ROW_HEIGHT}px)`
+        ? `translateY(${startIndex * rowHeight}px)`
         : undefined}
     >
       {#each visibleSlice as item, offset (item.id)}
@@ -190,11 +210,15 @@
           role="option"
           aria-selected={isRowSelected(item, startIndex + offset)}
           tabindex="-1"
+          data-file-id={item.id}
           class={[
             "file-row",
-            { selected: isRowSelected(item, startIndex + offset) },
+            {
+              selected: isRowSelected(item, startIndex + offset),
+              compact: density === "compact",
+            },
           ]}
-          style:height={`${ROW_HEIGHT}px`}
+          style:height={`${rowHeight}px`}
           oncontextmenu={(e) =>
             handleRowContextMenu(item, startIndex + offset, e)}
         >
@@ -221,17 +245,27 @@
                 >
                   {displayTitle(item)}
                 </span>
+                {#if item.status === "changed" && formatDiffCount(item)}
+                  <span
+                    class="row-diff-count"
+                    aria-label={`Changes ${formatDiffCount(item)}`}
+                  >
+                    {formatDiffCount(item)}
+                  </span>
+                {/if}
                 <span class="file-row-time">
                   {formatRelativeTime(item.modifiedAt)}
                 </span>
               </span>
-              <span class="file-row-sub-row">
-                <span class="file-row-sub">{formatSubtitle(item)}</span>
-              </span>
+              {#if density !== "compact"}
+                <span class="file-row-sub-row">
+                  <span class="file-row-sub">{formatSubtitle(item)}</span>
+                </span>
+              {/if}
             </span>
           </button>
 
-          {#if item.status === "changed"}
+          {#if item.status === "changed" && density !== "compact"}
             <button
               type="button"
               class="diff-chip-btn"
@@ -249,9 +283,6 @@
               }}
             >
               <FileDiff size={14} strokeWidth={1.75} />
-              {#if formatDiffCount(item)}
-                <span class="diff-chip-count">{formatDiffCount(item)}</span>
-              {/if}
             </button>
           {/if}
         </div>
@@ -310,11 +341,26 @@
     font-family: var(--ui-font);
   }
 
+  .file-row.compact .file-row-hit {
+    padding: 4px 4px 4px 8px;
+    align-items: center;
+  }
+
   .file-row-sub-row {
     display: flex;
     align-items: center;
     gap: 8px;
     min-width: 0;
+  }
+
+  .row-diff-count {
+    font-family: var(--mono-font);
+    font-size: 11px;
+    line-height: 16px;
+    color: var(--muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
   }
 
   .diff-chip-btn {
@@ -323,13 +369,12 @@
     background: var(--reader);
     color: var(--muted);
     border-radius: 6px;
-    padding: 4px 6px;
+    width: 26px;
+    height: 26px;
+    padding: 0;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    font-family: var(--mono-font);
-    font-size: 11px;
-    line-height: 1;
+    justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
   }
@@ -337,10 +382,6 @@
   .diff-chip-btn:hover {
     color: var(--text);
     background: var(--sidebar);
-  }
-
-  .diff-chip-count {
-    white-space: nowrap;
   }
 
   .dot-slot {
@@ -375,11 +416,13 @@
   .file-row-top {
     display: flex;
     align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
+    min-width: 0;
   }
 
   .file-row-name {
+    flex: 1;
+    min-width: 0;
     font-size: 13px;
     line-height: 16px;
     font-weight: 400;

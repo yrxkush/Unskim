@@ -82,6 +82,7 @@ export interface FileRow {
   missing: boolean;
   diffAdded: number;
   diffRemoved: number;
+  previewText?: string;
 }
 
 export type DiffLineKind = "equal" | "insert" | "delete";
@@ -274,6 +275,7 @@ export type RestoreResult =
 
 export type SortMode = "date" | "name";
 export type SidebarStyle = "classic" | "combined";
+export type RowDensity = "comfortable" | "compact";
 export type DocFont = "serif" | "sans";
 export type LineWidth = 60 | 72 | 84;
 
@@ -283,6 +285,7 @@ export interface AppSettings {
   editorCommand: string;
   autoHideSidebar: boolean;
   sidebarStyle: SidebarStyle;
+  rowDensity: RowDensity;
   showPaneNavigator: boolean;
   sameTextSize: boolean;
   sortBy: SortMode;
