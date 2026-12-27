@@ -2,6 +2,7 @@
   import ChevronLeft from "@lucide/svelte/icons/chevron-left";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import X from "@lucide/svelte/icons/x";
+  import { isWindowsPlatform, resolveUiAppIcon } from "$lib/appIcon";
   import type { DemoState } from "$lib/types";
 
   interface Callout {
@@ -202,9 +203,7 @@
       <div class="guide-heading-row">
         <img
           class="guide-logo"
-          src={resolvedVariant === "dark"
-            ? "/icons/unskim-icon-dark.svg"
-            : "/icons/unskim-icon-light.svg"}
+          src={resolveUiAppIcon(isWindowsPlatform(), resolvedVariant === "dark")}
           alt=""
           width="28"
           height="28"

@@ -38,6 +38,7 @@
     type AutoHideSidebarController,
     type DrawerState,
   } from "$lib/autoHideSidebar";
+  import { isWindowsPlatform, resolveUiAppIcon } from "$lib/appIcon";
   import { formatDisplayFileName } from "$lib/fileLabels";
   import { extractPlainLines, paneFolderLabel } from "$lib/previewText";
   import {
@@ -240,9 +241,7 @@
       (theme === "system" && systemIsDark),
   );
   let appIconSrc = $derived(
-    resolvedIsDark
-      ? "/icons/unskim-icon-dark.svg"
-      : "/icons/unskim-icon-light.svg",
+    resolveUiAppIcon(isWindowsPlatform(), resolvedIsDark),
   );
   let vimMode = $state(false);
   let defaultView = $state<"inbox" | "all">("inbox");
@@ -528,13 +527,12 @@
 
   $effect(() => {
     const dark = resolvedIsDark;
+    const iconHref = appIconSrc;
     if (typeof document !== "undefined") {
       document.documentElement.dataset.theme = theme;
       const favicon = document.getElementById("app-favicon") as HTMLLinkElement | null;
       if (favicon) {
-        favicon.href = dark
-          ? "/icons/unskim-icon-dark.svg"
-          : "/icons/unskim-icon-light.svg";
+        favicon.href = iconHref;
       }
     }
     void invoke("set_app_icon_theme", { dark }).catch(() => {});

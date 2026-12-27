@@ -4,6 +4,30 @@ use tauri::WebviewWindow;
 pub const MIN_BLUR_RADIUS: u32 = 1;
 pub const MAX_BLUR_RADIUS: u32 = 64;
 
+/// Decides whether the app icon should use the dark variant (`true`) or light variant (`false`).
+///
+/// - On macOS: ignores both macOS Dark/Light mode and the in-app theme. Reads System Settings ->
+///   Appearance -> Icon & widget style (`AppleIconAppearanceTheme`):
+///   - absent / `"RegularLight"` (Default) -> light icon (`false`)
+///   - `"RegularDark"` / `"ClearDark"` / `"TintedDark"` (Dark) -> dark icon (`true`)
+///   - any other style (Clear/Tinted/Automatic) -> dark icon default (`true`)
+/// - On Windows: follows the active theme polarity (light mode -> light icon, dark mode -> dark icon).
+pub fn resolve_app_icon_is_dark(
+    is_macos: bool,
+    mac_icon_style: Option<&str>,
+    app_theme_is_dark: bool,
+) -> bool {
+    if is_macos {
+        match mac_icon_style.map(str::trim) {
+            None | Some("") | Some("RegularLight") => false,
+            Some("RegularDark") | Some("ClearDark") | Some("TintedDark") => true,
+            Some(_) => true,
+        }
+    } else {
+        app_theme_is_dark
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppearanceCapabilities {
@@ -24,7 +48,70 @@ mod macos {
 
     const ICON_DARK_PNG: &[u8] = include_bytes!("../icons/icon-dark.png");
     const ICON_LIGHT_PNG: &[u8] = include_bytes!("../icons/icon-light.png");
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     static LAST_ICON_VARIANT: AtomicI8 = AtomicI8::new(-1);
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFPreferencesAnyApplication: *const c_void;
+        fn CFPreferencesAppSynchronize(application_id: *const c_void) -> u8;
+        fn CFPreferencesCopyAppValue(
+            key: *const c_void,
+            application_id: *const c_void,
+        ) -> *const c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFStringGetTypeID() -> usize;
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    fn read_mac_icon_appearance_theme() -> Option<String> {
+        unsafe {
+            let key = CFStringCreateWithCString(
+                std::ptr::null(),
+                c"AppleIconAppearanceTheme".as_ptr(),
+                CF_STRING_ENCODING_UTF8,
+            );
+            if key.is_null() {
+                return None;
+            }
+            let _ = CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+            let value = CFPreferencesCopyAppValue(key, kCFPreferencesAnyApplication);
+            CFRelease(key);
+            if value.is_null() {
+                return None;
+            }
+            let result = if CFGetTypeID(value) == CFStringGetTypeID() {
+                let mut buf = [0u8; 128];
+                let ok = CFStringGetCString(
+                    value,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as isize,
+                    CF_STRING_ENCODING_UTF8,
+                );
+                if ok != 0 {
+                    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    std::str::from_utf8(&buf[..len]).ok().map(str::to_string)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            CFRelease(value);
+            result
+        }
+    }
 
     const RTLD_LAZY: c_int = 0x1;
     const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
@@ -150,7 +237,17 @@ mod macos {
         }
     }
 
-    pub fn set_app_icon_theme(dark: bool) {
+    pub fn set_app_icon_theme(app_theme_is_dark: bool) {
+        let style = read_mac_icon_appearance_theme();
+        let dark = super::resolve_app_icon_is_dark(true, style.as_deref(), app_theme_is_dark);
+        apply_dock_icon(dark);
+    }
+
+    pub fn sync_app_icon_on_focus() {
+        set_app_icon_theme(false);
+    }
+
+    fn apply_dock_icon(dark: bool) {
         let target: i8 = if dark { 1 } else { 0 };
         if LAST_ICON_VARIANT.load(Ordering::Relaxed) == target {
             return;
@@ -714,6 +811,52 @@ mod macos {
             assert!(should_reclip(20, 20, true, true, false));
             assert!(should_reclip(20, 20, true, false, true));
         }
+
+        #[test]
+        fn resolve_app_icon_follows_mac_icon_style_and_windows_theme() {
+            // macOS Default (absent or RegularLight) -> light icon even when Mac/app is dark.
+            assert!(!super::super::resolve_app_icon_is_dark(true, None, true));
+            assert!(!super::super::resolve_app_icon_is_dark(
+                true,
+                Some(""),
+                true
+            ));
+            assert!(!super::super::resolve_app_icon_is_dark(
+                true,
+                Some("RegularLight"),
+                true
+            ));
+            // macOS Dark variants -> dark icon even when app theme is light.
+            assert!(super::super::resolve_app_icon_is_dark(
+                true,
+                Some("RegularDark"),
+                false
+            ));
+            assert!(super::super::resolve_app_icon_is_dark(
+                true,
+                Some("ClearDark"),
+                false
+            ));
+            assert!(super::super::resolve_app_icon_is_dark(
+                true,
+                Some("TintedDark"),
+                false
+            ));
+            // macOS other styles -> dark icon default.
+            assert!(super::super::resolve_app_icon_is_dark(
+                true,
+                Some("ClearLight"),
+                false
+            ));
+            assert!(super::super::resolve_app_icon_is_dark(
+                true,
+                Some("TintedLight"),
+                false
+            ));
+            // Windows -> follows active theme polarity (light -> light, dark -> dark).
+            assert!(!super::super::resolve_app_icon_is_dark(false, None, false));
+            assert!(super::super::resolve_app_icon_is_dark(false, None, true));
+        }
     }
 }
 
@@ -738,7 +881,13 @@ mod macos {
         0.0
     }
 
-    pub fn set_app_icon_theme(_dark: bool) {}
+    pub fn set_app_icon_theme(app_theme_is_dark: bool) {
+        let _dark = super::resolve_app_icon_is_dark(false, None, app_theme_is_dark);
+        // On Windows, apply `_dark` (light icon for light mode, dark icon for dark mode)
+        // via `window.set_icon` once the Windows build target and `image-png` feature are enabled.
+    }
+
+    pub fn sync_app_icon_on_focus() {}
 
     pub fn apply(
         _window: &WebviewWindow,
@@ -771,6 +920,10 @@ pub fn apply_window_blur(
     macos::apply(window, translucent, blur_radius, force_reclip)
 }
 
-pub fn set_app_icon_theme(dark: bool) {
-    macos::set_app_icon_theme(dark);
+pub fn set_app_icon_theme(app_theme_is_dark: bool) {
+    macos::set_app_icon_theme(app_theme_is_dark);
+}
+
+pub fn sync_app_icon_on_focus() {
+    macos::sync_app_icon_on_focus();
 }

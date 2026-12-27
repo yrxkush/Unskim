@@ -3706,6 +3706,7 @@ pub fn run() {
 
             restore_window_size(app.handle());
             sync_dock_badge(app.handle());
+            window_blur::set_app_icon_theme(false);
 
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window_blur::current_corner_radius(&window);
@@ -3746,6 +3747,9 @@ pub fn run() {
             match event {
                 WindowEvent::CloseRequested { .. } => {
                     save_window_size(app);
+                }
+                WindowEvent::Focused(true) => {
+                    window_blur::sync_app_icon_on_focus();
                 }
                 WindowEvent::Resized(_) => {
                     if let Some(w) = app.get_webview_window("main") {

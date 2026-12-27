@@ -31,6 +31,7 @@
   import Type from "@lucide/svelte/icons/type";
   import Wrench from "@lucide/svelte/icons/wrench";
   import X from "@lucide/svelte/icons/x";
+  import { isWindowsPlatform, resolveUiAppIcon } from "$lib/appIcon";
   import type {
     DocFont,
     HistoryStatus,
@@ -230,7 +231,7 @@
       <div class="rail-header">
         <img
           class="rail-logo"
-          src={props.isDark ? "/icons/unskim-icon-dark.svg" : "/icons/unskim-icon-light.svg"}
+          src={resolveUiAppIcon(isWindowsPlatform(), props.isDark)}
           alt=""
           width="20"
           height="20"
