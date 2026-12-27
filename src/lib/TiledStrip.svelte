@@ -493,6 +493,18 @@
     scrollCardIntoView(key);
   }
 
+  export function focusItemInstant(id: Id): void {
+    const key = toKey(id);
+    lastScrolledActiveKey = key;
+    const el = cardEls.get(key);
+    if (!el) return;
+    el.scrollIntoView({
+      inline: "nearest",
+      block: "nearest",
+      behavior: "auto",
+    });
+  }
+
   export function getScrollBody(id: Id): HTMLElement | null {
     return scrollBodyEls.get(toKey(id)) ?? null;
   }
@@ -514,52 +526,34 @@
     return el.getBoundingClientRect();
   }
 
-  export function getVisibleCardRects(): Map<string, DOMRect> {
-    const out = new Map<string, DOMRect>();
-    for (const [key, el] of cardEls) {
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) {
-        out.set(key, r);
-      }
-    }
-    return out;
+  export function getCardEl(id: Id): HTMLElement | null {
+    return cardEls.get(toKey(id)) ?? null;
   }
 
-  export function setCardFlightHidden(id: Id, hidden: boolean): void {
-    const el = cardEls.get(toKey(id));
-    if (!el) return;
-    if (hidden) {
-      el.style.transition = "none";
-      el.style.opacity = "0";
-    } else {
-      el.style.transition = "opacity 140ms ease";
-      el.style.opacity = "1";
-      window.setTimeout(() => {
-        if (el.style.opacity === "1") {
-          el.style.transition = "";
-          el.style.opacity = "";
-        }
-      }, 170);
-    }
+  export function getStageRect(): DOMRect | null {
+    return stageEl ? stageEl.getBoundingClientRect() : null;
   }
 
-  export function setAllCardsFlightHidden(hidden: boolean): void {
-    for (const id of items.map((it) => getId(it))) {
-      setCardFlightHidden(id, hidden);
-    }
+  export function setFlightMode(active: boolean): void {
+    if (!stageEl) return;
+    stageEl.style.overflow = active ? "visible" : "";
+    stageEl.style.background = active ? "transparent" : "";
   }
 
-  export function revealCardFromFlight(key: string): void {
-    const el = cardEls.get(key);
-    if (!el) return;
-    el.style.transition = "opacity 140ms ease";
-    el.style.opacity = "1";
-    window.setTimeout(() => {
-      if (el.style.opacity === "1") {
-        el.style.transition = "";
-        el.style.opacity = "";
-      }
-    }, 170);
+  export function clearAllFlightStyles(): void {
+    if (stageEl) {
+      stageEl.style.overflow = "";
+      stageEl.style.background = "";
+    }
+    for (const el of cardEls.values()) {
+      el.style.transform = "";
+      el.style.transformOrigin = "";
+      el.style.clipPath = "";
+      el.style.opacity = "";
+      el.style.zIndex = "";
+      el.style.willChange = "";
+      el.style.transition = "";
+    }
   }
 
   function getCardElAttachment(key: string): ScrollBodyAttachment {

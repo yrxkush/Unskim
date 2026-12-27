@@ -165,35 +165,26 @@
     return out;
   }
 
-  export function setAllTilesFlightHidden(hidden: boolean): void {
+  export function getTileEl(paneId: string): HTMLElement | null {
+    return tileEls.get(paneId) ?? null;
+  }
+
+  export function clearAllFlightStyles(): void {
     for (const el of tileEls.values()) {
-      if (hidden) {
-        el.style.transition = "none";
-        el.style.opacity = "0";
-      } else {
-        el.style.transition = "opacity 140ms ease";
-        el.style.opacity = "1";
-        window.setTimeout(() => {
-          if (el.style.opacity === "1") {
-            el.style.transition = "";
-            el.style.opacity = "";
-          }
-        }, 170);
-      }
+      el.style.transform = "";
+      el.style.opacity = "";
+      el.style.willChange = "";
+      el.style.transition = "";
+    }
+    if (sectionEl) {
+      sectionEl.style.pointerEvents = "";
+      sectionEl.style.opacity = "";
     }
   }
 
-  export function revealTileFromFlight(paneId: string): void {
-    const el = tileEls.get(paneId);
-    if (!el) return;
-    el.style.transition = "opacity 140ms ease";
-    el.style.opacity = "1";
-    window.setTimeout(() => {
-      if (el.style.opacity === "1") {
-        el.style.transition = "";
-        el.style.opacity = "";
-      }
-    }, 170);
+  export function setFlightInteractive(interactive: boolean): void {
+    if (!sectionEl) return;
+    sectionEl.style.pointerEvents = interactive ? "" : "none";
   }
 
   onMount(() => {
@@ -1000,6 +991,7 @@
 
 <style>
   .task-view {
+    position: relative;
     flex: 1;
     min-width: 0;
     min-height: 0;
