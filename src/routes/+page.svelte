@@ -34,7 +34,9 @@
   import VirtualList from "$lib/VirtualList.svelte";
   import {
     createAutoHideSidebar,
+    isDrawerOverlayShown,
     type AutoHideSidebarController,
+    type DrawerState,
   } from "$lib/autoHideSidebar";
   import { formatDisplayFileName } from "$lib/fileLabels";
   import {
@@ -162,7 +164,7 @@
   let listWidth = $state(DEFAULT_LIST_WIDTH);
   let sidebarOpen = $state(true);
   let drawerPinned = $state(false);
-  let autoHideVisible = $state(false);
+  let drawerState = $state<DrawerState>("hidden");
   let sidebarEl = $state<HTMLElement | null>(null);
   let autoHideCtrl: AutoHideSidebarController | null = null;
   let isNarrow = $state(false);
@@ -193,7 +195,7 @@
   let sidebarDockedVisible = $derived(!autoHideSidebar && sidebarOpen);
   let drawerDockedVisible = $derived(autoHideSidebar && drawerPinned);
   let drawerOverlayShown = $derived(
-    autoHideSidebar && !drawerPinned && autoHideVisible,
+    autoHideSidebar && !drawerPinned && isDrawerOverlayShown(drawerState),
   );
   let drawerTranslucent = $derived(sidebarTranslucent || listTranslucent);
   let readerNeedsTrafficInset = $derived(
@@ -436,10 +438,7 @@
   $effect(() => {
     const enabled = autoHideSidebar;
     const pinned = drawerPinned;
-    autoHideCtrl?.setEnabled(enabled);
-    if (enabled) {
-      autoHideCtrl?.setPinned(pinned);
-    }
+    autoHideCtrl?.configure(enabled, pinned);
   });
 
   $effect(() => {
@@ -457,14 +456,42 @@
     autoHideCtrl = createAutoHideSidebar({
       delayMs: 300,
       isMenuOpen: isNativeMenuOpen,
-      onVisibleChange: (visible) => {
-        autoHideVisible = visible;
+      isPointInDrawer: (clientX, clientY) => {
+        if (!sidebarEl) return false;
+        const rect = sidebarEl.getBoundingClientRect();
+        return (
+          clientX >= rect.left &&
+          clientX <= rect.right &&
+          clientY >= rect.top &&
+          clientY <= rect.bottom
+        );
+      },
+      onStateChange: (next) => {
+        drawerState = next;
       },
     });
-    autoHideCtrl.setEnabled(autoHideSidebar);
-    if (autoHideSidebar) {
-      autoHideCtrl.setPinned(drawerPinned);
-    }
+    autoHideCtrl.configure(autoHideSidebar, drawerPinned);
+
+    const onWindowBlur = () => {
+      autoHideCtrl?.windowBlur();
+    };
+    const onDocumentMouseLeave = () => {
+      autoHideCtrl?.pointerLeaveWindow();
+    };
+    const onDocumentPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && sidebarEl?.contains(target)) return;
+      autoHideCtrl?.pointerDownOutside();
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        autoHideCtrl?.windowBlur();
+      }
+    };
+    window.addEventListener("blur", onWindowBlur);
+    document.addEventListener("mouseleave", onDocumentMouseLeave);
+    document.addEventListener("pointerdown", onDocumentPointerDown, true);
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     const syncViewport = () => {
       const nowNarrow = window.innerWidth < NARROW_BREAKPOINT;
@@ -605,6 +632,10 @@
       disposed = true;
       autoHideCtrl?.destroy();
       autoHideCtrl = null;
+      window.removeEventListener("blur", onWindowBlur);
+      document.removeEventListener("mouseleave", onDocumentMouseLeave);
+      document.removeEventListener("pointerdown", onDocumentPointerDown, true);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("resize", syncViewport);
       mediaQuery.removeEventListener("change", onSchemeChange);
       if (refreshTimer) clearTimeout(refreshTimer);
@@ -822,10 +853,19 @@
     void persistCoreSettings();
   }
 
+  function matchesFocusVisible(target: EventTarget | null): boolean {
+    if (!(target instanceof Element)) return false;
+    try {
+      return target.matches(":focus-visible");
+    } catch {
+      return false;
+    }
+  }
+
   function setDrawerPinned(next: boolean): void {
     drawerPinned = next;
     saveUiPrefs();
-    autoHideCtrl?.setPinned(next);
+    autoHideCtrl?.configure(autoHideSidebar, next);
   }
 
   function setShowPaneNavigator(next: boolean): void {
@@ -3083,8 +3123,14 @@
         updatePane(focusedPane.paneId, { showDiff: false });
         return;
       }
-      if (autoHideSidebar && !drawerPinned && autoHideVisible) {
+      if (drawerOverlayShown) {
         event.preventDefault();
+        if (
+          document.activeElement instanceof HTMLElement &&
+          sidebarEl?.contains(document.activeElement)
+        ) {
+          document.activeElement.blur();
+        }
         autoHideCtrl?.hideNow();
         return;
       }
@@ -3667,13 +3713,18 @@
         aria-hidden={!drawerOverlayShown}
         inert={!drawerOverlayShown}
         bind:this={sidebarEl}
-        onpointerenter={() => autoHideCtrl?.enterSidebar()}
-        onpointerleave={() => autoHideCtrl?.leaveSidebar()}
-        onfocusin={() => autoHideCtrl?.setFocusInside(true)}
+        onpointerenter={() => autoHideCtrl?.enterDrawer()}
+        onpointerleave={() => autoHideCtrl?.leaveDrawer()}
+        onpointerdown={() => autoHideCtrl?.clearKeyboardFocus()}
+        onfocusin={(e) => {
+          if (matchesFocusVisible(e.target)) {
+            autoHideCtrl?.setKeyboardFocus(true);
+          }
+        }}
         onfocusout={(e) => {
           const next = e.relatedTarget as Node | null;
           if (!next || !sidebarEl?.contains(next)) {
-            autoHideCtrl?.setFocusInside(false);
+            autoHideCtrl?.setKeyboardFocus(false);
           }
         }}
         oncontextmenu={handleSidebarContextMenu}
