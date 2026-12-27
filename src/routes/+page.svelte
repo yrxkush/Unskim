@@ -21,6 +21,7 @@
   import Settings from "@lucide/svelte/icons/settings";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import X from "@lucide/svelte/icons/x";
+  import ChangesTimeline from "$lib/ChangesTimeline.svelte";
   import CompareView from "$lib/CompareView.svelte";
   import DocumentPane from "$lib/DocumentPane.svelte";
   import Guide from "$lib/Guide.svelte";
@@ -99,6 +100,7 @@
     SearchHit,
     SidebarStyle,
     SortMode,
+    TimelineEntry,
   } from "$lib/types";
 
   type ViewMode = "inbox" | "all" | number;
@@ -147,6 +149,7 @@
 
   let projects = $state<ProjectSummary[]>([]);
   let inboxFiles = $state<FileRow[]>([]);
+  let timelineEntries = $state<TimelineEntry[]>([]);
   let allFiles = $state<FileRow[]>([]);
   let projectFiles = $state<FileRow[]>([]);
   let viewMode = $state<ViewMode>("inbox");
@@ -2687,6 +2690,7 @@
   async function openCompareView(
     fileId: number,
     fileName?: string,
+    preferredVersionIds?: number[],
   ): Promise<void> {
     settingsOpen = false;
     paletteOpen = false;
@@ -2695,7 +2699,25 @@
     compareBanner = null;
     compareRestoredSinceOpen = false;
     compareOpen = true;
-    await refreshCompareHistory(fileId);
+    await refreshCompareHistory(fileId, preferredVersionIds);
+  }
+
+  function openVersionCompareFromTimeline(
+    fileId: number,
+    prevVersionId: number | null,
+    versionId: number,
+  ): void {
+    const ids = prevVersionId !== null ? [prevVersionId, versionId] : [versionId];
+    void openCompareView(fileId, findFileRow(fileId)?.fileName, ids);
+  }
+
+  async function markTimelineFileReviewed(fileId: number): Promise<void> {
+    try {
+      await invoke("mark_reviewed", { fileId });
+      await refreshLists();
+    } catch (err) {
+      globalError = String(err);
+    }
   }
 
   async function refreshCompareHistory(
@@ -2897,15 +2919,17 @@
     const seq = ++listSeq;
     const targetMode = viewMode;
     try {
-      const [nextProjects, nextInbox, nextAll] = await Promise.all([
+      const [nextProjects, nextInbox, nextAll, nextTimeline] = await Promise.all([
         invoke<ProjectSummary[]>("list_projects"),
         invoke<FileRow[]>("list_inbox"),
         invoke<FileRow[]>("list_all_files"),
+        invoke<TimelineEntry[]>("list_changes_timeline").catch(() => []),
       ]);
       if (seq !== listSeq) return;
       projects = nextProjects;
       inboxFiles = nextInbox;
       allFiles = nextAll;
+      timelineEntries = Array.isArray(nextTimeline) ? nextTimeline : [];
 
       if (typeof targetMode === "number") {
         if (!nextProjects.some((p) => p.id === targetMode)) {
@@ -4160,11 +4184,19 @@
       <div class="list-empty">
         <span class="muted-text">No folders</span>
       </div>
+    {:else if viewMode === "inbox"}
+      <ChangesTimeline
+        entries={timelineEntries}
+        selectedFileId={focusedPane?.indexedFileId ?? null}
+        translucent={listTranslucent}
+        onOpenFile={(fileId) => void openFileInPane(fileId, "replace", undefined, true)}
+        onOpenVersionCompare={openVersionCompareFromTimeline}
+        onMarkReviewed={(fileId) => void markTimelineFileReviewed(fileId)}
+        onMarkAllReviewed={() => void markAllRead()}
+      />
     {:else if visibleFiles.length === 0}
       <div class="list-empty">
-        <span class="muted-text">
-          {viewMode === "inbox" ? "Nothing new" : "No Markdown files"}
-        </span>
+        <span class="muted-text">No Markdown files</span>
       </div>
     {:else}
       <VirtualList
@@ -4326,11 +4358,19 @@
       <div class="list-empty">
         <span class="muted-text">No folders</span>
       </div>
+    {:else if viewMode === "inbox"}
+      <ChangesTimeline
+        entries={timelineEntries}
+        selectedFileId={focusedPane?.indexedFileId ?? null}
+        translucent={listTranslucent}
+        onOpenFile={(fileId) => void openFileInPane(fileId, "replace", undefined, true)}
+        onOpenVersionCompare={openVersionCompareFromTimeline}
+        onMarkReviewed={(fileId) => void markTimelineFileReviewed(fileId)}
+        onMarkAllReviewed={() => void markAllRead()}
+      />
     {:else if visibleFiles.length === 0}
       <div class="list-empty">
-        <span class="muted-text">
-          {viewMode === "inbox" ? "Nothing new" : "No Markdown files"}
-        </span>
+        <span class="muted-text">No Markdown files</span>
       </div>
     {:else}
       <VirtualList

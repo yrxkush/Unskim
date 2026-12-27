@@ -70,6 +70,30 @@ export interface ImportProgressPayload {
   canRetry: boolean;
 }
 
+export interface TimelineVersion {
+  id: number;
+  prevVersionId: number | null;
+  versionNumber: number;
+  createdAt: number;
+  source: "app" | "outside";
+  addedLines: number;
+  removedLines: number;
+}
+
+export interface TimelineEntry {
+  fileId: number;
+  projectId: number;
+  projectName: string;
+  relPath: string;
+  fileName: string;
+  modifiedAt: number;
+  status: FileStatus;
+  diffAdded: number;
+  diffRemoved: number;
+  changeCount: number;
+  versions: TimelineVersion[];
+}
+
 export interface FileRow {
   id: number;
   projectId: number;

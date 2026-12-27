@@ -1154,6 +1154,114 @@ fn take_pending_opens(app: AppHandle) -> PendingStartup {
     PendingStartup { file_ids, errors }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelineVersion {
+    id: i64,
+    prev_version_id: Option<i64>,
+    version_number: usize,
+    created_at: i64,
+    source: VersionSource,
+    added_lines: usize,
+    removed_lines: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelineEntry {
+    file_id: i64,
+    project_id: i64,
+    project_name: String,
+    rel_path: String,
+    file_name: String,
+    modified_at: i64,
+    status: md_core::FileStatus,
+    diff_added: usize,
+    diff_removed: usize,
+    change_count: usize,
+    versions: Vec<TimelineVersion>,
+}
+
+#[tauri::command]
+async fn list_changes_timeline(app: AppHandle) -> Result<Vec<TimelineEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let rows = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.list_inbox()
+                .map_err(|err| format!("Could not load inbox timeline: {err}"))?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let target_path = state
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| db.get_file_target(row.id).ok().flatten())
+                .map(|t| t.canonical_path);
+
+            let mut chrono_versions = target_path
+                .and_then(|p| {
+                    state
+                        .history
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref()?.list_versions(&p).ok())
+                })
+                .unwrap_or_default();
+            chrono_versions.sort_by_key(|v| (v.version_number, v.created_at, v.id));
+
+            let reviewed_idx = chrono_versions.iter().rposition(|v| v.pinned_reviewed);
+            let start_idx = match reviewed_idx {
+                Some(idx) => idx + 1,
+                None => usize::from(chrono_versions.len() > 1),
+            };
+
+            let mut versions = Vec::new();
+            if start_idx < chrono_versions.len() {
+                for i in (start_idx..chrono_versions.len()).rev() {
+                    let v = &chrono_versions[i];
+                    let prev_version_id = if i > 0 {
+                        Some(chrono_versions[i - 1].id)
+                    } else {
+                        None
+                    };
+                    versions.push(TimelineVersion {
+                        id: v.id,
+                        prev_version_id,
+                        version_number: v.version_number,
+                        created_at: v.created_at,
+                        source: v.source,
+                        added_lines: v.added_lines,
+                        removed_lines: v.removed_lines,
+                    });
+                }
+            }
+
+            let change_count = versions.len().max(1);
+            out.push(TimelineEntry {
+                file_id: row.id,
+                project_id: row.project_id,
+                project_name: row.project_name,
+                rel_path: row.rel_path,
+                file_name: row.file_name,
+                modified_at: row.modified_at,
+                status: row.status,
+                diff_added: row.diff_added,
+                diff_removed: row.diff_removed,
+                change_count,
+                versions,
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|err| format!("Could not load inbox timeline: {err}"))?
+}
+
 #[tauri::command]
 async fn list_inbox(app: AppHandle) -> Result<Vec<FileRow>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -3430,6 +3538,7 @@ pub fn run() {
             has_claude_plans_folder,
             take_pending_opens,
             list_inbox,
+            list_changes_timeline,
             list_all_files,
             list_projects,
             list_project_files,
