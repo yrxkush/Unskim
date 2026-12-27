@@ -35,17 +35,11 @@
   import Tooltip from "$lib/Tooltip.svelte";
   import VirtualList from "$lib/VirtualList.svelte";
   import {
-    createClassicAutoHide,
-    isClassicOverlayShown,
-    type ClassicAutoHideController,
-    type ClassicDrawerState,
-  } from "$lib/classicAutoHide";
-  import {
-    createCombinedAutoHide,
-    isCombinedDrawerShown,
-    type CombinedAutoHideController,
-    type CombinedDrawerState,
-  } from "$lib/combinedAutoHide";
+    createAutoHideSidebar,
+    isDrawerOverlayShown,
+    type AutoHideSidebarController,
+    type DrawerState,
+  } from "$lib/autoHideSidebar";
   import { formatDisplayFileName } from "$lib/fileLabels";
   import { extractPlainLines, paneFolderLabel } from "$lib/previewText";
   import {
@@ -233,19 +227,9 @@
   let drawerProjectsHeight = $state(DEFAULT_DRAWER_PROJECTS_HEIGHT);
   let sidebarOpen = $state(true);
   let drawerPinned = $state(false);
-  let combinedDrawerState = $state<CombinedDrawerState>("hidden");
-  let combinedLastEvent = $state("init");
-  let classicDrawerState = $state<ClassicDrawerState>("hidden");
-  let classicLastEvent = $state("init");
-  let drawerState = $derived(
-    sidebarStyle === "combined" ? combinedDrawerState : classicDrawerState,
-  );
-  let drawerLastEvent = $derived(
-    sidebarStyle === "combined" ? combinedLastEvent : classicLastEvent,
-  );
+  let drawerState = $state<DrawerState>("hidden");
   let sidebarEl = $state<HTMLElement | null>(null);
-  let combinedAutoHideCtrl: CombinedAutoHideController | null = null;
-  let classicAutoHideCtrl: ClassicAutoHideController | null = null;
+  let autoHideCtrl: AutoHideSidebarController | null = null;
   let isNarrow = $state(false);
   let theme = $state<ThemePref>("system");
   let surface = $state<SurfaceMode>("solid");
@@ -282,10 +266,7 @@
     sidebarStyle === "combined" && !sidebarOverlayActive,
   );
   let drawerOverlayShown = $derived(
-    sidebarOverlayActive &&
-      (sidebarStyle === "combined"
-        ? isCombinedDrawerShown(combinedDrawerState)
-        : isClassicOverlayShown(classicDrawerState)),
+    sidebarOverlayActive && isDrawerOverlayShown(drawerState),
   );
   let drawerTranslucent = $derived(sidebarTranslucent || listTranslucent);
   let readerNeedsTrafficInset = $derived(sidebarOverlayActive);
@@ -531,9 +512,7 @@
   $effect(() => {
     const enabled = autoHideSidebar;
     const pinned = drawerPinned;
-    const style = sidebarStyle;
-    combinedAutoHideCtrl?.configure(enabled && style === "combined", pinned);
-    classicAutoHideCtrl?.configure(enabled && style === "classic", pinned);
+    autoHideCtrl?.configure(enabled, pinned);
   });
 
   $effect(() => {
@@ -548,41 +527,45 @@
   onMount(() => {
     loadUiPrefs();
 
-    combinedAutoHideCtrl = createCombinedAutoHide({
-      getDrawerWidth: () => drawerWidth,
+    autoHideCtrl = createAutoHideSidebar({
+      delayMs: 300,
       isMenuOpen: isNativeMenuOpen,
-      onChange: (next, reason) => {
-        combinedDrawerState = next;
-        combinedLastEvent = reason;
+      isPointInDrawer: (clientX, clientY) => {
+        if (!sidebarEl) return false;
+        const rect = sidebarEl.getBoundingClientRect();
+        return (
+          clientX >= rect.left &&
+          clientX <= rect.right &&
+          clientY >= rect.top &&
+          clientY <= rect.bottom
+        );
+      },
+      onStateChange: (next) => {
+        drawerState = next;
       },
     });
-    classicAutoHideCtrl = createClassicAutoHide({
-      getCombinedColumnsWidth: () => sidebarWidth + listWidth,
-      isMenuOpen: isNativeMenuOpen,
-      onChange: (next, reason) => {
-        classicDrawerState = next;
-        classicLastEvent = reason;
-      },
-    });
-    combinedAutoHideCtrl.configure(
-      autoHideSidebar && sidebarStyle === "combined",
-      drawerPinned,
-    );
-    classicAutoHideCtrl.configure(
-      autoHideSidebar && sidebarStyle === "classic",
-      drawerPinned,
-    );
+    autoHideCtrl.configure(autoHideSidebar, drawerPinned);
 
+    const onWindowBlur = () => {
+      autoHideCtrl?.windowBlur();
+    };
+    const onDocumentMouseLeave = () => {
+      autoHideCtrl?.pointerLeaveWindow();
+    };
     const onDocumentPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && sidebarEl?.contains(target)) return;
-      if (sidebarStyle === "combined") {
-        combinedAutoHideCtrl?.pointerDownOutside();
-      } else {
-        classicAutoHideCtrl?.pointerDownOutside();
+      autoHideCtrl?.pointerDownOutside();
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        autoHideCtrl?.windowBlur();
       }
     };
+    window.addEventListener("blur", onWindowBlur);
+    document.addEventListener("mouseleave", onDocumentMouseLeave);
     document.addEventListener("pointerdown", onDocumentPointerDown, true);
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     const syncViewport = () => {
       const nowNarrow = window.innerWidth < NARROW_BREAKPOINT;
@@ -721,11 +704,12 @@
 
     return () => {
       disposed = true;
-      combinedAutoHideCtrl?.destroy();
-      combinedAutoHideCtrl = null;
-      classicAutoHideCtrl?.destroy();
-      classicAutoHideCtrl = null;
+      autoHideCtrl?.destroy();
+      autoHideCtrl = null;
+      window.removeEventListener("blur", onWindowBlur);
+      document.removeEventListener("mouseleave", onDocumentMouseLeave);
       document.removeEventListener("pointerdown", onDocumentPointerDown, true);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("resize", syncViewport);
       mediaQuery.removeEventListener("change", onSchemeChange);
       if (refreshTimer) clearTimeout(refreshTimer);
@@ -999,14 +983,7 @@
   function setDrawerPinned(next: boolean): void {
     drawerPinned = next;
     saveUiPrefs();
-    combinedAutoHideCtrl?.configure(
-      autoHideSidebar && sidebarStyle === "combined",
-      next,
-    );
-    classicAutoHideCtrl?.configure(
-      autoHideSidebar && sidebarStyle === "classic",
-      next,
-    );
+    autoHideCtrl?.configure(autoHideSidebar, next);
   }
 
   function setShowPaneNavigator(next: boolean): void {
@@ -3698,11 +3675,7 @@
         ) {
           document.activeElement.blur();
         }
-        if (sidebarStyle === "combined") {
-          combinedAutoHideCtrl?.hideNow();
-        } else {
-          classicAutoHideCtrl?.hideNow();
-        }
+        autoHideCtrl?.hideNow();
         return;
       }
     }
@@ -3766,15 +3739,11 @@
       if (key === "\\") {
         event.preventDefault();
         if (autoHideSidebar) {
-          const ctrl =
-            sidebarStyle === "combined"
-              ? combinedAutoHideCtrl
-              : classicAutoHideCtrl;
           if (drawerPinned) {
             setDrawerPinned(false);
-            ctrl?.hideNow();
+            autoHideCtrl?.hideNow();
           } else {
-            ctrl?.toggle();
+            autoHideCtrl?.toggle();
           }
         } else if (sidebarStyle === "classic") {
           sidebarOpen = !sidebarOpen;
@@ -4366,6 +4335,14 @@
   style={`--bg-alpha: ${bgOpacity}%;`}
 >
   {#if sidebarOverlayActive}
+    <!-- Invisible left-edge hover trigger for auto-hide (Classic or Combined) -->
+    <div
+      class="sidebar-edge-trigger"
+      role="presentation"
+      onpointerenter={() => autoHideCtrl?.enterEdge()}
+      onpointerleave={() => autoHideCtrl?.leaveEdge()}
+    ></div>
+
     {#if sidebarStyle === "combined"}
       <aside
         class={[
@@ -4378,16 +4355,18 @@
         aria-hidden={!drawerOverlayShown}
         inert={!drawerOverlayShown}
         bind:this={sidebarEl}
-        onpointerdown={() => combinedAutoHideCtrl?.clearKeyboardFocus()}
+        onpointerenter={() => autoHideCtrl?.enterDrawer()}
+        onpointerleave={() => autoHideCtrl?.leaveDrawer()}
+        onpointerdown={() => autoHideCtrl?.clearKeyboardFocus()}
         onfocusin={(e) => {
           if (matchesFocusVisible(e.target)) {
-            combinedAutoHideCtrl?.setKeyboardFocus(true);
+            autoHideCtrl?.setKeyboardFocus(true);
           }
         }}
         onfocusout={(e) => {
           const next = e.relatedTarget as Node | null;
           if (!next || !sidebarEl?.contains(next)) {
-            combinedAutoHideCtrl?.setKeyboardFocus(false);
+            autoHideCtrl?.setKeyboardFocus(false);
           }
         }}
         oncontextmenu={handleSidebarContextMenu}
@@ -4422,16 +4401,18 @@
         aria-hidden={!drawerOverlayShown}
         inert={!drawerOverlayShown}
         bind:this={sidebarEl}
-        onpointerdown={() => classicAutoHideCtrl?.clearKeyboardFocus()}
+        onpointerenter={() => autoHideCtrl?.enterDrawer()}
+        onpointerleave={() => autoHideCtrl?.leaveDrawer()}
+        onpointerdown={() => autoHideCtrl?.clearKeyboardFocus()}
         onfocusin={(e) => {
           if (matchesFocusVisible(e.target)) {
-            classicAutoHideCtrl?.setKeyboardFocus(true);
+            autoHideCtrl?.setKeyboardFocus(true);
           }
         }}
         onfocusout={(e) => {
           const next = e.relatedTarget as Node | null;
           if (!next || !sidebarEl?.contains(next)) {
-            classicAutoHideCtrl?.setKeyboardFocus(false);
+            autoHideCtrl?.setKeyboardFocus(false);
           }
         }}
       >
@@ -5721,11 +5702,7 @@
 {/if}
 
 <Tooltip />
-<PerfOverlay
-  visible={perfOverlayOpen}
-  {drawerState}
-  {drawerLastEvent}
-/>
+<PerfOverlay visible={perfOverlayOpen} />
 
 <style>
   :root,
@@ -5861,7 +5838,16 @@
     background: var(--reader);
   }
 
-  /* Auto-hide sidebar overlay */
+  /* Auto-hide sidebar hover trigger & overlay */
+  .sidebar-edge-trigger {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 6px;
+    z-index: 44;
+  }
+
   .col-drawer {
     position: relative;
     width: 290px;
