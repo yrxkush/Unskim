@@ -1525,6 +1525,73 @@ async fn remove_project(app: AppHandle, project_id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn resolve_relative_link(
+    app: AppHandle,
+    indexed_file_id: i64,
+    raw_target: String,
+) -> Result<Option<i64>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+        let Some(target) = db
+            .get_file_target(indexed_file_id)
+            .map_err(|err| format!("Could not resolve link: {err}"))?
+        else {
+            return Ok(None);
+        };
+        let Some(canonical) = resolve_relative_markdown_path(
+            &target.project_root,
+            &target.canonical_path,
+            &raw_target,
+        ) else {
+            return Ok(None);
+        };
+        db.find_file_id_by_path(target.project_id, &canonical)
+            .map_err(|err| format!("Could not resolve link: {err}"))
+    })
+    .await
+    .map_err(|err| format!("Could not resolve link: {err}"))?
+}
+
+fn resolve_relative_markdown_path(
+    project_root: &std::path::Path,
+    source_canonical: &std::path::Path,
+    raw_target: &str,
+) -> Option<std::path::PathBuf> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let path_part = trimmed.split(['#', '?']).next()?.trim();
+    if path_part.is_empty() || path_part.starts_with('/') || path_part.starts_with("//") {
+        return None;
+    }
+    if let Some(colon) = path_part.find(':')
+        && path_part
+            .find(['/', '\\'])
+            .map(|sep| colon < sep)
+            .unwrap_or(true)
+    {
+        return None;
+    }
+    let lower = path_part.to_ascii_lowercase();
+    if !(lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")) {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(project_root).ok()?;
+    let parent = source_canonical.parent()?;
+    let joined = parent.join(path_part);
+    let canonical = std::fs::canonicalize(joined).ok()?;
+    if !canonical.is_file() || !canonical.starts_with(&canonical_root) {
+        return None;
+    }
+    Some(canonical)
+}
+
+#[tauri::command]
 async fn open_indexed_file(
     app: AppHandle,
     file_id: i64,
@@ -3524,6 +3591,7 @@ pub fn run() {
             toggle_project_muted,
             remove_project,
             open_indexed_file,
+            resolve_relative_link,
             mark_pane_visible_read,
             get_open_panes,
             save_open_panes,
@@ -4010,6 +4078,62 @@ mod tests {
         .unwrap();
         assert!(off_diff.notice.unwrap().contains("Version history is off"));
         assert_eq!(hist.list_versions(&canon).unwrap().len(), prev_versions);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_relative_link_enforces_project_root_containment() {
+        let base = std::env::temp_dir().join(format!(
+            "unskim-rel-link-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("proj");
+        let docs = root.join("docs");
+        let outside = base.join("outside.md");
+        std::fs::create_dir_all(&docs).unwrap();
+        let src = docs.join("a.md");
+        let sibling = docs.join("b.md");
+        std::fs::write(&src, "# A").unwrap();
+        std::fs::write(&sibling, "# B").unwrap();
+        std::fs::write(&outside, "# Secret").unwrap();
+
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        let canon_src = std::fs::canonicalize(&src).unwrap();
+        let canon_b = std::fs::canonicalize(&sibling).unwrap();
+
+        assert_eq!(
+            resolve_relative_markdown_path(&canon_root, &canon_src, "b.md#intro"),
+            Some(canon_b)
+        );
+        assert_eq!(
+            resolve_relative_markdown_path(&canon_root, &canon_src, "../../outside.md"),
+            None
+        );
+        assert_eq!(
+            resolve_relative_markdown_path(&canon_root, &canon_src, "/etc/passwd.md"),
+            None
+        );
+        assert_eq!(
+            resolve_relative_markdown_path(&canon_root, &canon_src, "javascript:alert(1).md"),
+            None
+        );
+        assert_eq!(
+            resolve_relative_markdown_path(&canon_root, &canon_src, "missing.md"),
+            None
+        );
+        #[cfg(unix)]
+        {
+            let link = docs.join("escape.md");
+            let _ = std::os::unix::fs::symlink(&outside, &link);
+            assert_eq!(
+                resolve_relative_markdown_path(&canon_root, &canon_src, "escape.md"),
+                None
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

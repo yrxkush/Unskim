@@ -9,6 +9,7 @@
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import GripVertical from "@lucide/svelte/icons/grip-vertical";
   import History from "@lucide/svelte/icons/history";
+  import ListTree from "@lucide/svelte/icons/list-tree";
   import Maximize2 from "@lucide/svelte/icons/maximize-2";
   import Minimize2 from "@lucide/svelte/icons/minimize-2";
   import Minus from "@lucide/svelte/icons/minus";
@@ -56,7 +57,14 @@
     onForward?: (paneId: string) => void;
     onToggleDiff?: (paneId: string) => void;
     onToggleEdit?: (paneId: string) => void;
+    onToggleOutline?: (paneId: string) => void;
     onOpenHistory?: (paneId: string) => void;
+    onInternalLinkClick?: (
+      paneId: string,
+      target: string,
+      anchor: string | null,
+      newPane: boolean,
+    ) => void;
     onOpenExternal?: (paneId: string) => void;
     onToggleMaximize?: (paneId: string) => void;
     onMinimize?: (paneId: string) => void;
@@ -115,7 +123,9 @@
     onForward,
     onToggleDiff,
     onToggleEdit,
+    onToggleOutline,
     onOpenHistory,
+    onInternalLinkClick,
     onOpenExternal,
     onToggleMaximize,
     onMinimize,
@@ -154,6 +164,7 @@
   let bodyEl = $state<HTMLDivElement | null>(null);
   let articleEl = $state<HTMLElement | null>(null);
   let paneWidth = $state(0);
+  let activeHeadingIdx = $state(0);
   let isIntersecting = $state(false);
   let showFullPlainText = $state(false);
 
@@ -200,6 +211,32 @@
   });
   let openCommentCount = $derived(
     pane.comments.filter((c) => c.status !== "resolved").length,
+  );
+  let outlineHeadings = $derived(pane.document?.headings ?? []);
+  let outlineVisible = $derived(
+    Boolean(pane.showOutline) && !isEditing && outlineHeadings.length > 0,
+  );
+  let outlineAsPopover = $derived(paneWidth > 0 && paneWidth < 600);
+  let wordCount = $derived.by(() => {
+    if (isEditing) {
+      const txt = pane.editorCurrentText.trim();
+      return txt ? txt.split(/\s+/).length : 0;
+    }
+    if (!pane.document) return 0;
+    if (typeof pane.document.wordCount === "number") {
+      return pane.document.wordCount;
+    }
+    if (pane.document.mode === "plainText") {
+      const txt = pane.document.plainText.trim();
+      return txt ? txt.split(/\s+/).length : 0;
+    }
+    const stripped = pane.document.html.replace(/<[^>]+>/g, " ").trim();
+    return stripped ? stripped.split(/\s+/).length : 0;
+  });
+  let readingTimeLabel = $derived(
+    wordCount === 0
+      ? "0 words"
+      : `${wordCount.toLocaleString()} ${wordCount === 1 ? "word" : "words"} · ${Math.max(1, Math.ceil(wordCount / 220))} min read`,
   );
   let useSplitDiff = $derived(
     paneWidth >= SPLIT_DIFF_BREAKPOINT &&
@@ -499,10 +536,95 @@
     });
   });
 
+  function updateActiveHeading(): void {
+    if (!bodyEl || !articleEl || outlineHeadings.length === 0) return;
+    const nodes = articleEl.querySelectorAll<HTMLElement>(
+      "h1, h2, h3, h4, h5, h6",
+    );
+    if (nodes.length === 0) return;
+    const threshold = bodyEl.scrollTop + 64;
+    let current = 0;
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i].offsetTop <= threshold) {
+        current = i;
+      } else {
+        break;
+      }
+    }
+    activeHeadingIdx = current;
+  }
+
+  function jumpToHeading(index: number): void {
+    if (!bodyEl || !articleEl) return;
+    const heading = outlineHeadings[index];
+    let target: HTMLElement | null = null;
+    if (heading?.slug) {
+      const marker = articleEl.querySelector<HTMLElement>(
+        `[data-anchor="${CSS.escape(heading.slug)}"]`,
+      );
+      target = marker?.closest<HTMLElement>("h1, h2, h3, h4, h5, h6") ?? marker;
+    }
+    if (!target) {
+      const nodes = articleEl.querySelectorAll<HTMLElement>(
+        "h1, h2, h3, h4, h5, h6",
+      );
+      target = nodes[index] ?? null;
+    }
+    if (!target) return;
+    activeHeadingIdx = index;
+    bodyEl.scrollTo({
+      top: Math.max(0, target.offsetTop - 16),
+      behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+        ? "auto"
+        : "smooth",
+    });
+  }
+
+  export function scrollToAnchor(slug: string): void {
+    if (!bodyEl || !articleEl || !slug) return;
+    const marker = articleEl.querySelector<HTMLElement>(
+      `[data-anchor="${CSS.escape(slug)}"]`,
+    );
+    const target =
+      marker?.closest<HTMLElement>("h1, h2, h3, h4, h5, h6") ?? marker;
+    if (!target) return;
+    bodyEl.scrollTo({
+      top: Math.max(0, target.offsetTop - 16),
+      behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+        ? "auto"
+        : "smooth",
+    });
+  }
+
+  function handleArticleClick(event: MouseEvent): void {
+    const el = event.target as HTMLElement | null;
+    const internal = el?.closest<HTMLElement>("[data-internal-kind]");
+    if (internal) {
+      event.preventDefault();
+      event.stopPropagation();
+      const kind = internal.dataset.internalKind;
+      const rawTarget = internal.dataset.internalTarget ?? "";
+      if (kind === "anchor") {
+        scrollToAnchor(rawTarget);
+      } else if (kind === "file") {
+        const [filePart, anchorPart] = rawTarget.split("#");
+        onInternalLinkClick?.(
+          pane.paneId,
+          filePart ?? rawTarget,
+          anchorPart ?? null,
+          event.metaKey || event.ctrlKey,
+        );
+      }
+      return;
+    }
+    onDocumentClick?.(event);
+  }
+
   function handleBodyScroll(event: Event): void {
     if (isEditing || restoringScroll) return;
     const el = event.currentTarget as HTMLDivElement;
     onScrollTopChange?.(pane.paneId, el.scrollTop);
+    if (outlineVisible) updateActiveHeading();
   }
 
   function handleToolbarContextMenu(event: MouseEvent): void {
@@ -600,6 +722,19 @@
 
       <button
         type="button"
+        class={["icon-btn", { active: Boolean(pane.showOutline) }]}
+        disabled={outlineHeadings.length === 0 || isEditing}
+        aria-label="Outline"
+        aria-pressed={Boolean(pane.showOutline)}
+        title="Outline (⌘⇧L)"
+        data-tooltip
+        onclick={() => onToggleOutline?.(pane.paneId)}
+      >
+        <ListTree size={16} strokeWidth={1.75} />
+      </button>
+
+      <button
+        type="button"
         class={["icon-btn", { active: pane.editMode }]}
         disabled={pane.indexedFileId === null}
         aria-label="Edit"
@@ -668,6 +803,7 @@
     </div>
   </header>
 
+  <div class="pane-content-row">
   <div
     class={["pane-body", { "is-editing": isEditing }]}
     bind:this={bodyEl}
@@ -1021,7 +1157,7 @@
         class="doc-body"
         style={docCssVars}
         bind:this={articleEl}
-        onclick={onDocumentClick}
+        onclick={handleArticleClick}
       >
         {#key docRenderKey}
           <!-- Sanitized in Rust via comrak (unsafe = false) + ammonia strict allowlist -->
@@ -1169,6 +1305,45 @@
       </section>
     {/if}
   </div>
+
+  {#if outlineVisible}
+    <aside
+      class={["outline-panel", { popover: outlineAsPopover }]}
+      aria-label="Document outline"
+    >
+      <div class="outline-header">
+        <span class="outline-title">Outline</span>
+        <button
+          type="button"
+          class="icon-btn outline-close-btn"
+          aria-label="Close outline"
+          data-tooltip
+          onclick={() => onToggleOutline?.(pane.paneId)}
+        >
+          <X size={16} strokeWidth={1.75} />
+        </button>
+      </div>
+      <nav class="outline-list">
+        {#each outlineHeadings as h, idx (idx)}
+          <button
+            type="button"
+            class={["outline-item", { active: idx === activeHeadingIdx }]}
+            style:padding-left={`${8 + Math.max(0, h.level - 1) * 12}px`}
+            onclick={() => jumpToHeading(idx)}
+          >
+            {h.text}
+          </button>
+        {/each}
+      </nav>
+    </aside>
+  {/if}
+  </div>
+
+  {#if pane.document}
+    <footer class="pane-footer" aria-label="Document stats">
+      <span class="pane-stats">{readingTimeLabel}</span>
+    </footer>
+  {/if}
 </section>
 
 <style>
@@ -2005,5 +2180,128 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  .pane-content-row {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+  }
+
+  .outline-panel {
+    width: 200px;
+    flex-shrink: 0;
+    border-left: 1px solid var(--line);
+    background: var(--list);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .outline-panel.popover {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: min(220px, calc(100% - 16px));
+    max-height: calc(100% - 16px);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+    z-index: 25;
+  }
+
+  .outline-header {
+    height: 36px;
+    padding: 0 8px 0 12px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+
+  .outline-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+
+  .outline-close-btn {
+    width: 24px;
+    height: 24px;
+  }
+
+  .outline-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .outline-item {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--ui-font);
+    font-size: 12px;
+    line-height: 1.4;
+    text-align: left;
+    padding: 4px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .outline-item:hover {
+    background: var(--selected);
+    color: var(--text);
+  }
+
+  .outline-item.active {
+    background: var(--selected);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .pane-footer {
+    height: 24px;
+    padding: 0 16px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-shrink: 0;
+    background: var(--reader);
+  }
+
+  .document-pane.translucent .pane-footer {
+    background: transparent;
+  }
+
+  .pane-stats {
+    font-family: var(--ui-font);
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .doc-body :global(.internal-md-link) {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+
+  .doc-body :global(.heading-anchor) {
+    display: inline;
   }
 </style>

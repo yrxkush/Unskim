@@ -289,6 +289,8 @@
   });
   let demoBusy = $state(false);
   let paletteOpen = $state(false);
+  let paletteMode = $state<"search" | "files">("search");
+  let focusMode = $state(false);
   let paletteQuery = $state("");
   let paletteHits = $state<SearchHit[]>([]);
   let paletteIndex = $state(0);
@@ -3526,16 +3528,99 @@
       id: `file-${hit.fileId}`,
       hit,
     })),
-    ...paletteActions.map((a) => ({ kind: "action" as const, ...a })),
+    ...(paletteMode === "files"
+      ? []
+      : paletteActions.map((a) => ({ kind: "action" as const, ...a }))),
   ]);
 
-  function openPalette(): void {
+  async function handleInternalLinkClick(
+    paneId: string,
+    target: string,
+    _anchor: string | null,
+    newPane: boolean,
+  ): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) {
+      paneNotice = "File not found";
+      return;
+    }
+    try {
+      const targetId = await invoke<number | null>("resolve_relative_link", {
+        indexedFileId: pane.indexedFileId,
+        rawTarget: target,
+      });
+      if (targetId === null) {
+        updatePane(paneId, { errorMsg: "File not found" });
+        return;
+      }
+      if (newPane) {
+        await openFileInPane(targetId, "beside");
+      } else {
+        await openFileInPane(targetId, "replace");
+      }
+    } catch {
+      updatePane(paneId, { errorMsg: "File not found" });
+    }
+  }
+
+  function handleToggleOutline(paneId: string): void {
+    updatePane(paneId, (p) => ({ ...p, showOutline: !p.showOutline }));
+  }
+
+  function fuzzyScore(query: string, text: string): number {
+    const q = query.toLowerCase();
+    const t = text.toLowerCase();
+    if (!q) return 1;
+    let qi = 0;
+    let score = 0;
+    let streak = 0;
+    for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+      if (t[ti] === q[qi]) {
+        qi += 1;
+        streak += 1;
+        score += 10 + streak * 4 + (ti === 0 || t[ti - 1] === "/" || t[ti - 1] === "-" ? 6 : 0);
+      } else {
+        streak = 0;
+      }
+    }
+    return qi === q.length ? score - t.length * 0.05 : -1;
+  }
+
+  function openPalette(mode: "search" | "files" = "search"): void {
     settingsOpen = false;
+    paletteMode = mode;
     paletteOpen = true;
     paletteQuery = "";
     paletteIndex = 0;
-    void runPaletteSearch("");
+    if (mode === "files") {
+      runQuickOpenFuzzy("");
+    } else {
+      void runPaletteSearch("");
+    }
     void tick().then(() => paletteInputEl?.focus());
+  }
+
+  function runQuickOpenFuzzy(q: string): void {
+    const scored = allFiles
+      .map((f) => {
+        const sName = fuzzyScore(q, f.fileName);
+        const sPath = fuzzyScore(q, `${f.projectName}/${f.relPath}`);
+        const score = Math.max(sName >= 0 ? sName + 25 : -1, sPath);
+        return { f, score };
+      })
+      .filter((x) => x.score >= 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 40);
+    paletteHits = scored.map(({ f }) => ({
+      fileId: f.id,
+      projectId: f.projectId,
+      projectName: f.projectName,
+      relPath: f.relPath,
+      fileName: f.fileName,
+      snippet: "",
+      status: f.status,
+    }));
+    paletteIndex = 0;
   }
 
   function closePalette(): void {
@@ -3552,6 +3637,10 @@
     paletteQuery = nextQuery;
     paletteIndex = 0;
     if (paletteTimer) clearTimeout(paletteTimer);
+    if (paletteMode === "files") {
+      runQuickOpenFuzzy(nextQuery);
+      return;
+    }
     paletteTimer = setTimeout(() => {
       paletteTimer = null;
       void runPaletteSearch(nextQuery);
@@ -3578,10 +3667,13 @@
     }
   }
 
-  function executePaletteItem(item: PaletteItem): void {
+  function executePaletteItem(
+    item: PaletteItem,
+    mode: "replace" | "beside" = "replace",
+  ): void {
     closePalette();
     if (item.kind === "file") {
-      void openFileInPane(item.hit.fileId, "replace", {
+      void openFileInPane(item.hit.fileId, mode, {
         projectName: item.hit.projectName,
         relPath: item.hit.relPath,
         fileName: item.hit.fileName,
@@ -3605,7 +3697,12 @@
     } else if (event.key === "Enter") {
       event.preventDefault();
       const item = paletteItems[paletteIndex];
-      if (item) executePaletteItem(item);
+      if (item) {
+        executePaletteItem(
+          item,
+          event.metaKey || event.ctrlKey ? "beside" : "replace",
+        );
+      }
     } else if (event.key === "Escape") {
       event.preventDefault();
       closePalette();
@@ -3663,6 +3760,11 @@
       if (paletteOpen) {
         event.preventDefault();
         closePalette();
+        return;
+      }
+      if (focusMode) {
+        event.preventDefault();
+        focusMode = false;
         return;
       }
       if (settingsOpen) {
@@ -3735,8 +3837,26 @@
       }
       if (key.toLowerCase() === "k" && !event.shiftKey) {
         event.preventDefault();
-        if (paletteOpen) closePalette();
-        else openPalette();
+        if (paletteOpen && paletteMode === "search") closePalette();
+        else openPalette("search");
+        return;
+      }
+      if (key.toLowerCase() === "p" && !event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        if (paletteOpen && paletteMode === "files") closePalette();
+        else openPalette("files");
+        return;
+      }
+      if (key.toLowerCase() === "l" && event.shiftKey && !event.altKey) {
+        if (focusedPane) {
+          event.preventDefault();
+          handleToggleOutline(focusedPane.paneId);
+        }
+        return;
+      }
+      if (key.toLowerCase() === "f" && event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        focusMode = !focusMode;
         return;
       }
       if (key === "=" || key === "+") {
@@ -4196,7 +4316,10 @@
     onForward={handlePaneForward}
     onToggleDiff={(id) => void handlePaneToggleDiff(id)}
     onToggleEdit={(id) => void togglePaneEdit(id)}
+    onToggleOutline={handleToggleOutline}
     onOpenHistory={(id) => void openCompareViewForPane(id)}
+    onInternalLinkClick={(id, target, anchor, newPane) =>
+      void handleInternalLinkClick(id, target, anchor, newPane)}
     onOpenExternal={(id) => void openExternalForPane(id)}
     onToggleMaximize={togglePaneMaximize}
     onMinimize={togglePaneMinimize}
@@ -4348,6 +4471,7 @@
       resizing: resizingCol !== null && resizingCol !== "drawerProjects",
       "resizing-row": resizingCol === "drawerProjects",
       hidden: compareOpen,
+      "focus-mode": focusMode,
     },
   ]}
   style={`--bg-alpha: ${bgOpacity}%;`}
@@ -4673,7 +4797,7 @@
         <button
           type="button"
           class="icon-btn"
-          onclick={openPalette}
+          onclick={() => openPalette("search")}
           aria-label="Search"
           data-tooltip
         >
@@ -4980,7 +5104,9 @@
         <input
           type="text"
           class="palette-input"
-          placeholder="Search files, contents, or commands…"
+          placeholder={paletteMode === "files"
+            ? "Quick open file… (Enter opens, ⌘Enter beside)"
+            : "Search files, contents, or commands…"}
           bind:this={paletteInputEl}
           value={paletteQuery}
           oninput={(e) =>
@@ -5721,6 +5847,18 @@
 {/if}
 
 <Tooltip />
+{#if focusMode}
+  <button
+    type="button"
+    class="icon-btn focus-exit-btn"
+    aria-label="Exit focus mode"
+    title="Exit focus mode (Esc)"
+    data-tooltip
+    onclick={() => (focusMode = false)}
+  >
+    <X size={16} strokeWidth={1.75} />
+  </button>
+{/if}
 <PerfOverlay visible={perfOverlayOpen} />
 
 <style>
@@ -5825,6 +5963,27 @@
 
   .workspace.hidden {
     display: none;
+  }
+
+  .workspace.focus-mode :global(.col-sidebar),
+  .workspace.focus-mode :global(.col-list),
+  .workspace.focus-mode :global(.col-drawer),
+  .workspace.focus-mode :global(.sidebar-edge-trigger),
+  .workspace.focus-mode :global(.col-resizer),
+  .workspace.focus-mode :global(.reader-top),
+  .workspace.focus-mode :global(.pane-nav-wrap),
+  .workspace.focus-mode :global(.pane-toolbar) {
+    display: none;
+  }
+
+  .focus-exit-btn {
+    position: fixed;
+    top: 12px;
+    right: 12px;
+    z-index: 95;
+    border: 1px solid var(--line);
+    background: var(--reader);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
   }
 
   .workspace.resizing {

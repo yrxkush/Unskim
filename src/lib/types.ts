@@ -5,6 +5,7 @@ export type FileStatus = "unread" | "changed" | "read";
 export interface Heading {
   level: number;
   text: string;
+  slug?: string;
 }
 
 export interface LocalImageRef {
@@ -26,6 +27,7 @@ export interface RenderedDocument {
   hasMermaid: boolean;
   localImages: LocalImageRef[];
   blockedRemoteImages: number;
+  wordCount?: number;
 }
 
 export interface ProjectSummary {
@@ -384,4 +386,5 @@ export interface DocumentPaneState {
   editorSavedSinceOpen: boolean;
   visibleMarkedRead: boolean;
   fontSize?: number;
+  showOutline?: boolean;
 }

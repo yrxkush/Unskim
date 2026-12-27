@@ -88,6 +88,8 @@ pub enum RenderMode {
 pub struct Heading {
     pub level: u8,
     pub text: String,
+    #[serde(default)]
+    pub slug: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,6 +109,8 @@ pub struct RenderedMarkdown {
     pub has_mermaid: bool,
     pub local_images: Vec<LocalImageRef>,
     pub blocked_remote_images: usize,
+    #[serde(default)]
+    pub word_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,6 +128,8 @@ pub struct RenderedDocument {
     pub has_mermaid: bool,
     pub local_images: Vec<LocalImageRef>,
     pub blocked_remote_images: usize,
+    #[serde(default)]
+    pub word_count: usize,
 }
 
 /// Decides between Markdown rendering and plain-text fallback based on `MAX_RENDER_BYTES`.
@@ -135,12 +141,14 @@ pub fn render_document_bytes(
     truncated: bool,
 ) -> RenderedDocument {
     if total_byte_len > (MAX_RENDER_BYTES as u64) || bytes.len() > MAX_RENDER_BYTES {
+        let plain_text = String::from_utf8_lossy(bytes).into_owned();
+        let word_count = plain_text.split_whitespace().count();
         return RenderedDocument {
             file_id,
             file_name,
             mode: RenderMode::PlainText,
             html: String::new(),
-            plain_text: String::from_utf8_lossy(bytes).into_owned(),
+            plain_text,
             byte_len: total_byte_len,
             truncated,
             headings: Vec::new(),
@@ -148,6 +156,7 @@ pub fn render_document_bytes(
             has_mermaid: false,
             local_images: Vec::new(),
             blocked_remote_images: 0,
+            word_count,
         };
     }
 
@@ -166,6 +175,7 @@ pub fn render_document_bytes(
         has_mermaid: rendered.has_mermaid,
         local_images: rendered.local_images,
         blocked_remote_images: rendered.blocked_remote_images,
+        word_count: rendered.word_count,
     }
 }
 
@@ -186,21 +196,30 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
 
     let nonce = make_render_nonce();
     let mut headings = Vec::new();
+    let mut used_slugs = std::collections::HashMap::<String, usize>::new();
     let mut has_code_blocks = false;
     let mut has_mermaid = false;
     let mut local_images = Vec::new();
     let mut blocked_remote_images = 0usize;
     let mut pending_slots: Vec<(String, usize, String)> = Vec::new();
+    let mut pending_anchors: Vec<String> = Vec::new();
+    let mut pending_links: Vec<(&'static str, String)> = Vec::new();
+    let mut word_count = 0usize;
 
     rewrite_and_inspect_ast(
         root,
+        &arena,
         &nonce,
         &mut headings,
+        &mut used_slugs,
         &mut has_code_blocks,
         &mut has_mermaid,
         &mut local_images,
         &mut blocked_remote_images,
         &mut pending_slots,
+        &mut pending_anchors,
+        &mut pending_links,
+        &mut word_count,
     );
 
     let mut raw_html = String::new();
@@ -208,7 +227,9 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
     let _ = format_html(root, &options, &mut raw_html);
 
     let sanitized = sanitize_html(&raw_html);
-    let final_html = replace_local_image_slots(&sanitized, &nonce, &pending_slots);
+    let with_images = replace_local_image_slots(&sanitized, &nonce, &pending_slots);
+    let with_anchors = replace_heading_anchor_slots(&with_images, &nonce, &pending_anchors);
+    let final_html = replace_internal_link_slots(&with_anchors, &nonce, &pending_links);
 
     RenderedMarkdown {
         html: final_html,
@@ -217,6 +238,7 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
         has_mermaid,
         local_images,
         blocked_remote_images,
+        word_count,
     }
 }
 
@@ -258,22 +280,80 @@ pub fn sanitize_html(raw_html: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn rewrite_and_inspect_ast<'a>(
     node: &'a AstNode<'a>,
+    arena: &'a Arena<'a>,
     nonce: &str,
     headings: &mut Vec<Heading>,
+    used_slugs: &mut std::collections::HashMap<String, usize>,
     has_code_blocks: &mut bool,
     has_mermaid: &mut bool,
     local_images: &mut Vec<LocalImageRef>,
     blocked_remote_images: &mut usize,
     pending_slots: &mut Vec<(String, usize, String)>,
+    pending_anchors: &mut Vec<String>,
+    pending_links: &mut Vec<(&'static str, String)>,
+    word_count: &mut usize,
 ) {
     let mut descend = true;
     let mut data = node.data.borrow_mut();
     match &mut data.value {
+        NodeValue::Text(text) => {
+            if !text.starts_with(&format!("HEADANCHOR_{nonce}_"))
+                && !text.starts_with(&format!("INTLINK_OPEN_{nonce}_"))
+                && !text.starts_with(&format!("INTLINK_CLOSE_{nonce}_"))
+            {
+                *word_count += text.split_whitespace().count();
+            }
+        }
+        NodeValue::Code(code) => {
+            *word_count += code.literal.split_whitespace().count();
+        }
         NodeValue::Heading(heading) => {
             let level = heading.level;
             drop(data);
             let text = collect_plain_text(node);
-            headings.push(Heading { level, text });
+            let slug = slugify_heading(&text, used_slugs);
+            let anchor_id = pending_anchors.len();
+            pending_anchors.push(slug.clone());
+            headings.push(Heading { level, text, slug });
+            let marker = arena.alloc(
+                NodeValue::Text(Cow::Owned(format!("HEADANCHOR_{nonce}_{anchor_id}_END"))).into(),
+            );
+            node.prepend(marker);
+        }
+        NodeValue::Link(link) => {
+            let raw_url = link.url.trim().to_string();
+            if raw_url.starts_with('#') && raw_url.len() > 1 {
+                let anchor_slug = normalize_anchor(raw_url.trim_start_matches('#'));
+                let link_id = pending_links.len();
+                pending_links.push(("anchor", anchor_slug));
+                link.url.clear();
+                drop(data);
+                let open_tok = arena.alloc(
+                    NodeValue::Text(Cow::Owned(format!("INTLINK_OPEN_{nonce}_{link_id}_END")))
+                        .into(),
+                );
+                let close_tok = arena.alloc(
+                    NodeValue::Text(Cow::Owned(format!("INTLINK_CLOSE_{nonce}_{link_id}_END")))
+                        .into(),
+                );
+                node.prepend(open_tok);
+                node.append(close_tok);
+            } else if is_relative_markdown_link(&raw_url) {
+                let link_id = pending_links.len();
+                pending_links.push(("file", raw_url));
+                link.url.clear();
+                drop(data);
+                let open_tok = arena.alloc(
+                    NodeValue::Text(Cow::Owned(format!("INTLINK_OPEN_{nonce}_{link_id}_END")))
+                        .into(),
+                );
+                let close_tok = arena.alloc(
+                    NodeValue::Text(Cow::Owned(format!("INTLINK_CLOSE_{nonce}_{link_id}_END")))
+                        .into(),
+                );
+                node.prepend(open_tok);
+                node.append(close_tok);
+            }
         }
         NodeValue::CodeBlock(cb) => {
             let lang = cb
@@ -286,6 +366,7 @@ fn rewrite_and_inspect_ast<'a>(
                 *has_mermaid = true;
             } else {
                 *has_code_blocks = true;
+                *word_count += cb.literal.split_whitespace().count();
             }
         }
         NodeValue::Image(link) => {
@@ -341,16 +422,162 @@ fn rewrite_and_inspect_ast<'a>(
         for child in children {
             rewrite_and_inspect_ast(
                 child,
+                arena,
                 nonce,
                 headings,
+                used_slugs,
                 has_code_blocks,
                 has_mermaid,
                 local_images,
                 blocked_remote_images,
                 pending_slots,
+                pending_anchors,
+                pending_links,
+                word_count,
             );
         }
     }
+}
+
+fn normalize_anchor(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().to_lowercase().chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "section".to_string()
+    } else {
+        out
+    }
+}
+
+fn slugify_heading(text: &str, used: &mut std::collections::HashMap<String, usize>) -> String {
+    let base = normalize_anchor(text);
+    let count = used.entry(base.clone()).or_insert(0);
+    let slug = if *count == 0 {
+        base
+    } else {
+        format!("{base}-{}", *count)
+    };
+    *count += 1;
+    slug
+}
+
+fn is_relative_markdown_link(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.starts_with('/')
+        || raw.starts_with("//")
+        || has_url_scheme(raw)
+    {
+        return false;
+    }
+    let path_part = raw.split(['#', '?']).next().unwrap_or("").trim();
+    if path_part.is_empty() {
+        return false;
+    }
+    let lower = path_part.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+}
+
+fn replace_heading_anchor_slots(sanitized: &str, nonce: &str, anchors: &[String]) -> String {
+    if anchors.is_empty() {
+        return sanitized.to_string();
+    }
+    let prefix = format!("HEADANCHOR_{nonce}_");
+    let mut out = String::with_capacity(sanitized.len());
+    let mut rest = sanitized;
+    while let Some(pos) = rest.find(&prefix) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + prefix.len()..];
+        let Some(end_rel) = after.find("_END") else {
+            out.push_str(&prefix);
+            rest = after;
+            continue;
+        };
+        let id_str = &after[..end_rel];
+        if !id_str.is_empty()
+            && id_str.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(id) = id_str.parse::<usize>()
+            && let Some(slug) = anchors.get(id)
+        {
+            out.push_str("<span class=\"heading-anchor\" data-anchor=\"");
+            out.push_str(&escape_html(slug));
+            out.push_str("\"></span>");
+            rest = &after[end_rel + "_END".len()..];
+            continue;
+        }
+        out.push_str(&prefix);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn replace_internal_link_slots(
+    sanitized: &str,
+    nonce: &str,
+    links: &[(&'static str, String)],
+) -> String {
+    if links.is_empty() {
+        return sanitized.to_string();
+    }
+    let open_prefix = format!("INTLINK_OPEN_{nonce}_");
+    let mut out = String::with_capacity(sanitized.len());
+    let mut rest = sanitized;
+    while let Some(pos) = rest.find(&open_prefix) {
+        let before = &rest[..pos];
+        let after = &rest[pos + open_prefix.len()..];
+        let Some(end_rel) = after.find("_END") else {
+            out.push_str(before);
+            out.push_str(&open_prefix);
+            rest = after;
+            continue;
+        };
+        let id_str = &after[..end_rel];
+        if !id_str.is_empty()
+            && id_str.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(id) = id_str.parse::<usize>()
+            && let Some((kind, target)) = links.get(id)
+        {
+            let close_tok = format!("INTLINK_CLOSE_{nonce}_{id_str}_END");
+            // Replace the enclosing stripped <a>...</a> emitted by ammonia with a safe role="link" span/a.
+            if let Some(a_idx) = before.rfind("<a")
+                && let Some(gt_rel) = before[a_idx..].find('>')
+                && a_idx + gt_rel + 1 == before.len()
+            {
+                out.push_str(&before[..a_idx]);
+                out.push_str("<a role=\"link\" tabindex=\"0\" class=\"internal-md-link\" data-internal-kind=\"");
+                out.push_str(kind);
+                out.push_str("\" data-internal-target=\"");
+                out.push_str(&escape_html(target));
+                out.push_str("\">");
+                let inner_and_after = &after[end_rel + "_END".len()..];
+                if let Some(close_pos) = inner_and_after.find(&close_tok) {
+                    out.push_str(&inner_and_after[..close_pos]);
+                    rest = &inner_and_after[close_pos + close_tok.len()..];
+                } else {
+                    rest = inner_and_after;
+                }
+                continue;
+            }
+        }
+        out.push_str(before);
+        out.push_str(&open_prefix);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn replace_local_image_slots(
@@ -461,6 +688,32 @@ fn escape_html(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renders_heading_anchors_internal_links_and_word_count() {
+        let md = "# Intro\n\nSee [details](other.md#sub) and [jump](#intro).\n\n## Intro\n\nFour words right here.";
+        let rendered = render_markdown(md);
+        assert_eq!(rendered.headings.len(), 2);
+        assert_eq!(rendered.headings[0].slug, "intro");
+        assert_eq!(rendered.headings[1].slug, "intro-1");
+        assert!(rendered.html.contains("data-anchor=\"intro\""));
+        assert!(rendered.html.contains("data-anchor=\"intro-1\""));
+        assert!(rendered.html.contains("data-internal-kind=\"file\""));
+        assert!(
+            rendered
+                .html
+                .contains("data-internal-target=\"other.md#sub\"")
+        );
+        assert!(rendered.html.contains("data-internal-kind=\"anchor\""));
+        assert!(rendered.html.contains("data-internal-target=\"intro\""));
+        assert!(!rendered.html.contains("INTLINK_"));
+        assert!(!rendered.html.contains("HEADANCHOR_"));
+        assert!(
+            rendered.word_count >= 10 && rendered.word_count <= 14,
+            "word_count={}",
+            rendered.word_count
+        );
+    }
 
     #[test]
     fn renders_gfm_features_code_and_mermaid() {
