@@ -1231,7 +1231,7 @@
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 8px;
   }
 
   .pane-toolbar-right {
@@ -1299,6 +1299,10 @@
 
   .icon-btn:hover:not(:disabled) {
     background: var(--selected);
+  }
+
+  .icon-btn:active:not(:disabled) {
+    opacity: 0.72;
   }
 
   .icon-btn.active,

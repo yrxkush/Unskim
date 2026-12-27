@@ -29,6 +29,7 @@
   import PaneNavigator from "$lib/PaneNavigator.svelte";
   import PerfOverlay from "$lib/PerfOverlay.svelte";
   import TaskView from "$lib/TaskView.svelte";
+  import ToolbarToggle from "$lib/ToolbarToggle.svelte";
   import TiledStrip, { type TiledHeaderContext } from "$lib/TiledStrip.svelte";
   import Tooltip from "$lib/Tooltip.svelte";
   import VirtualList from "$lib/VirtualList.svelte";
@@ -4090,49 +4091,41 @@
     >
       <div class="reader-title-group" data-tauri-drag-region>
         {#if panes.length >= 2}
-          <label class="same-width-toggle">
-            <input
-              type="checkbox"
-              checked={panesSameWidth}
-              onchange={(e) => {
-                panesSameWidth = (e.currentTarget as HTMLInputElement).checked;
-              }}
+          <ToolbarToggle
+            label="Same width"
+            pressed={panesSameWidth}
+            onToggle={(next) => (panesSameWidth = next)}
+          />
+          <div class="toolbar-group" role="group" aria-label="Text size group">
+            <div class="text-size-controls" role="group" aria-label="Text size">
+              <button
+                type="button"
+                class="icon-btn text-size-btn"
+                onclick={() => setFontSize(displayedFontSize - 1)}
+                disabled={displayedFontSize <= MIN_FONT_SIZE}
+                aria-label="Decrease text size"
+                data-tooltip
+              >
+                <Minus size={16} strokeWidth={1.75} />
+              </button>
+              <span class="text-size-value">{displayedFontSize}px</span>
+              <button
+                type="button"
+                class="icon-btn text-size-btn"
+                onclick={() => setFontSize(displayedFontSize + 1)}
+                disabled={displayedFontSize >= MAX_FONT_SIZE}
+                aria-label="Increase text size"
+                data-tooltip
+              >
+                <Plus size={16} strokeWidth={1.75} />
+              </button>
+            </div>
+            <ToolbarToggle
+              label="Same text size"
+              pressed={sameTextSize}
+              onToggle={(next) => setSameTextSize(next)}
             />
-            <span>Same width</span>
-          </label>
-          <div class="text-size-controls" role="group" aria-label="Text size">
-            <button
-              type="button"
-              class="icon-btn text-size-btn"
-              onclick={() => setFontSize(displayedFontSize - 1)}
-              disabled={displayedFontSize <= MIN_FONT_SIZE}
-              aria-label="Decrease text size"
-              data-tooltip
-            >
-              <Minus size={14} strokeWidth={1.75} />
-            </button>
-            <span class="text-size-value">{displayedFontSize}px</span>
-            <button
-              type="button"
-              class="icon-btn text-size-btn"
-              onclick={() => setFontSize(displayedFontSize + 1)}
-              disabled={displayedFontSize >= MAX_FONT_SIZE}
-              aria-label="Increase text size"
-              data-tooltip
-            >
-              <Plus size={14} strokeWidth={1.75} />
-            </button>
           </div>
-          <label class="same-width-toggle">
-            <input
-              type="checkbox"
-              checked={sameTextSize}
-              onchange={(e) => {
-                setSameTextSize((e.currentTarget as HTMLInputElement).checked);
-              }}
-            />
-            <span>Same text size</span>
-          </label>
           <span class="pane-count-label" data-tauri-drag-region>
             {panes.length} open
           </span>
@@ -4163,7 +4156,7 @@
               aria-label="Decrease text size"
               data-tooltip
             >
-              <Minus size={14} strokeWidth={1.75} />
+              <Minus size={16} strokeWidth={1.75} />
             </button>
             <span class="text-size-value">{displayedFontSize}px</span>
             <button
@@ -4174,7 +4167,7 @@
               aria-label="Increase text size"
               data-tooltip
             >
-              <Plus size={14} strokeWidth={1.75} />
+              <Plus size={16} strokeWidth={1.75} />
             </button>
           </div>
         {/if}
@@ -5664,9 +5657,16 @@
   .reader-title-group {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 16px;
     min-width: 0;
     flex: 1;
+  }
+
+  .toolbar-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
   }
 
   .reader-filename {
@@ -5684,58 +5684,39 @@
     text-overflow: ellipsis;
   }
 
-  .same-width-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 28px;
-    padding: 0 8px;
-    border-radius: 6px;
-    font-size: 12px;
-    cursor: pointer;
-    user-select: none;
-    white-space: nowrap;
-  }
-
-  .same-width-toggle:hover {
-    background: var(--selected);
-  }
-
-  .same-width-toggle input[type="checkbox"] {
-    margin: 0;
-    accent-color: var(--accent);
-    cursor: pointer;
-  }
-
   .text-size-controls {
     display: inline-flex;
     align-items: center;
-    gap: 2px;
+    gap: 0;
     height: 28px;
-    padding: 0 4px;
+    padding: 0;
     border-radius: 6px;
     border: 1px solid var(--line);
     background: transparent;
+    overflow: hidden;
     flex-shrink: 0;
   }
 
   .text-size-btn {
-    width: 22px;
-    height: 22px;
+    width: 28px;
+    height: 28px;
+    border-radius: 0;
   }
 
   .text-size-value {
-    min-width: 34px;
+    min-width: 40px;
     text-align: center;
     font-family: var(--mono-font);
-    font-size: 12px;
+    font-size: 13px;
+    line-height: 1;
     font-variant-numeric: tabular-nums;
     color: var(--text);
     user-select: none;
   }
 
   .pane-count-label {
-    font-size: 12px;
+    font-size: 13px;
+    line-height: 1;
     color: var(--muted);
     white-space: nowrap;
   }
@@ -5743,20 +5724,20 @@
   .reader-actions {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 8px;
     flex-shrink: 0;
   }
 
   .guide-launch-btn {
     appearance: none;
-    border: 0;
+    border: 1px solid var(--line);
     background: transparent;
     color: var(--text);
     font-family: var(--ui-font);
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 500;
     height: 28px;
-    padding: 0 8px 0 4px;
+    padding: 0 10px 0 4px;
     border-radius: 6px;
     display: inline-flex;
     align-items: center;
@@ -5766,7 +5747,11 @@
   }
 
   .guide-launch-btn:hover {
-    background: var(--list);
+    background: var(--selected);
+  }
+
+  .guide-launch-btn:active {
+    opacity: 0.72;
   }
 
   .guide-launch-box {
@@ -5893,6 +5878,10 @@
 
   .icon-btn:hover:not(:disabled) {
     background: var(--selected);
+  }
+
+  .icon-btn:active:not(:disabled) {
+    opacity: 0.72;
   }
 
   .icon-btn:disabled {

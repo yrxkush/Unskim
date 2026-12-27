@@ -578,7 +578,7 @@
           onpointerdown={(e) => handleGripPointerDown(entry.pane.paneId, e)}
           onkeydown={(e) => handleGripKeydown(entry.pane.paneId, e)}
         >
-          <GripVertical size={14} strokeWidth={1.75} />
+          <GripVertical size={16} strokeWidth={1.75} />
         </button>
 
         <button
@@ -587,7 +587,7 @@
           aria-label={`Close ${entry.displayName}`}
           onclick={() => onClosePane(entry.pane.paneId)}
         >
-          <X size={14} strokeWidth={1.75} />
+          <X size={16} strokeWidth={1.75} />
         </button>
       </article>
     {/each}
@@ -693,18 +693,18 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
-    padding-left: 24px;
-    padding-right: 28px;
+    padding-left: 30px;
+    padding-right: 30px;
     flex-shrink: 0;
   }
 
   .tile-grip-btn {
     position: absolute;
-    top: 10px;
+    top: 8px;
     left: 8px;
     appearance: none;
-    width: 24px;
-    height: 24px;
+    width: 28px;
+    height: 28px;
     padding: 0;
     border: 0;
     border-radius: 6px;
@@ -725,6 +725,7 @@
 
   .tile-grip-btn:active {
     cursor: grabbing;
+    opacity: 0.72;
   }
 
   .tile-num {
@@ -782,11 +783,11 @@
 
   .tile-close-btn {
     position: absolute;
-    top: 10px;
-    right: 10px;
+    top: 8px;
+    right: 8px;
     appearance: none;
-    width: 24px;
-    height: 24px;
+    width: 28px;
+    height: 28px;
     padding: 0;
     border: 0;
     border-radius: 6px;
@@ -802,6 +803,10 @@
   .tile-close-btn:hover {
     background: var(--selected);
     color: var(--text);
+  }
+
+  .tile-close-btn:active {
+    opacity: 0.72;
   }
 
   .tile-meta {

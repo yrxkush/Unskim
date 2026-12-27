@@ -651,6 +651,14 @@
     cursor: pointer;
   }
 
+  .icon-btn:hover:not(:disabled) {
+    background: var(--selected);
+  }
+
+  .icon-btn:active:not(:disabled) {
+    opacity: 0.72;
+  }
+
   .editor-banner {
     flex-shrink: 0;
     padding: 8px 16px;

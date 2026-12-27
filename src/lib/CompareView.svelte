@@ -1,6 +1,5 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import ArrowUpDown from "@lucide/svelte/icons/arrow-up-down";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronLeft from "@lucide/svelte/icons/chevron-left";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
@@ -16,6 +15,7 @@
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import X from "@lucide/svelte/icons/x";
   import TiledStrip from "$lib/TiledStrip.svelte";
+  import ToolbarToggle from "$lib/ToolbarToggle.svelte";
   import type {
     CompareCardData,
     CompareLineCell,
@@ -409,10 +409,6 @@
     commitSelection(nextOrder);
   }
 
-  function handleSameWidthChange(event: Event): void {
-    sameWidth = (event.currentTarget as HTMLInputElement).checked;
-  }
-
   function toggleMinimise(versionId: number): void {
     if (minimizedIds.includes(versionId)) {
       minimizedIds = minimizedIds.filter((id) => id !== versionId);
@@ -692,26 +688,18 @@
   <!-- Single 52px top bar: Same width, Scroll sync, change arrows, Back -->
   <header class="compare-topbar" data-tauri-drag-region>
     <div class="topbar-controls">
-      <label class="same-width-toggle">
-        <input
-          type="checkbox"
-          checked={sameWidth}
-          onchange={handleSameWidthChange}
-        />
-        <span>Same width</span>
-      </label>
+      <ToolbarToggle
+        label="Same width"
+        pressed={sameWidth}
+        onToggle={(next) => (sameWidth = next)}
+      />
 
-      <button
-        type="button"
-        class={["btn btn-compact", scrollSync && "btn-active"]}
-        aria-pressed={scrollSync}
-        onclick={() => (scrollSync = !scrollSync)}
-        aria-label="Toggle vertical scroll sync"
-        data-tooltip
-      >
-        <ArrowUpDown size={14} strokeWidth={1.75} aria-hidden="true" />
-        <span>Scroll sync</span>
-      </button>
+      <ToolbarToggle
+        label="Scroll sync"
+        ariaLabel="Toggle vertical scroll sync"
+        pressed={scrollSync}
+        onToggle={(next) => (scrollSync = next)}
+      />
 
       <div class="hunk-nav">
         <button
@@ -954,7 +942,7 @@
               onpointercancel={endDragReorder}
               onkeydown={handleGripKeydown}
             >
-              <GripVertical size={14} strokeWidth={1.75} aria-hidden="true" />
+              <GripVertical size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
 
             <button
@@ -965,7 +953,7 @@
               disabled={loading || view.prevVersionId === null}
               onclick={() => stepCardVersion(view.card.version.id, -1)}
             >
-              <ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />
+              <ChevronLeft size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
 
             <button
@@ -976,7 +964,7 @@
               disabled={loading || view.nextVersionId === null}
               onclick={() => stepCardVersion(view.card.version.id, 1)}
             >
-              <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
+              <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
 
             <div class="card-title-group">
@@ -1020,17 +1008,17 @@
 
               <button
                 type="button"
-                class="icon-btn icon-btn-sm"
+                class="icon-btn"
                 aria-label={`Minimise v${view.card.version.versionNumber}`}
                 data-tooltip
                 onclick={() => toggleMinimise(view.card.version.id)}
               >
-                <Minus size={14} strokeWidth={1.75} aria-hidden="true" />
+                <Minus size={16} strokeWidth={1.75} aria-hidden="true" />
               </button>
 
               <button
                 type="button"
-                class="icon-btn icon-btn-sm"
+                class="icon-btn"
                 aria-label={isMaximized
                   ? `Restore v${view.card.version.versionNumber} size`
                   : `Maximise v${view.card.version.versionNumber}`}
@@ -1038,20 +1026,20 @@
                 onclick={() => toggleMaximise(view.card.version.id)}
               >
                 {#if isMaximized}
-                  <Minimize2 size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <Minimize2 size={16} strokeWidth={1.75} aria-hidden="true" />
                 {:else}
-                  <Maximize2 size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <Maximize2 size={16} strokeWidth={1.75} aria-hidden="true" />
                 {/if}
               </button>
 
               <button
                 type="button"
-                class="icon-btn icon-btn-sm"
+                class="icon-btn"
                 aria-label={`Close v${view.card.version.versionNumber}`}
                 data-tooltip
                 onclick={() => closeCard(view.card.version.id)}
               >
-                <X size={14} strokeWidth={1.75} aria-hidden="true" />
+                <X size={16} strokeWidth={1.75} aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -1300,7 +1288,7 @@
   .topbar-controls {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 16px;
     flex-shrink: 0;
   }
 
@@ -1308,30 +1296,6 @@
     flex: 1;
     height: 100%;
     min-width: 16px;
-  }
-
-  .same-width-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 28px;
-    padding: 0 8px;
-    border-radius: 6px;
-    color: var(--text);
-    font-size: 12px;
-    cursor: pointer;
-    user-select: none;
-    white-space: nowrap;
-  }
-
-  .same-width-toggle:hover {
-    background: var(--selected);
-  }
-
-  .same-width-toggle input[type="checkbox"] {
-    margin: 0;
-    accent-color: var(--accent);
-    cursor: pointer;
   }
 
   .hunk-nav {
@@ -1654,13 +1618,17 @@
   }
 
   .icon-btn-sm {
-    width: 24px;
-    height: 24px;
+    width: 28px;
+    height: 28px;
   }
 
   .icon-btn:hover:not(:disabled) {
     background: var(--selected);
     color: var(--text);
+  }
+
+  .icon-btn:active:not(:disabled) {
+    opacity: 0.72;
   }
 
   .icon-btn:disabled {
