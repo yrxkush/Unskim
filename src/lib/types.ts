@@ -121,6 +121,8 @@ export interface DocumentDiff {
   addedLines: number;
   removedLines: number;
   hunkCount: number;
+  whitespaceOnly?: boolean;
+  notice?: string | null;
 }
 
 export interface IndexedOpenResult {

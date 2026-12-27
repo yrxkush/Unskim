@@ -61,6 +61,59 @@ pub struct DocumentDiff {
     pub added_lines: usize,
     pub removed_lines: usize,
     pub hunk_count: usize,
+    #[serde(default)]
+    pub whitespace_only: bool,
+    #[serde(default)]
+    pub notice: Option<String>,
+}
+
+impl DocumentDiff {
+    pub fn notice_only(message: impl Into<String>) -> Self {
+        Self {
+            lines: Vec::new(),
+            split_rows: Vec::new(),
+            added_lines: 0,
+            removed_lines: 0,
+            hunk_count: 0,
+            whitespace_only: false,
+            notice: Some(message.into()),
+        }
+    }
+}
+
+fn visualize_whitespace_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    let has_lf = raw.ends_with('\n');
+    let has_crlf = raw.ends_with("\r\n");
+    let body = if has_crlf {
+        &raw[..raw.len() - 2]
+    } else if has_lf {
+        &raw[..raw.len() - 1]
+    } else {
+        raw
+    };
+    for ch in body.chars() {
+        match ch {
+            ' ' => out.push('·'),
+            '\t' => out.push('→'),
+            '\r' => out.push('␍'),
+            _ => out.push(ch),
+        }
+    }
+    if has_crlf {
+        out.push_str("␍↵");
+    } else if has_lf {
+        out.push('↵');
+    } else {
+        out.push('∅');
+    }
+    out
+}
+
+fn strip_whitespace_and_eol(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
+        .collect()
 }
 
 /// Counts `(added_lines, removed_lines)` between two snapshots, returning `(0, 0)` when either
@@ -107,11 +160,11 @@ pub fn compute_diff(old_bytes: &[u8], new_bytes: &[u8]) -> Option<DocumentDiff> 
     let mut removed_lines = 0usize;
     let mut hunk_count = 0usize;
 
-    let mut pending_deletes: Vec<(usize, String)> = Vec::new();
-    let mut pending_inserts: Vec<(usize, String)> = Vec::new();
+    let mut pending_deletes: Vec<(usize, String, String)> = Vec::new();
+    let mut pending_inserts: Vec<(usize, String, String)> = Vec::new();
 
-    let flush_hunk = |pending_deletes: &mut Vec<(usize, String)>,
-                      pending_inserts: &mut Vec<(usize, String)>,
+    let flush_hunk = |pending_deletes: &mut Vec<(usize, String, String)>,
+                      pending_inserts: &mut Vec<(usize, String, String)>,
                       lines: &mut Vec<DiffLine>,
                       split_rows: &mut Vec<SplitDiffRow>,
                       added_lines: &mut usize,
@@ -131,46 +184,66 @@ pub fn compute_diff(old_bytes: &[u8], new_bytes: &[u8]) -> Option<DocumentDiff> 
         let mut del_spans_list: Vec<Vec<InlineSpan>> = vec![Vec::new(); del_count];
         let mut ins_spans_list: Vec<Vec<InlineSpan>> = vec![Vec::new(); ins_count];
 
+        let mut del_display: Vec<String> =
+            pending_deletes.iter().map(|(_, t, _)| t.clone()).collect();
+        let mut ins_display: Vec<String> =
+            pending_inserts.iter().map(|(_, t, _)| t.clone()).collect();
+
         for k in 0..del_count.min(ins_count) {
-            let (left_spans, right_spans) =
-                compute_word_spans(&pending_deletes[k].1, &pending_inserts[k].1);
-            del_spans_list[k] = left_spans;
-            ins_spans_list[k] = right_spans;
+            // If stripped text matches but raw differs, only spacing or line endings changed.
+            let old_raw = &pending_deletes[k].2;
+            let new_raw = &pending_inserts[k].2;
+            if old_raw != new_raw
+                && strip_whitespace_and_eol(old_raw) == strip_whitespace_and_eol(new_raw)
+            {
+                let old_vis = visualize_whitespace_chars(old_raw);
+                let new_vis = visualize_whitespace_chars(new_raw);
+                let (left_spans, right_spans) = compute_word_spans(&old_vis, &new_vis);
+                del_display[k] = old_vis;
+                ins_display[k] = new_vis;
+                del_spans_list[k] = left_spans;
+                ins_spans_list[k] = right_spans;
+            } else {
+                let (left_spans, right_spans) =
+                    compute_word_spans(&pending_deletes[k].1, &pending_inserts[k].1);
+                del_spans_list[k] = left_spans;
+                ins_spans_list[k] = right_spans;
+            }
         }
 
-        for (i, (old_no, text)) in pending_deletes.iter().enumerate() {
+        for (i, (old_no, _, _)) in pending_deletes.iter().enumerate() {
             lines.push(DiffLine {
                 kind: DiffLineKind::Delete,
                 old_line: Some(*old_no),
                 new_line: None,
-                text: text.clone(),
+                text: del_display[i].clone(),
                 spans: del_spans_list[i].clone(),
                 hunk_index: Some(hunk_idx),
             });
         }
-        for (i, (new_no, text)) in pending_inserts.iter().enumerate() {
+        for (i, (new_no, _, _)) in pending_inserts.iter().enumerate() {
             lines.push(DiffLine {
                 kind: DiffLineKind::Insert,
                 old_line: None,
                 new_line: Some(*new_no),
-                text: text.clone(),
+                text: ins_display[i].clone(),
                 spans: ins_spans_list[i].clone(),
                 hunk_index: Some(hunk_idx),
             });
         }
 
         for k in 0..pair_count {
-            let left = pending_deletes.get(k).map(|(old_no, text)| SplitDiffCell {
+            let left = pending_deletes.get(k).map(|(old_no, _, _)| SplitDiffCell {
                 line_no: Some(*old_no),
                 kind: DiffLineKind::Delete,
-                text: text.clone(),
+                text: del_display[k].clone(),
                 spans: del_spans_list[k].clone(),
                 hunk_index: Some(hunk_idx),
             });
-            let right = pending_inserts.get(k).map(|(new_no, text)| SplitDiffCell {
+            let right = pending_inserts.get(k).map(|(new_no, _, _)| SplitDiffCell {
                 line_no: Some(*new_no),
                 kind: DiffLineKind::Insert,
-                text: text.clone(),
+                text: ins_display[k].clone(),
                 spans: ins_spans_list[k].clone(),
                 hunk_index: Some(hunk_idx),
             });
@@ -186,13 +259,22 @@ pub fn compute_diff(old_bytes: &[u8], new_bytes: &[u8]) -> Option<DocumentDiff> 
     };
 
     for change in diff.iter_all_changes() {
+        let raw_val = change.value().to_string();
         let text = change.value().trim_end_matches(['\n', '\r']).to_string();
         match change.tag() {
             ChangeTag::Delete => {
-                pending_deletes.push((change.old_index().map(|i| i + 1).unwrap_or(0), text));
+                pending_deletes.push((
+                    change.old_index().map(|i| i + 1).unwrap_or(0),
+                    text,
+                    raw_val,
+                ));
             }
             ChangeTag::Insert => {
-                pending_inserts.push((change.new_index().map(|i| i + 1).unwrap_or(0), text));
+                pending_inserts.push((
+                    change.new_index().map(|i| i + 1).unwrap_or(0),
+                    text,
+                    raw_val,
+                ));
             }
             ChangeTag::Equal => {
                 flush_hunk(
@@ -245,12 +327,23 @@ pub fn compute_diff(old_bytes: &[u8], new_bytes: &[u8]) -> Option<DocumentDiff> 
         &mut hunk_count,
     );
 
+    let whitespace_only = old_bytes != new_bytes
+        && strip_whitespace_and_eol(old_text.as_ref())
+            == strip_whitespace_and_eol(new_text.as_ref());
+    let notice = if whitespace_only {
+        Some("Only spacing or line endings changed".to_string())
+    } else {
+        None
+    };
+
     Some(DocumentDiff {
         lines,
         split_rows,
         added_lines,
         removed_lines,
         hunk_count,
+        whitespace_only,
+        notice,
     })
 }
 

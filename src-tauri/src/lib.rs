@@ -171,6 +171,48 @@ fn sanitize_open_panes(raw: OpenPanesState, valid_ids: &HashSet<i64>) -> OpenPan
     }
 }
 
+fn build_diff_with_notices(
+    previous: Option<&[u8]>,
+    current: Option<&[u8]>,
+    history_enabled: bool,
+    file_size_bytes: u64,
+) -> Option<DocumentDiff> {
+    if file_size_bytes > md_core::MAX_RENDER_BYTES as u64 {
+        return Some(DocumentDiff::notice_only(
+            "File is too large to diff (over 2 MB).",
+        ));
+    }
+    let old_bytes = previous?;
+    let Some(new_bytes) = current else {
+        return Some(DocumentDiff::notice_only(
+            "File is too large to diff (over 2 MB).",
+        ));
+    };
+    if old_bytes == new_bytes {
+        return None;
+    }
+    let mut diff = match compute_diff(old_bytes, new_bytes) {
+        Some(d) => d,
+        None => {
+            return Some(DocumentDiff::notice_only(
+                "File is too large to diff (over 2 MB).",
+            ));
+        }
+    };
+    if diff.hunk_count == 0 && diff.notice.is_none() {
+        diff.whitespace_only = true;
+        diff.notice = Some("Only spacing or line endings changed".to_string());
+    }
+    if !history_enabled {
+        let suffix = "Version history is off.";
+        diff.notice = Some(match diff.notice.take() {
+            Some(existing) => format!("{existing} · {suffix}"),
+            None => suffix.to_string(),
+        });
+    }
+    Some(diff)
+}
+
 fn apply_open_read_state(
     db: &Database,
     file_id: i64,
@@ -178,10 +220,11 @@ fn apply_open_read_state(
     current_bytes: Option<&[u8]>,
     computed_diff: Option<&DocumentDiff>,
     should_mark_read: bool,
+    has_unreviewed_hash_change: bool,
 ) -> Result<(), String> {
     match (previous, computed_diff) {
         (None, _) => {
-            if should_mark_read {
+            if should_mark_read && !has_unreviewed_hash_change {
                 // Brand-new file: mark read and save the first snapshot (no diff).
                 db.mark_read_with_snapshot(file_id, current_bytes)
                     .map_err(|err| format!("Could not mark file read: {err}"))?;
@@ -195,8 +238,8 @@ fn apply_open_read_state(
             let _ = db.set_file_diff_counts(file_id, d.added_lines, d.removed_lines);
         }
         (Some(_), None) => {
-            // Unchanged since snapshot: leave snapshot untouched.
-            if should_mark_read && current_bytes.is_some() {
+            // Only mark read when bytes are actually unchanged (never clear changed >2MB files).
+            if should_mark_read && current_bytes.is_some() && !has_unreviewed_hash_change {
                 db.mark_read_with_snapshot(file_id, None)
                     .map_err(|err| format!("Could not mark file read: {err}"))?;
             }
@@ -1422,6 +1465,12 @@ async fn open_indexed_file(
 
         // Keep the last-reviewed snapshot intact for changed files until Mark reviewed (r).
         // Brand-new files (no snapshot yet) are marked read only when `mark_read` is true.
+        let history_enabled = state
+            .history
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref()?.is_enabled().ok())
+            .unwrap_or(false);
         let (diff, baseline_to_store) = {
             let db = state
                 .db
@@ -1430,15 +1479,20 @@ async fn open_indexed_file(
             let previous = db
                 .get_snapshot(file_id)
                 .map_err(|err| format!("Could not read previous snapshot: {err}"))?;
+            let has_unreviewed_hash_change = !db.is_file_clean(file_id).unwrap_or(true);
             drop(db);
 
             let current_bytes = opened.raw_bytes;
-            let computed_diff = match (&previous, &current_bytes) {
-                (Some(old_bytes), Some(new_bytes)) if old_bytes != new_bytes => {
-                    compute_diff(old_bytes, new_bytes).filter(|d| d.hunk_count > 0)
-                }
-                _ => None,
+            let bytes_differ = match (&previous, &current_bytes) {
+                (Some(old_bytes), Some(new_bytes)) => old_bytes != new_bytes,
+                _ => has_unreviewed_hash_change,
             };
+            let computed_diff = build_diff_with_notices(
+                previous.as_deref(),
+                current_bytes.as_deref(),
+                history_enabled,
+                opened.document.byte_len,
+            );
 
             let db = state
                 .db
@@ -1451,6 +1505,7 @@ async fn open_indexed_file(
                 current_bytes.as_deref(),
                 computed_diff.as_ref(),
                 should_mark_read,
+                bytes_differ,
             )?;
             if let Some(bytes) = &current_bytes {
                 let _ = db.reanchor_comments(file_id, &String::from_utf8_lossy(bytes));
@@ -1749,7 +1804,19 @@ async fn get_indexed_diff(app: AppHandle, file_id: i64) -> Result<Option<Documen
         if old_bytes == current_bytes {
             return Ok(None);
         }
-        Ok(compute_diff(&old_bytes, &current_bytes).filter(|d| d.hunk_count > 0))
+        let history_enabled = state
+            .history
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref()?.is_enabled().ok())
+            .unwrap_or(false);
+        let file_len = current_bytes.len() as u64;
+        Ok(build_diff_with_notices(
+            Some(&old_bytes),
+            Some(&current_bytes),
+            history_enabled,
+            file_len,
+        ))
     })
     .await
     .map_err(|err| format!("Could not compute diff: {err}"))?
@@ -1812,12 +1879,19 @@ async fn reload_indexed_document(
                             .ok()
                             .and_then(|map| map.get(indexed_file_id))
                     });
-                let diff = match (baseline, raw_bytes) {
-                    (Some(old_bytes), Some(new_bytes)) if old_bytes != new_bytes => {
-                        compute_diff(&old_bytes, &new_bytes).filter(|d| d.hunk_count > 0)
-                    }
-                    _ => None,
-                };
+                let history_enabled = state
+                    .history
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref()?.is_enabled().ok())
+                    .unwrap_or(false);
+                let byte_len = document.byte_len;
+                let diff = build_diff_with_notices(
+                    baseline.as_deref(),
+                    raw_bytes.as_deref(),
+                    history_enabled,
+                    byte_len,
+                );
                 if let Ok(db) = state.db.lock() {
                     if let Some(d) = &diff {
                         let _ = db.set_file_diff_counts(
@@ -3520,7 +3594,7 @@ mod tests {
         db.save_snapshot(clean_id, b"# Clean\n").unwrap();
 
         // Background open with mark_read = false keeps brand-new file unread with no snapshot.
-        apply_open_read_state(&db, new_id, None, Some(b"# New\n"), None, false).unwrap();
+        apply_open_read_state(&db, new_id, None, Some(b"# New\n"), None, false, false).unwrap();
         assert_eq!(
             db.list_project_files(project.id)
                 .unwrap()
@@ -3607,5 +3681,255 @@ mod tests {
         assert_eq!(legacy.sort_by, "date");
         assert_eq!(legacy.doc_font, "serif");
         assert_eq!(legacy.line_width, 72);
+    }
+
+    #[test]
+    fn part_e_eleven_change_scenarios_record_versions_and_highlights() {
+        let base = std::env::temp_dir().join(format!(
+            "unskim-part-e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj_dir = base.join("proj");
+        let hist_dir = base.join("hist");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&hist_dir).unwrap();
+        let file = proj_dir.join("notes.md");
+        std::fs::write(&file, "line1\nline2\n").unwrap();
+
+        let mut db = Database::open_in_memory().unwrap();
+        let (project, _) = db.add_or_get_project(&proj_dir).unwrap();
+        let mut hist = HistoryStore::open(&hist_dir.join("history.sqlite")).unwrap();
+        let canon = file.canonicalize().unwrap();
+
+        let mk_entry = |path: &Path| {
+            scan_single_file(&project.root, path, None)
+                .unwrap()
+                .expect("entry")
+        };
+
+        let init_bytes = b"line1\nline2\n";
+        let (fid, _) = db
+            .upsert_watched_file(project.id, &mk_entry(&canon), true)
+            .unwrap();
+        db.save_snapshot(fid, init_bytes).unwrap();
+        hist.record_baseline_if_missing(&canon, init_bytes, true)
+            .unwrap();
+
+        let mut prev_versions = hist.list_versions(&canon).unwrap().len();
+        let apply_change = |db: &Database,
+                            hist: &mut HistoryStore,
+                            prev_versions: &mut usize,
+                            bytes: &[u8],
+                            expected_versions_delta: usize,
+                            expected_ws_only: bool| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::fs::write(&file, bytes).unwrap();
+            let e = mk_entry(&canon);
+            let (_, changed) = db.upsert_watched_file(project.id, &e, false).unwrap();
+            assert!(changed, "upsert_watched_file must detect change");
+            if hist.is_enabled().unwrap_or(false) {
+                hist.record_version(&canon, bytes, VersionSource::Outside, false)
+                    .unwrap();
+            }
+            let snap = db.get_snapshot(fid).unwrap();
+            let diff = build_diff_with_notices(
+                snap.as_deref(),
+                Some(bytes),
+                hist.is_enabled().unwrap_or(false),
+                bytes.len() as u64,
+            )
+            .expect("diff must not be None when changed");
+            let ins_rows = diff
+                .lines
+                .iter()
+                .filter(|l| l.kind == md_core::DiffLineKind::Insert)
+                .count();
+            let del_rows = diff
+                .lines
+                .iter()
+                .filter(|l| l.kind == md_core::DiffLineKind::Delete)
+                .count();
+            assert_eq!(diff.added_lines, ins_rows);
+            assert_eq!(diff.removed_lines, del_rows);
+            if expected_ws_only {
+                assert!(
+                    diff.whitespace_only,
+                    "expected whitespace_only diff: {diff:?}"
+                );
+                assert!(
+                    diff.notice
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Only spacing or line endings changed"),
+                    "expected spacing notice, got {:?}",
+                    diff.notice
+                );
+            }
+            let now_versions = hist.list_versions(&canon).unwrap().len();
+            assert_eq!(now_versions, *prev_versions + expected_versions_delta);
+            *prev_versions = now_versions;
+        };
+
+        // 1) added line (x3)
+        apply_change(
+            &db,
+            &mut hist,
+            &mut prev_versions,
+            b"line1\nline2\nadd1\n",
+            1,
+            false,
+        );
+        apply_change(
+            &db,
+            &mut hist,
+            &mut prev_versions,
+            b"line1\nline2\nadd1\nadd2\n",
+            1,
+            false,
+        );
+        apply_change(
+            &db,
+            &mut hist,
+            &mut prev_versions,
+            b"line1\nline2\nadd1\nadd2\nadd3\n",
+            1,
+            false,
+        );
+        db.mark_read_with_snapshot(fid, Some(b"line1\nline2\nadd1\nadd2\nadd3\n"))
+            .unwrap();
+
+        // 2) removed line
+        apply_change(
+            &db,
+            &mut hist,
+            &mut prev_versions,
+            b"line1\nline2\n",
+            1,
+            false,
+        );
+        db.mark_read_with_snapshot(fid, Some(b"line1\nline2\n"))
+            .unwrap();
+
+        // 3) edited line
+        apply_change(
+            &db,
+            &mut hist,
+            &mut prev_versions,
+            b"line1\nline2 edited\n",
+            1,
+            false,
+        );
+        db.mark_read_with_snapshot(fid, Some(b"line1\nline2 edited\n"))
+            .unwrap();
+
+        // 4) only trailing newline
+        apply_change(
+            &db,
+            &mut hist,
+            &mut prev_versions,
+            b"line1\nline2 edited",
+            1,
+            true,
+        );
+        db.mark_read_with_snapshot(fid, Some(b"line1\nline2 edited"))
+            .unwrap();
+
+        // 5) only CRLF
+        apply_change(
+            &db,
+            &mut hist,
+            &mut prev_versions,
+            b"line1\r\nline2 edited\r\n",
+            1,
+            true,
+        );
+        db.mark_read_with_snapshot(fid, Some(b"line1\r\nline2 edited\r\n"))
+            .unwrap();
+
+        // 6) only spaces
+        apply_change(
+            &db,
+            &mut hist,
+            &mut prev_versions,
+            b"line1  \r\nline2 edited\r\n",
+            1,
+            true,
+        );
+        db.mark_read_with_snapshot(fid, Some(b"line1  \r\nline2 edited\r\n"))
+            .unwrap();
+
+        // 7) save by rename
+        let tmp = proj_dir.join(".md-edit-tmp-part-e");
+        let renamed_bytes = b"line1  \r\nrenamed line\r\n";
+        std::fs::write(&tmp, renamed_bytes).unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        let e = mk_entry(&canon);
+        let (_, changed) = db.upsert_watched_file(project.id, &e, false).unwrap();
+        assert!(changed);
+        hist.record_version(&canon, renamed_bytes, VersionSource::Outside, false)
+            .unwrap();
+        prev_versions += 1;
+
+        // 8) delete and recreate
+        std::fs::remove_file(&file).unwrap();
+        assert!(db.mark_path_missing(project.id, &canon).unwrap());
+        let recreated = b"recreated content\n";
+        std::fs::write(&file, recreated).unwrap();
+        let e = mk_entry(&canon);
+        let (_, changed) = db.upsert_watched_file(project.id, &e, false).unwrap();
+        assert!(changed);
+        hist.record_version(&canon, recreated, VersionSource::Outside, false)
+            .unwrap();
+        prev_versions += 1;
+
+        // 9) change while app closed (rescan picks it up)
+        let offline = b"offline edit\n";
+        std::fs::write(&file, offline).unwrap();
+        let existing_map = db.existing_files_map(project.id).unwrap();
+        let entries = md_core::collect_scan_entries(&project.root, &existing_map).unwrap();
+        assert_eq!(entries.len(), 1);
+        let _ = db
+            .apply_scan_batch(project.id, &entries, false, true, true)
+            .unwrap();
+        hist.record_version(&canon, offline, VersionSource::Outside, false)
+            .unwrap();
+        prev_versions += 1;
+        assert!(!db.is_file_clean(fid).unwrap());
+
+        // 10) file over 2 MB -> notice + opening does NOT clear changed state!
+        let big_size = (md_core::MAX_RENDER_BYTES as u64) + 1024;
+        let big_diff = build_diff_with_notices(Some(offline), None, true, big_size).unwrap();
+        assert!(big_diff.notice.as_deref().unwrap().contains("too large"));
+        apply_open_read_state(&db, fid, Some(offline), None, Some(&big_diff), true, true).unwrap();
+        assert!(
+            !db.is_file_clean(fid).unwrap(),
+            "opening >2MB changed file must never clear changed state"
+        );
+
+        // 11) history off -> zero new versions, notice mentions Version history is off
+        hist.set_enabled(false).unwrap();
+        apply_change(
+            &db,
+            &mut hist,
+            &mut prev_versions,
+            b"offline edit\nwith hist off\n",
+            0,
+            false,
+        );
+        let off_diff = build_diff_with_notices(
+            db.get_snapshot(fid).unwrap().as_deref(),
+            Some(b"offline edit\nwith hist off\n"),
+            false,
+            27,
+        )
+        .unwrap();
+        assert!(off_diff.notice.unwrap().contains("Version history is off"));
+        assert_eq!(hist.list_versions(&canon).unwrap().len(), prev_versions);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

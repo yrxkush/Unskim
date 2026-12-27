@@ -823,6 +823,12 @@
           </div>
         </div>
 
+        {#if pane.diff.notice}
+          <div class="banner" role="status">
+            <span>{pane.diff.notice}</span>
+          </div>
+        {/if}
+
         {#if useSplitDiff}
           <div class="diff-split" role="region" aria-label="Side-by-side changes">
             <div class="diff-split-head">
