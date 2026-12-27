@@ -1083,6 +1083,14 @@ async fn restore_version(
 }
 
 #[tauri::command]
+fn set_app_icon_theme(app: AppHandle, dark: bool) -> Result<(), String> {
+    app.run_on_main_thread(move || {
+        window_blur::set_app_icon_theme(dark);
+    })
+    .map_err(|err| format!("Could not update app icon: {err}"))
+}
+
+#[tauri::command]
 fn get_appearance_capabilities() -> window_blur::AppearanceCapabilities {
     window_blur::get_capabilities()
 }
@@ -3786,6 +3794,7 @@ pub fn run() {
             remove_demo,
             get_appearance_capabilities,
             set_window_appearance,
+            set_app_icon_theme,
             is_dev_mode,
             has_claude_plans_folder,
             take_pending_opens,

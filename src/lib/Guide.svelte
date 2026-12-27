@@ -199,9 +199,21 @@
     aria-labelledby="guide-title"
   >
     <header class="guide-header">
-      <div class="guide-heading">
-        <span class="guide-step">Page {pageIndex + 1} of {PAGES.length}</span>
-        <h2 id="guide-title" class="guide-title">{currentPage.title}</h2>
+      <div class="guide-heading-row">
+        <img
+          class="guide-logo"
+          src={resolvedVariant === "dark"
+            ? "/icons/unskim-icon-dark.svg"
+            : "/icons/unskim-icon-light.svg"}
+          alt=""
+          width="28"
+          height="28"
+          aria-hidden="true"
+        />
+        <div class="guide-heading">
+          <span class="guide-step">Page {pageIndex + 1} of {PAGES.length}</span>
+          <h2 id="guide-title" class="guide-title">{currentPage.title}</h2>
+        </div>
       </div>
       <button
         type="button"
@@ -352,6 +364,20 @@
     justify-content: space-between;
     gap: 12px;
     flex-shrink: 0;
+  }
+
+  .guide-heading-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .guide-logo {
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
+    display: block;
   }
 
   .guide-heading {

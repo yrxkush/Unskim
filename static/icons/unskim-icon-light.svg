@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="Unskim icon (light)">
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#F7F7F9"/>
+  <path d="M352 344 V544 C352 648 418 712 512 712 C606 712 672 648 672 544 V464" fill="none" stroke="#14151C" stroke-width="112" stroke-linecap="round"/>
+  <circle cx="672" cy="320" r="62" fill="#4B52F0"/>
+</svg>

@@ -233,6 +233,17 @@
   let autoHideCtrl: AutoHideSidebarController | null = null;
   let isNarrow = $state(false);
   let theme = $state<ThemePref>("system");
+  let systemIsDark = $state(false);
+  let resolvedIsDark = $derived(
+    theme === "dark" ||
+      theme === "high-contrast" ||
+      (theme === "system" && systemIsDark),
+  );
+  let appIconSrc = $derived(
+    resolvedIsDark
+      ? "/icons/unskim-icon-dark.svg"
+      : "/icons/unskim-icon-light.svg",
+  );
   let vimMode = $state(false);
   let defaultView = $state<"inbox" | "all">("inbox");
   let showStatsFooter = $state(true);
@@ -516,9 +527,17 @@
   });
 
   $effect(() => {
+    const dark = resolvedIsDark;
     if (typeof document !== "undefined") {
       document.documentElement.dataset.theme = theme;
+      const favicon = document.getElementById("app-favicon") as HTMLLinkElement | null;
+      if (favicon) {
+        favicon.href = dark
+          ? "/icons/unskim-icon-dark.svg"
+          : "/icons/unskim-icon-light.svg";
+      }
     }
+    void invoke("set_app_icon_theme", { dark }).catch(() => {});
   });
 
   $effect(() => {
@@ -602,7 +621,9 @@
     window.addEventListener("resize", syncViewport);
 
     const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+    systemIsDark = mediaQuery.matches;
     const onSchemeChange = () => {
+      systemIsDark = mediaQuery.matches;
       if (theme === "system") {
         void syncWindowAppearance(true);
         if (panes.some((p) => p.document?.hasMermaid)) {
@@ -5139,6 +5160,13 @@
       {#if panes.length === 0}
         {#if projects.length === 0}
           <section class="empty-state" aria-label="Welcome">
+            <img
+              class="welcome-logo"
+              src={appIconSrc}
+              alt="Unskim"
+              width="64"
+              height="64"
+            />
             <h1 class="empty-title">See what your agents wrote</h1>
             <p class="empty-copy">
               Add a project folder. New and changed Markdown lands in your Inbox.
@@ -5452,6 +5480,7 @@
     {confirmCloseMultiple}
     {rowDensity}
     {theme}
+    isDark={resolvedIsDark}
     {surface}
     {effectiveSurface}
     {reduceTransparency}
@@ -6762,6 +6791,13 @@
     transform: rotate(180deg);
     font-size: 12px;
     font-weight: 600;
+  }
+
+  .welcome-logo {
+    width: 64px;
+    height: 64px;
+    display: block;
+    margin-bottom: 4px;
   }
 
   .empty-state {

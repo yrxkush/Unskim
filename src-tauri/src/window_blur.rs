@@ -16,10 +16,15 @@ pub struct AppearanceCapabilities {
 mod macos {
     use super::{AppearanceCapabilities, MAX_BLUR_RADIUS, MIN_BLUR_RADIUS};
     use std::ffi::{c_char, c_int, c_schar, c_void};
+    use std::sync::atomic::{AtomicI8, Ordering};
     use std::sync::{Mutex, OnceLock};
     use tauri::WebviewWindow;
     use tauri::utils::config::WindowEffectsConfig;
     use tauri::window::{Effect, EffectState};
+
+    const ICON_DARK_PNG: &[u8] = include_bytes!("../icons/icon-dark.png");
+    const ICON_LIGHT_PNG: &[u8] = include_bytes!("../icons/icon-light.png");
+    static LAST_ICON_VARIANT: AtomicI8 = AtomicI8::new(-1);
 
     const RTLD_LAZY: c_int = 0x1;
     const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
@@ -142,6 +147,73 @@ mod macos {
             let msg_bool: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_schar =
                 std::mem::transmute(objc_msgSend as *const ());
             msg_bool(workspace, sel_reduce) != 0
+        }
+    }
+
+    pub fn set_app_icon_theme(dark: bool) {
+        let target: i8 = if dark { 1 } else { 0 };
+        if LAST_ICON_VARIANT.load(Ordering::Relaxed) == target {
+            return;
+        }
+        let bytes = if dark { ICON_DARK_PNG } else { ICON_LIGHT_PNG };
+        unsafe {
+            let ns_data_cls = objc_getClass(c"NSData".as_ptr());
+            let ns_image_cls = objc_getClass(c"NSImage".as_ptr());
+            let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+            if ns_data_cls.is_null() || ns_image_cls.is_null() || ns_app_cls.is_null() {
+                return;
+            }
+            let sel_data = sel_registerName(c"dataWithBytes:length:".as_ptr());
+            let sel_alloc = sel_registerName(c"alloc".as_ptr());
+            let sel_init_data = sel_registerName(c"initWithData:".as_ptr());
+            let sel_shared = sel_registerName(c"sharedApplication".as_ptr());
+            let sel_set_icon = sel_registerName(c"setApplicationIconImage:".as_ptr());
+            let sel_release = sel_registerName(c"release".as_ptr());
+            if sel_data.is_null()
+                || sel_alloc.is_null()
+                || sel_init_data.is_null()
+                || sel_shared.is_null()
+                || sel_set_icon.is_null()
+                || sel_release.is_null()
+            {
+                return;
+            }
+            let msg_data: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_void,
+                usize,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let msg_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_obj_arg: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let msg_void_arg: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            let data = msg_data(ns_data_cls, sel_data, bytes.as_ptr().cast(), bytes.len());
+            if data.is_null() {
+                return;
+            }
+            let allocated = msg_obj(ns_image_cls, sel_alloc);
+            if allocated.is_null() {
+                return;
+            }
+            let image = msg_obj_arg(allocated, sel_init_data, data);
+            if image.is_null() {
+                return;
+            }
+            let app = msg_obj(ns_app_cls, sel_shared);
+            if !app.is_null() {
+                msg_void_arg(app, sel_set_icon, image);
+                LAST_ICON_VARIANT.store(target, Ordering::Relaxed);
+            }
+            msg_void(image, sel_release);
         }
     }
 
@@ -666,6 +738,8 @@ mod macos {
         0.0
     }
 
+    pub fn set_app_icon_theme(_dark: bool) {}
+
     pub fn apply(
         _window: &WebviewWindow,
         _translucent: bool,
@@ -695,4 +769,8 @@ pub fn apply_window_blur(
     force_reclip: bool,
 ) -> AppearanceCapabilities {
     macos::apply(window, translucent, blur_radius, force_reclip)
+}
+
+pub fn set_app_icon_theme(dark: bool) {
+    macos::set_app_icon_theme(dark);
 }

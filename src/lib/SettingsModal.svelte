@@ -64,6 +64,7 @@
     confirmCloseMultiple: boolean;
     rowDensity: RowDensity;
     theme: ThemePref;
+    isDark: boolean;
     surface: SurfaceMode;
     effectiveSurface: SurfaceMode;
     reduceTransparency: boolean;
@@ -227,6 +228,14 @@
   >
     <aside class="settings-rail" aria-label="Settings categories">
       <div class="rail-header">
+        <img
+          class="rail-logo"
+          src={props.isDark ? "/icons/unskim-icon-dark.svg" : "/icons/unskim-icon-light.svg"}
+          alt=""
+          width="20"
+          height="20"
+          aria-hidden="true"
+        />
         <span class="rail-app-label">Settings</span>
       </div>
 
@@ -1127,6 +1136,16 @@
 
   .rail-header {
     padding: 4px 10px 6px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .rail-logo {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+    display: block;
   }
 
   .rail-app-label {
