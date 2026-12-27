@@ -49,6 +49,9 @@
     copiedFeedback?: boolean;
     translucent?: boolean;
     vimMode?: boolean;
+    showStatsFooter?: boolean;
+    expandFrontMatter?: boolean;
+    interactiveCheckboxes?: boolean;
     onDragPointerDown?: (event: PointerEvent) => void;
     onDragPointerMove?: (event: PointerEvent) => void;
     onDragPointerUp?: (event: PointerEvent) => void;
@@ -118,6 +121,9 @@
     copiedFeedback = false,
     translucent = false,
     vimMode = false,
+    showStatsFooter = true,
+    expandFrontMatter = false,
+    interactiveCheckboxes = true,
     onDragPointerDown,
     onDragPointerMove,
     onDragPointerUp,
@@ -548,6 +554,7 @@
     const el = articleEl;
     const doc = pane.document;
     const interactive =
+      interactiveCheckboxes &&
       !isEditing &&
       !pane.showDiff &&
       pane.indexedFileId !== null &&
@@ -1213,7 +1220,7 @@
         onclick={handleArticleClick}
       >
         {#if pane.document.frontMatter}
-          <details class="front-matter-box">
+          <details class="front-matter-box" open={expandFrontMatter}>
             <summary class="front-matter-summary">Properties</summary>
             <pre class="front-matter-pre">{pane.document.frontMatter}</pre>
           </details>
@@ -1398,7 +1405,7 @@
   {/if}
   </div>
 
-  {#if pane.document}
+  {#if pane.document && showStatsFooter}
     <footer class="pane-footer" aria-label="Document stats">
       <span class="pane-stats">{readingTimeLabel}</span>
     </footer>

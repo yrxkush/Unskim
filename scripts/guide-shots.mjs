@@ -392,10 +392,10 @@ async function captureTheme(port, theme) {
     // 2: Adding and importing folders (Settings > Folders)
     await evalJs(`document.querySelector('button[aria-label="Settings"]')?.click()`);
     await sleep(250);
-    await evalJs(`document.querySelector('.settings-sheet')?.scrollTo(0, 620)`);
+    await evalJs(`[...document.querySelectorAll('.settings-window .rail-item')].find(b => b.textContent.trim() === 'Folders')?.click()`);
     await sleep(200);
     await captureWebp(cdp, 2, theme);
-    await evalJs(`document.querySelector('.settings-sheet button[aria-label="Close settings"]')?.click()`);
+    await evalJs(`document.querySelector('.settings-window button[aria-label="Close settings"]')?.click()`);
     await sleep(200);
 
     // 3: Changes timeline (expanded branch + diff view)
@@ -441,9 +441,9 @@ async function captureTheme(port, theme) {
     // 6: Sidebar styles and auto-hide (Combined drawer pinned over centered panes)
     await evalJs2(`document.querySelector('button[aria-label="Settings"]')?.click()`);
     await sleep(200);
-    await evalJs2(`[...document.querySelectorAll('.settings-sheet .seg-opt')].find(b => b.textContent.trim() === 'Combined')?.click()`);
+    await evalJs2(`[...document.querySelectorAll('.settings-window .seg-opt')].find(b => b.textContent.trim() === 'Combined')?.click()`);
     await sleep(200);
-    await evalJs2(`document.querySelector('.settings-sheet button[aria-label="Close settings"]')?.click()`);
+    await evalJs2(`document.querySelector('.settings-window button[aria-label="Close settings"]')?.click()`);
     await sleep(400);
     await captureWebp(cdp2, 6, theme);
 
@@ -472,10 +472,10 @@ async function captureTheme(port, theme) {
     await evalJs2(`document.querySelector('.document-pane.focused button[aria-label="Restore pane"]')?.click()`);
     await sleep(350);
 
-    // 10: Appearance and shortcuts (Settings scrolled so 5 themes + Vim toggle are visible)
+    // 10: Appearance and shortcuts (Settings > Appearance showing 5 themes + surface sliders)
     await evalJs2(`document.querySelector('button[aria-label="Settings"]')?.click()`);
     await sleep(250);
-    await evalJs2(`document.querySelector('.settings-sheet')?.scrollTo(0, 420)`);
+    await evalJs2(`[...document.querySelectorAll('.settings-window .rail-item')].find(b => b.textContent.trim() === 'Appearance')?.click()`);
     await sleep(200);
     await captureWebp(cdp2, 10, theme);
 

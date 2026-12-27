@@ -2,8 +2,6 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { flushSync, onMount, tick } from "svelte";
-  import Bell from "@lucide/svelte/icons/bell";
-  import BellOff from "@lucide/svelte/icons/bell-off";
   import BookOpen from "@lucide/svelte/icons/book-open";
   import CheckCheck from "@lucide/svelte/icons/check-check";
   import Files from "@lucide/svelte/icons/files";
@@ -19,7 +17,6 @@
   import Plus from "@lucide/svelte/icons/plus";
   import Search from "@lucide/svelte/icons/search";
   import Settings from "@lucide/svelte/icons/settings";
-  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import X from "@lucide/svelte/icons/x";
   import ChangesTimeline from "$lib/ChangesTimeline.svelte";
   import CompareView from "$lib/CompareView.svelte";
@@ -29,6 +26,7 @@
   import ImportProgressToast from "$lib/ImportProgressToast.svelte";
   import PaneNavigator from "$lib/PaneNavigator.svelte";
   import PerfOverlay from "$lib/PerfOverlay.svelte";
+  import SettingsModal from "$lib/SettingsModal.svelte";
   import TaskView from "$lib/TaskView.svelte";
   import ToolbarToggle from "$lib/ToolbarToggle.svelte";
   import TiledStrip, { type TiledHeaderContext } from "$lib/TiledStrip.svelte";
@@ -236,6 +234,14 @@
   let isNarrow = $state(false);
   let theme = $state<ThemePref>("system");
   let vimMode = $state(false);
+  let defaultView = $state<"inbox" | "all">("inbox");
+  let showStatsFooter = $state(true);
+  let confirmCloseMultiple = $state(true);
+  let autoOpenOutline = $state(false);
+  let defaultDiffView = $state(true);
+  let expandFrontMatter = $state(false);
+  let editorDefaultPreview = $state(true);
+  let interactiveCheckboxes = $state(true);
   let surface = $state<SurfaceMode>("solid");
   let translucentArea = $state<TranslucentArea>("sidebars");
   let blurRadius = $state(DEFAULT_BLUR_RADIUS);
@@ -532,10 +538,18 @@
 
   onMount(() => {
     loadUiPrefs();
+    viewMode = defaultView;
 
     autoHideCtrl = createAutoHideSidebar({
       delayMs: 300,
       isMenuOpen: isNativeMenuOpen,
+      isSuspended: () =>
+        compareOpen ||
+        settingsOpen ||
+        guideOpen ||
+        paletteOpen ||
+        taskViewOpen ||
+        focusMode,
       isPointInDrawer: (clientX, clientY) => {
         if (!sidebarEl) return false;
         const rect = sidebarEl.getBoundingClientRect();
@@ -559,8 +573,9 @@
       autoHideCtrl?.pointerLeaveWindow();
     };
     const onDocumentPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
+      const target = event.target as HTMLElement | null;
       if (target && sidebarEl?.contains(target)) return;
+      if (target?.closest?.("[data-sidebar-toggle]")) return;
       autoHideCtrl?.pointerDownOutside();
     };
     const onVisibilityChange = () => {
@@ -780,6 +795,14 @@
         drawerProjectsHeight: number;
         drawerPinned: boolean;
         vimMode: boolean;
+        defaultView: "inbox" | "all";
+        showStatsFooter: boolean;
+        confirmCloseMultiple: boolean;
+        autoOpenOutline: boolean;
+        defaultDiffView: boolean;
+        expandFrontMatter: boolean;
+        editorDefaultPreview: boolean;
+        interactiveCheckboxes: boolean;
       }>;
       if (
         parsed.theme === "system" ||
@@ -792,6 +815,30 @@
       }
       if (typeof parsed.vimMode === "boolean") {
         vimMode = parsed.vimMode;
+      }
+      if (parsed.defaultView === "inbox" || parsed.defaultView === "all") {
+        defaultView = parsed.defaultView;
+      }
+      if (typeof parsed.showStatsFooter === "boolean") {
+        showStatsFooter = parsed.showStatsFooter;
+      }
+      if (typeof parsed.confirmCloseMultiple === "boolean") {
+        confirmCloseMultiple = parsed.confirmCloseMultiple;
+      }
+      if (typeof parsed.autoOpenOutline === "boolean") {
+        autoOpenOutline = parsed.autoOpenOutline;
+      }
+      if (typeof parsed.defaultDiffView === "boolean") {
+        defaultDiffView = parsed.defaultDiffView;
+      }
+      if (typeof parsed.expandFrontMatter === "boolean") {
+        expandFrontMatter = parsed.expandFrontMatter;
+      }
+      if (typeof parsed.editorDefaultPreview === "boolean") {
+        editorDefaultPreview = parsed.editorDefaultPreview;
+      }
+      if (typeof parsed.interactiveCheckboxes === "boolean") {
+        interactiveCheckboxes = parsed.interactiveCheckboxes;
       }
       const savedSurface = parsed.surface ?? parsed.sidebarMaterial;
       if (savedSurface === "solid" || savedSurface === "translucent") {
@@ -844,6 +891,14 @@
           drawerProjectsHeight,
           drawerPinned,
           vimMode,
+          defaultView,
+          showStatsFooter,
+          confirmCloseMultiple,
+          autoOpenOutline,
+          defaultDiffView,
+          expandFrontMatter,
+          editorDefaultPreview,
+          interactiveCheckboxes,
         }),
       );
     } catch {
@@ -1290,6 +1345,100 @@
     saveUiPrefs();
   }
 
+  function setDefaultView(next: "inbox" | "all"): void {
+    defaultView = next;
+    saveUiPrefs();
+  }
+
+  function setShowStatsFooter(next: boolean): void {
+    showStatsFooter = next;
+    saveUiPrefs();
+  }
+
+  function setConfirmCloseMultiple(next: boolean): void {
+    confirmCloseMultiple = next;
+    saveUiPrefs();
+  }
+
+  function setAutoOpenOutline(next: boolean): void {
+    autoOpenOutline = next;
+    saveUiPrefs();
+  }
+
+  function setDefaultDiffView(next: boolean): void {
+    defaultDiffView = next;
+    saveUiPrefs();
+  }
+
+  function setExpandFrontMatter(next: boolean): void {
+    expandFrontMatter = next;
+    saveUiPrefs();
+  }
+
+  function setEditorDefaultPreview(next: boolean): void {
+    editorDefaultPreview = next;
+    panes = panes.map((p) => (p.editMode ? p : { ...p, editorShowPreview: next }));
+    saveUiPrefs();
+  }
+
+  function setInteractiveCheckboxes(next: boolean): void {
+    interactiveCheckboxes = next;
+    saveUiPrefs();
+  }
+
+  function toggleSidebarOrDrawer(): void {
+    if (autoHideSidebar) {
+      if (drawerPinned) {
+        setDrawerPinned(false);
+        autoHideCtrl?.hideNow();
+      } else {
+        autoHideCtrl?.toggle();
+      }
+    } else if (sidebarStyle === "classic") {
+      sidebarOpen = !sidebarOpen;
+    } else {
+      setAutoHideSidebar(true);
+    }
+  }
+
+  function resetLayoutWidths(): void {
+    sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
+    listWidth = DEFAULT_LIST_WIDTH;
+    drawerWidth = DEFAULT_DRAWER_WIDTH;
+    drawerProjectsHeight = DEFAULT_DRAWER_PROJECTS_HEIGHT;
+    try {
+      localStorage.removeItem("document-pane-widths-v1");
+    } catch {
+      // Ignore storage errors.
+    }
+    tiledStripRef?.reloadWidthPrefs();
+    saveUiPrefs();
+    void persistCoreSettings();
+  }
+
+  function resetAllUiPrefs(): void {
+    theme = "system";
+    surface = "solid";
+    translucentArea = "sidebars";
+    blurRadius = DEFAULT_BLUR_RADIUS;
+    bgOpacity = DEFAULT_BG_OPACITY;
+    vimMode = false;
+    defaultView = "inbox";
+    showStatsFooter = true;
+    confirmCloseMultiple = true;
+    autoOpenOutline = false;
+    defaultDiffView = true;
+    expandFrontMatter = false;
+    editorDefaultPreview = true;
+    interactiveCheckboxes = true;
+    drawerPinned = false;
+    saveUiPrefs();
+    void syncWindowAppearance(true);
+    if (panes.some((p) => p.document?.hasMermaid)) {
+      docRenderKey += 1;
+    }
+  }
+
   function applyCornerRadius(radius: number): void {
     if (typeof document === "undefined") return;
     const safe = Number.isFinite(radius) ? Math.max(0, Math.round(radius)) : 0;
@@ -1349,12 +1498,6 @@
     }
   }
 
-  function formatBytes(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
   function createEmptyPane(overrides: Partial<DocumentPaneState> = {}): DocumentPaneState {
     paneCounter += 1;
     return {
@@ -1387,7 +1530,7 @@
       editorConflict: null,
       editorSaveError: null,
       editorNotice: null,
-      editorShowPreview: true,
+      editorShowPreview: editorDefaultPreview,
       editorPreviewDoc: null,
       editorSavedSinceOpen: false,
       visibleMarkedRead: false,
@@ -1523,7 +1666,7 @@
       const showDiff =
         forceDiff
           ? !!(result.diff && result.diff.hunkCount > 0)
-          : !!(result.diff && result.diff.hunkCount > 0);
+          : defaultDiffView && !!(result.diff && result.diff.hunkCount > 0);
       const nextComments = await invoke<CommentRow[]>("list_comments", {
         fileId: result.indexedFileId,
       }).catch(() => []);
@@ -1536,6 +1679,7 @@
         document: result.document,
         diff: result.diff,
         showDiff,
+        showOutline: autoOpenOutline && result.document.headings.length > 0,
         activeHunk: 0,
         expandedDiffRuns: [],
         comments: nextComments,
@@ -1907,6 +2051,10 @@
   function requestCloseAllPanes(): void {
     if (panes.length === 0) return;
     if (panes.some((p) => p.editorDirty)) {
+      closeAllModalOpen = true;
+      return;
+    }
+    if (confirmCloseMultiple && panes.length >= 2) {
       closeAllModalOpen = true;
       return;
     }
@@ -2680,6 +2828,7 @@
     compareFileName = fileName ?? findFileRow(fileId)?.fileName ?? "document.md";
     compareBanner = null;
     compareRestoredSinceOpen = false;
+    autoHideCtrl?.reset();
     compareOpen = true;
     await refreshCompareHistory(fileId, preferredVersionIds);
   }
@@ -2882,6 +3031,7 @@
     compareOpen = false;
     pendingRecreateRestore = null;
     compareBanner = null;
+    autoHideCtrl?.reset();
     if (compareRestoredSinceOpen) {
       compareRestoredSinceOpen = false;
       docRenderKey += 1;
@@ -3505,12 +3655,9 @@
       },
       {
         id: "act-sidebar",
-        label: sidebarOpen ? "Hide sidebar" : "Show sidebar",
-        hint: "⌘\\",
-        run: () => {
-          if (autoHideSidebar) setAutoHideSidebar(false);
-          else sidebarOpen = !sidebarOpen;
-        },
+        label: sidebarOverlayActive ? "Show sidebar" : "Toggle sidebar",
+        hint: "⌘T / ⌘\\",
+        run: toggleSidebarOrDrawer,
       },
       { id: "act-settings", label: "Open Settings", hint: "⌘,", run: openSettingsModal },
     ];
@@ -4008,20 +4155,9 @@
         setFontSize(DEFAULT_FONT_SIZE);
         return;
       }
-      if (key === "\\") {
+      if (key === "\\" || (key.toLowerCase() === "t" && !event.shiftKey && !event.altKey)) {
         event.preventDefault();
-        if (autoHideSidebar) {
-          if (drawerPinned) {
-            setDrawerPinned(false);
-            autoHideCtrl?.hideNow();
-          } else {
-            autoHideCtrl?.toggle();
-          }
-        } else if (sidebarStyle === "classic") {
-          sidebarOpen = !sidebarOpen;
-        } else {
-          setAutoHideSidebar(true);
-        }
+        toggleSidebarOrDrawer();
         return;
       }
       if (key.toLowerCase() === "o" && !event.shiftKey) {
@@ -4174,6 +4310,7 @@
     <button
       type="button"
       class="icon-btn"
+      data-sidebar-toggle
       onclick={() => {
         if (autoHideSidebar) setAutoHideSidebar(false);
         else sidebarOpen = false;
@@ -4269,15 +4406,6 @@
           {/if}
         </button>
       {/if}
-      <button
-        type="button"
-        class="icon-btn"
-        onclick={openSettingsModal}
-        aria-label="Settings"
-        data-tooltip
-      >
-        <Settings size={16} strokeWidth={1.75} />
-      </button>
     </div>
   </div>
 
@@ -4439,6 +4567,9 @@
     {copiedFeedback}
     translucent={readerTranslucent}
     {vimMode}
+    {showStatsFooter}
+    {expandFrontMatter}
+    {interactiveCheckboxes}
     onDragPointerDown={ctx.startDragReorder}
     onDragPointerMove={ctx.moveDragReorder}
     onDragPointerUp={ctx.endDragReorder}
@@ -4531,6 +4662,7 @@
         <button
           type="button"
           class="icon-btn"
+          data-sidebar-toggle
           onclick={() => {
             if (autoHideSidebar) setDrawerPinned(!drawerPinned);
             else sidebarOpen = true;
@@ -4816,6 +4948,20 @@
       data-tauri-drag-region
     >
       <div class="reader-title-group" data-tauri-drag-region>
+        {#if sidebarOverlayActive}
+          <button
+            type="button"
+            class={["icon-btn", { active: drawerOverlayShown }]}
+            data-sidebar-toggle
+            onclick={toggleSidebarOrDrawer}
+            aria-label="Toggle sidebar"
+            aria-pressed={drawerOverlayShown}
+            title="Toggle sidebar (⌘T / ⌘\)"
+            data-tooltip
+          >
+            <PanelLeft size={16} strokeWidth={1.75} />
+          </button>
+        {/if}
         {#if panes.length >= 2}
           <ToolbarToggle
             label="Same width"
@@ -5297,538 +5443,90 @@
 {/if}
 
 {#if settingsOpen}
-  <div
-    class="modal-backdrop"
-    role="presentation"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) settingsOpen = false;
+  <SettingsModal
+    {sidebarStyle}
+    {autoHideSidebar}
+    {showPaneNavigator}
+    {defaultView}
+    {showStatsFooter}
+    {confirmCloseMultiple}
+    {rowDensity}
+    {theme}
+    {surface}
+    {effectiveSurface}
+    {reduceTransparency}
+    {translucentArea}
+    {surfaceControlsDisabled}
+    {blurAvailable}
+    {blurRadius}
+    minBlurRadius={MIN_BLUR_RADIUS}
+    maxBlurRadius={MAX_BLUR_RADIUS}
+    {bgOpacity}
+    minBgOpacity={MIN_BG_OPACITY}
+    maxBgOpacity={MAX_BG_OPACITY}
+    {sortBy}
+    {docFont}
+    {displayedFontSize}
+    minFontSize={MIN_FONT_SIZE}
+    maxFontSize={MAX_FONT_SIZE}
+    {sameTextSize}
+    {lineWidth}
+    {autoOpenOutline}
+    {defaultDiffView}
+    {expandFrontMatter}
+    {editorCommand}
+    editors={EDITORS}
+    {vimMode}
+    {editorDefaultPreview}
+    {interactiveCheckboxes}
+    {projects}
+    {hasClaudePlans}
+    {claudePlansAdded}
+    {importDiscovering}
+    {historyStatus}
+    {historyBusy}
+    {perfOverlayOpen}
+    onClose={() => (settingsOpen = false)}
+    onSetSidebarStyle={setSidebarStyle}
+    onSetAutoHideSidebar={setAutoHideSidebar}
+    onSetShowPaneNavigator={setShowPaneNavigator}
+    onSetDefaultView={setDefaultView}
+    onSetShowStatsFooter={setShowStatsFooter}
+    onSetConfirmCloseMultiple={setConfirmCloseMultiple}
+    onSetRowDensity={setRowDensity}
+    onSetTheme={setTheme}
+    onSetSurface={setSurface}
+    onSetTranslucentArea={setTranslucentArea}
+    onSetBlurRadius={setBlurRadius}
+    onSetBgOpacity={setBgOpacity}
+    onResetAppearance={resetAppearance}
+    onSetSortBy={(v) => void setSortBy(v)}
+    onSetDocFont={setDocFont}
+    onSetFontSize={setFontSize}
+    onSetSameTextSize={setSameTextSize}
+    onSetLineWidth={setLineWidth}
+    onSetAutoOpenOutline={setAutoOpenOutline}
+    onSetDefaultDiffView={setDefaultDiffView}
+    onSetExpandFrontMatter={setExpandFrontMatter}
+    onSetEditor={setEditor}
+    onSetVimMode={setVimMode}
+    onSetEditorDefaultPreview={setEditorDefaultPreview}
+    onSetInteractiveCheckboxes={setInteractiveCheckboxes}
+    onAddClaudePlans={() => void addClaudePlans()}
+    onImportProjects={() => void importProjectsFromFolder()}
+    onAddFolder={() => void addFolder()}
+    onToggleMute={(p) => void toggleMute(p)}
+    onRemoveProject={(p) => void removeProject(p)}
+    onToggleHistoryEnabled={(v) => void toggleHistoryEnabled(v)}
+    onDeleteAllHistory={() => void openDeleteAllHistoryConfirm()}
+    onTogglePerfOverlay={(v) => (perfOverlayOpen = v)}
+    onOpenGuide={() => {
+      settingsOpen = false;
+      openGuide();
     }}
-  >
-    <div
-      class="settings-sheet"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="settings-title"
-    >
-      <div class="sheet-header">
-        <h2 id="settings-title" class="sheet-title">Settings</h2>
-        <button
-          type="button"
-          class="icon-btn"
-          onclick={() => (settingsOpen = false)}
-          aria-label="Close settings"
-          data-tooltip
-        >
-          <X size={16} strokeWidth={1.75} />
-        </button>
-      </div>
-
-      <div class="sheet-body">
-        <section class="settings-section">
-          <h3 class="settings-heading">Layout</h3>
-
-          <div class="settings-row">
-            <span>Sidebar style</span>
-            <div class="segmented" role="group" aria-label="Sidebar style">
-              <button
-                type="button"
-                class={["seg-opt", { active: sidebarStyle === "classic" }]}
-                onclick={() => setSidebarStyle("classic")}
-              >
-                Classic
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: sidebarStyle === "combined" }]}
-                onclick={() => setSidebarStyle("combined")}
-              >
-                Combined
-              </button>
-            </div>
-          </div>
-
-          <div class="settings-row">
-            <span>Auto-hide</span>
-            <div class="segmented" role="group" aria-label="Auto-hide">
-              <button
-                type="button"
-                class={["seg-opt", { active: !autoHideSidebar }]}
-                onclick={() => setAutoHideSidebar(false)}
-              >
-                Off
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: autoHideSidebar }]}
-                onclick={() => setAutoHideSidebar(true)}
-              >
-                On
-              </button>
-            </div>
-          </div>
-
-          <div class="settings-row">
-            <span>Density</span>
-            <div class="segmented" role="group" aria-label="Row density">
-              <button
-                type="button"
-                class={["seg-opt", { active: rowDensity === "comfortable" }]}
-                onclick={() => setRowDensity("comfortable")}
-              >
-                Comfortable
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: rowDensity === "compact" }]}
-                onclick={() => setRowDensity("compact")}
-              >
-                Compact
-              </button>
-            </div>
-          </div>
-
-          <div class="settings-row">
-            <span>Pane navigator</span>
-            <div class="segmented" role="group" aria-label="Pane navigator">
-              <button
-                type="button"
-                class={["seg-opt", { active: !showPaneNavigator }]}
-                onclick={() => setShowPaneNavigator(false)}
-              >
-                Off
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: showPaneNavigator }]}
-                onclick={() => setShowPaneNavigator(true)}
-              >
-                On
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <section class="settings-section">
-          <div class="settings-heading-row">
-            <h3 class="settings-heading">Appearance</h3>
-            <button type="button" class="btn" onclick={resetAppearance}>
-              Reset appearance
-            </button>
-          </div>
-
-          <div class="settings-row">
-            <span>Theme</span>
-            <div class="segmented" role="group" aria-label="Theme">
-              <button
-                type="button"
-                class={["seg-opt", { active: theme === "system" }]}
-                onclick={() => setTheme("system")}
-              >
-                System
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: theme === "light" }]}
-                onclick={() => setTheme("light")}
-              >
-                Light
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: theme === "dark" }]}
-                onclick={() => setTheme("dark")}
-              >
-                Dark
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: theme === "sepia" }]}
-                onclick={() => setTheme("sepia")}
-              >
-                Sepia
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: theme === "high-contrast" }]}
-                onclick={() => setTheme("high-contrast")}
-              >
-                High contrast
-              </button>
-            </div>
-          </div>
-
-          <div class="settings-row">
-            <span>Surface</span>
-            <div class="segmented" role="group" aria-label="Surface">
-              <button
-                type="button"
-                class={["seg-opt", { active: effectiveSurface === "solid" }]}
-                disabled={reduceTransparency}
-                onclick={() => setSurface("solid")}
-              >
-                Solid
-              </button>
-              <button
-                type="button"
-                class={[
-                  "seg-opt",
-                  { active: effectiveSurface === "translucent" },
-                ]}
-                disabled={reduceTransparency}
-                onclick={() => setSurface("translucent")}
-              >
-                Translucent
-              </button>
-            </div>
-          </div>
-
-          {#if reduceTransparency}
-            <p class="muted-text">
-              Surface is forced to Solid because macOS Reduce transparency is enabled in System Settings.
-            </p>
-          {/if}
-
-          <div class={["settings-row", { disabled: surfaceControlsDisabled }]}>
-            <span>Translucent area</span>
-            <div class="segmented" role="group" aria-label="Translucent area">
-              <button
-                type="button"
-                class={["seg-opt", { active: translucentArea === "full" }]}
-                disabled={surfaceControlsDisabled}
-                onclick={() => setTranslucentArea("full")}
-              >
-                Full app
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: translucentArea === "sidebars" }]}
-                disabled={surfaceControlsDisabled}
-                onclick={() => setTranslucentArea("sidebars")}
-              >
-                Sidebars only
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: translucentArea === "document" }]}
-                disabled={surfaceControlsDisabled}
-                onclick={() => setTranslucentArea("document")}
-              >
-                Document only
-              </button>
-            </div>
-          </div>
-
-          {#if blurAvailable}
-            <div class={["settings-row", { disabled: surfaceControlsDisabled }]}>
-              <label for="blur-slider">Blur</label>
-              <div class="slider-control">
-                <input
-                  id="blur-slider"
-                  type="range"
-                  min={MIN_BLUR_RADIUS}
-                  max={MAX_BLUR_RADIUS}
-                  step="1"
-                  value={blurRadius}
-                  disabled={surfaceControlsDisabled}
-                  oninput={(e) =>
-                    setBlurRadius(
-                      Number((e.currentTarget as HTMLInputElement).value),
-                    )}
-                />
-                <span class="slider-value">{blurRadius}</span>
-              </div>
-            </div>
-          {/if}
-
-          <div class={["settings-row", { disabled: surfaceControlsDisabled }]}>
-            <label for="opacity-slider">Background opacity</label>
-            <div class="slider-control">
-              <input
-                id="opacity-slider"
-                type="range"
-                min={MIN_BG_OPACITY}
-                max={MAX_BG_OPACITY}
-                step="1"
-                value={bgOpacity}
-                disabled={surfaceControlsDisabled}
-                oninput={(e) =>
-                  setBgOpacity(
-                    Number((e.currentTarget as HTMLInputElement).value),
-                  )}
-              />
-              <span class="slider-value">{bgOpacity}%</span>
-            </div>
-          </div>
-        </section>
-
-        <section class="settings-section">
-          <h3 class="settings-heading">Reading</h3>
-
-          <div class="settings-row">
-            <span>Sort files by</span>
-            <div class="segmented" role="group" aria-label="Sort files by">
-              <button
-                type="button"
-                class={["seg-opt", { active: sortBy === "date" }]}
-                onclick={() => void setSortBy("date")}
-              >
-                Date
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: sortBy === "name" }]}
-                onclick={() => void setSortBy("name")}
-              >
-                Name
-              </button>
-            </div>
-          </div>
-
-          <div class="settings-row">
-            <span>Font</span>
-            <div class="segmented" role="group" aria-label="Document font">
-              <button
-                type="button"
-                class={["seg-opt", { active: docFont === "serif" }]}
-                onclick={() => setDocFont("serif")}
-              >
-                Serif
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: docFont === "sans" }]}
-                onclick={() => setDocFont("sans")}
-              >
-                Sans
-              </button>
-            </div>
-          </div>
-
-          <div class="settings-row">
-            <span>Text size</span>
-            <div class="stepper">
-              <button
-                type="button"
-                class="icon-btn"
-                onclick={() => setFontSize(displayedFontSize - 1)}
-                disabled={displayedFontSize <= MIN_FONT_SIZE}
-                aria-label="Decrease text size"
-                data-tooltip
-              >
-                <Minus size={16} strokeWidth={1.75} />
-              </button>
-              <span class="stepper-value">{displayedFontSize}px</span>
-              <button
-                type="button"
-                class="icon-btn"
-                onclick={() => setFontSize(displayedFontSize + 1)}
-                disabled={displayedFontSize >= MAX_FONT_SIZE}
-                aria-label="Increase text size"
-                data-tooltip
-              >
-                <Plus size={16} strokeWidth={1.75} />
-              </button>
-            </div>
-          </div>
-
-          <div class="settings-row">
-            <span>Line width</span>
-            <div class="segmented" role="group" aria-label="Line width">
-              <button
-                type="button"
-                class={["seg-opt", { active: lineWidth === 60 }]}
-                onclick={() => setLineWidth(60)}
-              >
-                60ch
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: lineWidth === 72 }]}
-                onclick={() => setLineWidth(72)}
-              >
-                72ch
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: lineWidth === 84 }]}
-                onclick={() => setLineWidth(84)}
-              >
-                84ch
-              </button>
-            </div>
-          </div>
-
-          <div class="settings-row">
-            <span>Vim keys in editor</span>
-            <div class="segmented" role="group" aria-label="Vim keys in editor">
-              <button
-                type="button"
-                class={["seg-opt", { active: !vimMode }]}
-                onclick={() => setVimMode(false)}
-              >
-                Off
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: vimMode }]}
-                onclick={() => setVimMode(true)}
-              >
-                On
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <section class="settings-section">
-          <div class="settings-heading-row">
-            <h3 class="settings-heading">Folders</h3>
-            <div class="folder-add-actions">
-              {#if hasClaudePlans && !claudePlansAdded}
-                <button
-                  type="button"
-                  class="btn"
-                  onclick={() => void addClaudePlans()}
-                >
-                  Watch ~/.claude/plans
-                </button>
-              {/if}
-              <button
-                type="button"
-                class="btn"
-                disabled={importDiscovering}
-                onclick={() => void importProjectsFromFolder()}
-              >
-                Import projects…
-              </button>
-              <button
-                type="button"
-                class="btn"
-                onclick={() => void addFolder()}
-              >
-                Add folder
-              </button>
-            </div>
-          </div>
-
-          {#if projects.length === 0}
-            <p class="muted-text">No watched folders yet.</p>
-          {:else}
-            <div class="folder-list">
-              {#each projects as project (project.id)}
-                <div class="folder-item">
-                  <span class="folder-item-label">
-                    <Folder size={16} strokeWidth={1.75} />
-                    <span class="truncate">{project.name}</span>
-                    {#if project.muted}
-                      <span class="muted-text">Muted</span>
-                    {/if}
-                  </span>
-                  <div class="folder-item-actions">
-                    <button
-                      type="button"
-                      class="icon-btn"
-                      onclick={() => void toggleMute(project)}
-                      aria-label={project.muted ? "Unmute folder" : "Mute folder"}
-                      data-tooltip
-                    >
-                      {#if project.muted}
-                        <BellOff size={16} strokeWidth={1.75} />
-                      {:else}
-                        <Bell size={16} strokeWidth={1.75} />
-                      {/if}
-                    </button>
-                    <button
-                      type="button"
-                      class="icon-btn"
-                      onclick={() => void removeProject(project)}
-                      aria-label="Remove folder"
-                      data-tooltip
-                    >
-                      <X size={16} strokeWidth={1.75} />
-                    </button>
-                  </div>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        </section>
-
-        <section class="settings-section">
-          <h3 class="settings-heading">History</h3>
-
-          {#if !historyStatus.healthy}
-            <div class="history-alert" role="alert">
-              <TriangleAlert size={16} strokeWidth={1.75} />
-              <span>
-                {historyStatus.errorMessage ??
-                  "Version history is paused because its database could not be opened. Reading and editing still work."}
-              </span>
-            </div>
-          {/if}
-
-          <div class="settings-row">
-            <span>Keep version history</span>
-            <div class="segmented" role="group" aria-label="Keep version history">
-              <button
-                type="button"
-                class={["seg-opt", { active: historyStatus.enabled }]}
-                disabled={historyBusy || !historyStatus.healthy}
-                onclick={() => void toggleHistoryEnabled(true)}
-              >
-                On
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: !historyStatus.enabled }]}
-                disabled={historyBusy || !historyStatus.healthy}
-                onclick={() => void toggleHistoryEnabled(false)}
-              >
-                Off
-              </button>
-            </div>
-          </div>
-
-          <div class="settings-row">
-            <span class="muted-text">
-              {historyStatus.totalVersions} versions · {formatBytes(historyStatus.totalBytes)} compressed
-            </span>
-            <button
-              type="button"
-              class="btn btn-danger"
-              disabled={historyBusy ||
-                !historyStatus.healthy ||
-                historyStatus.totalVersions === 0}
-              onclick={() => void openDeleteAllHistoryConfirm()}
-            >
-              Delete all history
-            </button>
-          </div>
-
-          <p class="muted-text">
-            Changes made while the app is closed appear as one version at next launch.
-          </p>
-        </section>
-
-        <section class="settings-section">
-          <h3 class="settings-heading">Editor</h3>
-          <div class="settings-row">
-            <span>Open in editor</span>
-            <select
-              class="editor-select"
-              aria-label="Editor application"
-              value={editorCommand}
-              onchange={(e) =>
-                setEditor((e.currentTarget as HTMLSelectElement).value)}
-            >
-              {#each EDITORS as ed (ed.id)}
-                <option value={ed.id}>{ed.label}</option>
-              {/each}
-            </select>
-          </div>
-        </section>
-      </div>
-    </div>
-  </div>
+    onResetLayout={resetLayoutWidths}
+    onResetAllUiPrefs={resetAllUiPrefs}
+  />
 {/if}
 
 {#if closeAllModalOpen}
@@ -5847,43 +5545,68 @@
       aria-modal="true"
       aria-labelledby="close-all-title"
     >
-      <h2 id="close-all-title" class="sheet-title">
-        Unsaved changes
-      </h2>
-      <p class="dialog-copy">
-        These files have unsaved text:
-      </p>
-      <ul class="dirty-list">
-        {#each dirtyPanesForCloseAll as p (p.paneId)}
-          <li>{formatDisplayFileName(p.fileName, p.relPath, p.projectName)}</li>
-        {/each}
-      </ul>
-      <div class="dialog-actions">
-        <button
-          type="button"
-          class="btn"
-          disabled={closeAllBusy}
-          onclick={() => (closeAllModalOpen = false)}
-        >
-          Cancel
-        </button>
-        <button
-          type="button"
-          class="btn btn-danger"
-          disabled={closeAllBusy}
-          onclick={executeCloseAll}
-        >
-          Discard
-        </button>
-        <button
-          type="button"
-          class="btn btn-primary"
-          disabled={closeAllBusy}
-          onclick={() => void saveAllAndClosePanes()}
-        >
-          {closeAllBusy ? "Saving…" : "Save all"}
-        </button>
-      </div>
+      {#if dirtyPanesForCloseAll.length > 0}
+        <h2 id="close-all-title" class="sheet-title">
+          Unsaved changes
+        </h2>
+        <p class="dialog-copy">
+          These files have unsaved text:
+        </p>
+        <ul class="dirty-list">
+          {#each dirtyPanesForCloseAll as p (p.paneId)}
+            <li>{formatDisplayFileName(p.fileName, p.relPath, p.projectName)}</li>
+          {/each}
+        </ul>
+        <div class="dialog-actions">
+          <button
+            type="button"
+            class="btn"
+            disabled={closeAllBusy}
+            onclick={() => (closeAllModalOpen = false)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="btn btn-danger"
+            disabled={closeAllBusy}
+            onclick={executeCloseAll}
+          >
+            Discard
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={closeAllBusy}
+            onclick={() => void saveAllAndClosePanes()}
+          >
+            {closeAllBusy ? "Saving…" : "Save all"}
+          </button>
+        </div>
+      {:else}
+        <h2 id="close-all-title" class="sheet-title">
+          Close all {panes.length} panes?
+        </h2>
+        <p class="dialog-copy">
+          You can undo right afterward from the toast at the bottom.
+        </p>
+        <div class="dialog-actions">
+          <button
+            type="button"
+            class="btn"
+            onclick={() => (closeAllModalOpen = false)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            onclick={executeCloseAll}
+          >
+            Close all
+          </button>
+        </div>
+      {/if}
     </div>
   </div>
 {/if}
@@ -6267,7 +5990,7 @@
     top: 0;
     left: 0;
     bottom: 0;
-    width: 6px;
+    width: 12px;
     z-index: 44;
   }
 
@@ -7064,48 +6787,6 @@
     max-width: 38ch;
   }
 
-  .segmented {
-    display: inline-flex;
-    padding: 2px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: var(--list);
-  }
-
-  .seg-opt {
-    appearance: none;
-    border: 0;
-    background: transparent;
-    color: var(--muted);
-    font-family: var(--ui-font);
-    font-size: 12px;
-    padding: 4px 8px;
-    border-radius: 4px;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .seg-opt.active {
-    background: var(--selected);
-    color: var(--text);
-    font-weight: 500;
-  }
-
-  .stepper {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 0 4px;
-  }
-
-  .stepper-value {
-    min-width: 36px;
-    text-align: center;
-    font-size: 12px;
-  }
-
   /* Drag overlay */
   .drop-overlay {
     position: fixed;
@@ -7249,157 +6930,10 @@
     border: 1.5px solid var(--accent);
   }
 
-  .settings-sheet {
-    width: 100%;
-    max-width: 520px;
-    max-height: calc(100vh - 48px);
-    background: var(--reader);
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-
-  .sheet-header {
-    padding: 12px 16px;
-    border-bottom: 1px solid var(--line);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
   .sheet-title {
     margin: 0;
     font-size: 14px;
     font-weight: 600;
-  }
-
-  .sheet-body {
-    padding: 16px;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 24px;
-  }
-
-  .settings-section {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .settings-heading-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .settings-heading {
-    margin: 0;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
-  }
-
-  .settings-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    min-height: 28px;
-  }
-
-  .settings-row.disabled {
-    color: var(--muted);
-  }
-
-  .slider-control {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .slider-control input[type="range"] {
-    width: 140px;
-    accent-color: var(--accent);
-    cursor: pointer;
-  }
-
-  .slider-value {
-    width: 36px;
-    text-align: right;
-    font-family: var(--mono-font);
-    font-size: 12px;
-    color: var(--muted);
-  }
-
-  .folder-add-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .folder-list {
-    display: flex;
-    flex-direction: column;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    overflow: hidden;
-  }
-
-  .folder-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 4px 8px 4px 12px;
-    min-height: 32px;
-  }
-
-  .folder-item + .folder-item {
-    border-top: 1px solid var(--line);
-  }
-
-  .folder-item-label {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    flex: 1;
-  }
-
-  .folder-item-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-
-  .history-alert {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 8px 12px;
-    background: var(--diff-del);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    font-size: 12px;
-    color: var(--text);
-  }
-
-  .editor-select {
-    font-family: var(--ui-font);
-    font-size: 13px;
-    color: var(--text);
-    background: var(--list);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 4px 8px;
-    cursor: pointer;
   }
 
   .link-dialog {

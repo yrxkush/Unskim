@@ -1,0 +1,1597 @@
+<script lang="ts">
+  import Bell from "@lucide/svelte/icons/bell";
+  import BellOff from "@lucide/svelte/icons/bell-off";
+  import BookOpen from "@lucide/svelte/icons/book-open";
+  import CheckSquare from "@lucide/svelte/icons/check-square";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Columns2 from "@lucide/svelte/icons/columns-2";
+  import Compass from "@lucide/svelte/icons/compass";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import Folder from "@lucide/svelte/icons/folder";
+  import Gauge from "@lucide/svelte/icons/gauge";
+  import History from "@lucide/svelte/icons/history";
+  import Keyboard from "@lucide/svelte/icons/keyboard";
+  import Layers from "@lucide/svelte/icons/layers";
+  import LayoutList from "@lucide/svelte/icons/layout-list";
+  import ListTree from "@lucide/svelte/icons/list-tree";
+  import Minus from "@lucide/svelte/icons/minus";
+  import Palette from "@lucide/svelte/icons/palette";
+  import PanelLeft from "@lucide/svelte/icons/panel-left";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
+  import Settings from "@lucide/svelte/icons/settings";
+  import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import SquarePen from "@lucide/svelte/icons/square-pen";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
+  import Type from "@lucide/svelte/icons/type";
+  import Wrench from "@lucide/svelte/icons/wrench";
+  import X from "@lucide/svelte/icons/x";
+  import type {
+    DocFont,
+    HistoryStatus,
+    LineWidth,
+    ProjectSummary,
+    RowDensity,
+    SidebarStyle,
+    SortMode,
+  } from "$lib/types";
+
+  type CategoryId =
+    | "general"
+    | "appearance"
+    | "reading"
+    | "editor"
+    | "folders"
+    | "history"
+    | "shortcuts"
+    | "advanced";
+
+  type ThemePref = "system" | "light" | "dark" | "sepia" | "high-contrast";
+  type SurfaceMode = "solid" | "translucent";
+  type TranslucentArea = "full" | "sidebars" | "document";
+
+  interface Props {
+    sidebarStyle: SidebarStyle;
+    autoHideSidebar: boolean;
+    showPaneNavigator: boolean;
+    defaultView: "inbox" | "all";
+    showStatsFooter: boolean;
+    confirmCloseMultiple: boolean;
+    rowDensity: RowDensity;
+    theme: ThemePref;
+    surface: SurfaceMode;
+    effectiveSurface: SurfaceMode;
+    reduceTransparency: boolean;
+    translucentArea: TranslucentArea;
+    surfaceControlsDisabled: boolean;
+    blurAvailable: boolean;
+    blurRadius: number;
+    minBlurRadius: number;
+    maxBlurRadius: number;
+    bgOpacity: number;
+    minBgOpacity: number;
+    maxBgOpacity: number;
+    sortBy: SortMode;
+    docFont: DocFont;
+    displayedFontSize: number;
+    minFontSize: number;
+    maxFontSize: number;
+    sameTextSize: boolean;
+    lineWidth: LineWidth;
+    autoOpenOutline: boolean;
+    defaultDiffView: boolean;
+    expandFrontMatter: boolean;
+    editorCommand: string;
+    editors: ReadonlyArray<{ id: string; label: string }>;
+    vimMode: boolean;
+    editorDefaultPreview: boolean;
+    interactiveCheckboxes: boolean;
+    projects: ProjectSummary[];
+    hasClaudePlans: boolean;
+    claudePlansAdded: boolean;
+    importDiscovering: boolean;
+    historyStatus: HistoryStatus;
+    historyBusy: boolean;
+    perfOverlayOpen: boolean;
+    onClose: () => void;
+    onSetSidebarStyle: (v: SidebarStyle) => void;
+    onSetAutoHideSidebar: (v: boolean) => void;
+    onSetShowPaneNavigator: (v: boolean) => void;
+    onSetDefaultView: (v: "inbox" | "all") => void;
+    onSetShowStatsFooter: (v: boolean) => void;
+    onSetConfirmCloseMultiple: (v: boolean) => void;
+    onSetRowDensity: (v: RowDensity) => void;
+    onSetTheme: (v: ThemePref) => void;
+    onSetSurface: (v: SurfaceMode) => void;
+    onSetTranslucentArea: (v: TranslucentArea) => void;
+    onSetBlurRadius: (v: number) => void;
+    onSetBgOpacity: (v: number) => void;
+    onResetAppearance: () => void;
+    onSetSortBy: (v: SortMode) => void;
+    onSetDocFont: (v: DocFont) => void;
+    onSetFontSize: (v: number) => void;
+    onSetSameTextSize: (v: boolean) => void;
+    onSetLineWidth: (v: LineWidth) => void;
+    onSetAutoOpenOutline: (v: boolean) => void;
+    onSetDefaultDiffView: (v: boolean) => void;
+    onSetExpandFrontMatter: (v: boolean) => void;
+    onSetEditor: (v: string) => void;
+    onSetVimMode: (v: boolean) => void;
+    onSetEditorDefaultPreview: (v: boolean) => void;
+    onSetInteractiveCheckboxes: (v: boolean) => void;
+    onAddClaudePlans: () => void;
+    onImportProjects: () => void;
+    onAddFolder: () => void;
+    onToggleMute: (p: ProjectSummary) => void;
+    onRemoveProject: (p: ProjectSummary) => void;
+    onToggleHistoryEnabled: (v: boolean) => void;
+    onDeleteAllHistory: () => void;
+    onTogglePerfOverlay: (v: boolean) => void;
+    onOpenGuide: () => void;
+    onResetLayout: () => void;
+    onResetAllUiPrefs: () => void;
+  }
+
+  let props: Props = $props();
+
+  const CATEGORIES: Array<{
+    id: CategoryId;
+    label: string;
+    group: 0 | 1 | 2;
+  }> = [
+    { id: "general", label: "General", group: 0 },
+    { id: "appearance", label: "Appearance", group: 0 },
+    { id: "reading", label: "Reading", group: 0 },
+    { id: "editor", label: "Editor", group: 0 },
+    { id: "folders", label: "Folders", group: 1 },
+    { id: "history", label: "History", group: 1 },
+    { id: "shortcuts", label: "Shortcuts", group: 2 },
+    { id: "advanced", label: "Advanced", group: 2 },
+  ];
+
+  const SHORTCUTS: Array<{ keys: string; desc: string }> = [
+    { keys: "⌘T  /  ⌘\\", desc: "Show or hide sidebar / drawer" },
+    { keys: "⌘P", desc: "Quick open file (fuzzy search)" },
+    { keys: "⌘K", desc: "Search contents and commands" },
+    { keys: "⇧⌘O", desc: "Task view (3+ panes)" },
+    { keys: "⇧⌘L", desc: "Toggle document outline" },
+    { keys: "⇧⌘F", desc: "Toggle focus mode" },
+    { keys: "⇧⌘P", desc: "Print or save as PDF" },
+    { keys: "⌘E", desc: "Toggle source editor" },
+    { keys: "⌘W", desc: "Close focused pane" },
+    { keys: "⌥⌘W", desc: "Close all panes" },
+    { keys: "⌘1 – ⌘8", desc: "Jump to open pane" },
+    { keys: "⌘= / ⌘- / ⌘0", desc: "Text size up, down, reset" },
+    { keys: "⌘R", desc: "Reload focused document" },
+    { keys: "⌘,", desc: "Open or close Settings" },
+    { keys: "⇧⌘D", desc: "Toggle performance overlay" },
+    { keys: "j / k  ·  Enter", desc: "Move selection and open" },
+    { keys: "Esc", desc: "Leave focus mode, Task view, or modal" },
+  ];
+
+  let activeCategory = $state<CategoryId>("general");
+  let navHistory = $state<CategoryId[]>(["general"]);
+  let navIdx = $state(0);
+
+  let canGoBack = $derived(navIdx > 0);
+  let canGoForward = $derived(navIdx < navHistory.length - 1);
+  let activeLabel = $derived(
+    CATEGORIES.find((c) => c.id === activeCategory)?.label ?? "Settings",
+  );
+
+  function selectCategory(id: CategoryId): void {
+    if (id === activeCategory) return;
+    activeCategory = id;
+    const next = navHistory.slice(0, navIdx + 1);
+    next.push(id);
+    navHistory = next;
+    navIdx = next.length - 1;
+  }
+
+  function goBack(): void {
+    if (!canGoBack) return;
+    navIdx -= 1;
+    activeCategory = navHistory[navIdx];
+  }
+
+  function goForward(): void {
+    if (!canGoForward) return;
+    navIdx += 1;
+    activeCategory = navHistory[navIdx];
+  }
+
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+</script>
+
+<div
+  class="settings-backdrop"
+  role="presentation"
+  onclick={(e) => {
+    if (e.target === e.currentTarget) props.onClose();
+  }}
+>
+  <div
+    class="settings-window"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="settings-heading-title"
+  >
+    <aside class="settings-rail" aria-label="Settings categories">
+      <div class="rail-header">
+        <span class="rail-app-label">Settings</span>
+      </div>
+
+      <nav class="rail-nav">
+        {#each CATEGORIES as cat, idx (cat.id)}
+          {#if idx > 0 && CATEGORIES[idx - 1].group !== cat.group}
+            <div class="rail-sep" aria-hidden="true"></div>
+          {/if}
+          <button
+            type="button"
+            class={["rail-item", { active: activeCategory === cat.id }]}
+            aria-current={activeCategory === cat.id ? "page" : undefined}
+            onclick={() => selectCategory(cat.id)}
+          >
+            <span class="rail-icon" aria-hidden="true">
+              {#if cat.id === "general"}
+                <Settings size={15} strokeWidth={1.75} />
+              {:else if cat.id === "appearance"}
+                <Palette size={15} strokeWidth={1.75} />
+              {:else if cat.id === "reading"}
+                <BookOpen size={15} strokeWidth={1.75} />
+              {:else if cat.id === "editor"}
+                <SquarePen size={15} strokeWidth={1.75} />
+              {:else if cat.id === "folders"}
+                <Folder size={15} strokeWidth={1.75} />
+              {:else if cat.id === "history"}
+                <History size={15} strokeWidth={1.75} />
+              {:else if cat.id === "shortcuts"}
+                <Keyboard size={15} strokeWidth={1.75} />
+              {:else}
+                <Wrench size={15} strokeWidth={1.75} />
+              {/if}
+            </span>
+            <span>{cat.label}</span>
+          </button>
+        {/each}
+      </nav>
+    </aside>
+
+    <section class="settings-content">
+      <header class="content-header">
+        <div class="content-header-left">
+          <div class="history-pills" role="group" aria-label="Settings navigation">
+            <button
+              type="button"
+              class="nav-arrow-btn"
+              disabled={!canGoBack}
+              aria-label="Back"
+              onclick={goBack}
+            >
+              <ChevronLeft size={15} strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
+              class="nav-arrow-btn"
+              disabled={!canGoForward}
+              aria-label="Forward"
+              onclick={goForward}
+            >
+              <ChevronRight size={15} strokeWidth={1.75} />
+            </button>
+          </div>
+          <h2 id="settings-heading-title" class="content-title">{activeLabel}</h2>
+        </div>
+
+        <button
+          type="button"
+          class="close-btn"
+          aria-label="Close settings"
+          title="Close settings (Esc)"
+          onclick={props.onClose}
+        >
+          <X size={16} strokeWidth={1.75} />
+        </button>
+      </header>
+
+      <div class="content-scroll">
+        {#if activeCategory === "general"}
+          <div class="group-block">
+            <div class="group-label">Sidebar &amp; Layout</div>
+            <div class="settings-card">
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-blue"><PanelLeft size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Sidebar style</span>
+                    <span class="row-desc">Two columns or one combined drawer.</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Sidebar style">
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: props.sidebarStyle === "classic" }]}
+                    onclick={() => props.onSetSidebarStyle("classic")}
+                  >
+                    Classic
+                  </button>
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: props.sidebarStyle === "combined" }]}
+                    onclick={() => props.onSetSidebarStyle("combined")}
+                  >
+                    Combined
+                  </button>
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-indigo"><SlidersHorizontal size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Auto-hide sidebar</span>
+                    <span class="row-desc">Slide out on left edge hover or ⌘T / ⌘\.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.autoHideSidebar}
+                  aria-label="Auto-hide sidebar"
+                  class={["switch", { on: props.autoHideSidebar }]}
+                  onclick={() => props.onSetAutoHideSidebar(!props.autoHideSidebar)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-teal"><Columns2 size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Pane navigator bar</span>
+                    <span class="row-desc">Show quick chips at the bottom with 2+ panes.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.showPaneNavigator}
+                  aria-label="Show pane navigator"
+                  class={["switch", { on: props.showPaneNavigator }]}
+                  onclick={() => props.onSetShowPaneNavigator(!props.showPaneNavigator)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="group-block">
+            <div class="group-label">Behaviour</div>
+            <div class="settings-card">
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-orange"><Compass size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Default view on launch</span>
+                    <span class="row-desc">Start in Changes timeline or All files.</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Default view">
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: props.defaultView === "inbox" }]}
+                    onclick={() => props.onSetDefaultView("inbox")}
+                  >
+                    Inbox
+                  </button>
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: props.defaultView === "all" }]}
+                    onclick={() => props.onSetDefaultView("all")}
+                  >
+                    All files
+                  </button>
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-green"><FileText size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Show word count &amp; reading time</span>
+                    <span class="row-desc">Display stats footer at the bottom of each pane.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.showStatsFooter}
+                  aria-label="Show word count and reading time"
+                  class={["switch", { on: props.showStatsFooter }]}
+                  onclick={() => props.onSetShowStatsFooter(!props.showStatsFooter)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-red"><TriangleAlert size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Confirm before Close all</span>
+                    <span class="row-desc">Prompt when closing 2+ open panes (unsaved edits always ask).</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.confirmCloseMultiple}
+                  aria-label="Confirm before Close all"
+                  class={["switch", { on: props.confirmCloseMultiple }]}
+                  onclick={() => props.onSetConfirmCloseMultiple(!props.confirmCloseMultiple)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+        {:else if activeCategory === "appearance"}
+          <div class="group-block">
+            <div class="group-label-row">
+              <span class="group-label">Theme &amp; Surface</span>
+              <button type="button" class="btn-small" onclick={props.onResetAppearance}>
+                Reset appearance
+              </button>
+            </div>
+            <div class="settings-card">
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-blue"><Palette size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Theme</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Theme">
+                  {#each [
+                    ["system", "System"],
+                    ["light", "Light"],
+                    ["dark", "Dark"],
+                    ["sepia", "Sepia"],
+                    ["high-contrast", "High contrast"],
+                  ] as [id, label] (id)}
+                    <button
+                      type="button"
+                      class={["seg-opt", { active: props.theme === id }]}
+                      onclick={() => props.onSetTheme(id as ThemePref)}
+                    >
+                      {label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-indigo"><Layers size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Surface</span>
+                    {#if props.reduceTransparency}
+                      <span class="row-desc">Locked to Solid by macOS Reduce transparency.</span>
+                    {/if}
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Surface">
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: props.effectiveSurface === "solid" }]}
+                    disabled={props.reduceTransparency}
+                    onclick={() => props.onSetSurface("solid")}
+                  >
+                    Solid
+                  </button>
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: props.effectiveSurface === "translucent" }]}
+                    disabled={props.reduceTransparency}
+                    onclick={() => props.onSetSurface("translucent")}
+                  >
+                    Translucent
+                  </button>
+                </div>
+              </div>
+
+              <div class={["card-row", { muted: props.surfaceControlsDisabled }]}>
+                <div class="row-left">
+                  <span class="tile tile-teal"><Sparkles size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Translucent area</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Translucent area">
+                  {#each [
+                    ["full", "Full app"],
+                    ["sidebars", "Sidebars only"],
+                    ["document", "Document only"],
+                  ] as [id, label] (id)}
+                    <button
+                      type="button"
+                      class={["seg-opt", { active: props.translucentArea === id }]}
+                      disabled={props.surfaceControlsDisabled}
+                      onclick={() => props.onSetTranslucentArea(id as TranslucentArea)}
+                    >
+                      {label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              {#if props.blurAvailable}
+                <div class={["card-row", { muted: props.surfaceControlsDisabled }]}>
+                  <div class="row-left">
+                    <span class="tile tile-purple"><SlidersHorizontal size={14} strokeWidth={1.9} /></span>
+                    <label for="s-blur" class="row-title">Blur radius</label>
+                  </div>
+                  <div class="slider-control">
+                    <input
+                      id="s-blur"
+                      type="range"
+                      min={props.minBlurRadius}
+                      max={props.maxBlurRadius}
+                      step="1"
+                      value={props.blurRadius}
+                      disabled={props.surfaceControlsDisabled}
+                      oninput={(e) => props.onSetBlurRadius(Number((e.currentTarget as HTMLInputElement).value))}
+                    />
+                    <span class="slider-value">{props.blurRadius}</span>
+                  </div>
+                </div>
+              {/if}
+
+              <div class={["card-row", { muted: props.surfaceControlsDisabled }]}>
+                <div class="row-left">
+                  <span class="tile tile-gray"><Layers size={14} strokeWidth={1.9} /></span>
+                  <label for="s-opacity" class="row-title">Background opacity</label>
+                </div>
+                <div class="slider-control">
+                  <input
+                    id="s-opacity"
+                    type="range"
+                    min={props.minBgOpacity}
+                    max={props.maxBgOpacity}
+                    step="1"
+                    value={props.bgOpacity}
+                    disabled={props.surfaceControlsDisabled}
+                    oninput={(e) => props.onSetBgOpacity(Number((e.currentTarget as HTMLInputElement).value))}
+                  />
+                  <span class="slider-value">{props.bgOpacity}%</span>
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-green"><LayoutList size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">File list density</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="File list density">
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: props.rowDensity === "comfortable" }]}
+                    onclick={() => props.onSetRowDensity("comfortable")}
+                  >
+                    Comfortable
+                  </button>
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: props.rowDensity === "compact" }]}
+                    onclick={() => props.onSetRowDensity("compact")}
+                  >
+                    Compact
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+        {:else if activeCategory === "reading"}
+          <div class="group-block">
+            <div class="group-label">Typography</div>
+            <div class="settings-card">
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-blue"><Type size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Document font</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Document font">
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: props.docFont === "serif" }]}
+                    onclick={() => props.onSetDocFont("serif")}
+                  >
+                    Serif
+                  </button>
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: props.docFont === "sans" }]}
+                    onclick={() => props.onSetDocFont("sans")}
+                  >
+                    Sans
+                  </button>
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-indigo"><BookOpen size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Text size</span>
+                  </div>
+                </div>
+                <div class="stepper">
+                  <button
+                    type="button"
+                    class="step-btn"
+                    disabled={props.displayedFontSize <= props.minFontSize}
+                    aria-label="Decrease text size"
+                    onclick={() => props.onSetFontSize(props.displayedFontSize - 1)}
+                  >
+                    <Minus size={14} strokeWidth={1.75} />
+                  </button>
+                  <span class="stepper-value">{props.displayedFontSize}px</span>
+                  <button
+                    type="button"
+                    class="step-btn"
+                    disabled={props.displayedFontSize >= props.maxFontSize}
+                    aria-label="Increase text size"
+                    onclick={() => props.onSetFontSize(props.displayedFontSize + 1)}
+                  >
+                    <Plus size={14} strokeWidth={1.75} />
+                  </button>
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-teal"><Columns2 size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Same text size in all panes</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.sameTextSize}
+                  aria-label="Same text size in all panes"
+                  class={["switch", { on: props.sameTextSize }]}
+                  onclick={() => props.onSetSameTextSize(!props.sameTextSize)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-purple"><SlidersHorizontal size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Line width</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Line width">
+                  {#each [60, 72, 84] as w (w)}
+                    <button
+                      type="button"
+                      class={["seg-opt", { active: props.lineWidth === w }]}
+                      onclick={() => props.onSetLineWidth(w as LineWidth)}
+                    >
+                      {w}ch
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="group-block">
+            <div class="group-label">Documents</div>
+            <div class="settings-card">
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-orange"><LayoutList size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Sort files by</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Sort files by">
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: props.sortBy === "date" }]}
+                    onclick={() => props.onSetSortBy("date")}
+                  >
+                    Date
+                  </button>
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: props.sortBy === "name" }]}
+                    onclick={() => props.onSetSortBy("name")}
+                  >
+                    Name
+                  </button>
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-green"><ListTree size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Auto-open Outline on load</span>
+                    <span class="row-desc">Show heading panel when a file has headings.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.autoOpenOutline}
+                  aria-label="Auto-open Outline on load"
+                  class={["switch", { on: props.autoOpenOutline }]}
+                  onclick={() => props.onSetAutoOpenOutline(!props.autoOpenOutline)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-red"><FileDiff size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Open changed files in diff view</span>
+                    <span class="row-desc">Off opens changed files directly in Read view.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.defaultDiffView}
+                  aria-label="Open changed files in diff view"
+                  class={["switch", { on: props.defaultDiffView }]}
+                  onclick={() => props.onSetDefaultDiffView(!props.defaultDiffView)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-gray"><FileText size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Expand YAML Properties by default</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.expandFrontMatter}
+                  aria-label="Expand YAML Properties by default"
+                  class={["switch", { on: props.expandFrontMatter }]}
+                  onclick={() => props.onSetExpandFrontMatter(!props.expandFrontMatter)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+        {:else if activeCategory === "editor"}
+          <div class="group-block">
+            <div class="group-label">Editing &amp; Input</div>
+            <div class="settings-card">
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-blue"><SquarePen size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">External editor</span>
+                    <span class="row-desc">Used by Open in editor toolbar action.</span>
+                  </div>
+                </div>
+                <select
+                  class="editor-select"
+                  aria-label="Editor application"
+                  value={props.editorCommand}
+                  onchange={(e) => props.onSetEditor((e.currentTarget as HTMLSelectElement).value)}
+                >
+                  {#each props.editors as ed (ed.id)}
+                    <option value={ed.id}>{ed.label}</option>
+                  {/each}
+                </select>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-green"><Terminal size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Vim keys in editor</span>
+                    <span class="row-desc">Loads @replit/codemirror-vim only when enabled.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.vimMode}
+                  aria-label="Vim keys in editor"
+                  class={["switch", { on: props.vimMode }]}
+                  onclick={() => props.onSetVimMode(!props.vimMode)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-indigo"><Columns2 size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Open live preview when editing</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.editorDefaultPreview}
+                  aria-label="Open live preview when editing"
+                  class={["switch", { on: props.editorDefaultPreview }]}
+                  onclick={() => props.onSetEditorDefaultPreview(!props.editorDefaultPreview)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-orange"><CheckSquare size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Interactive task checkboxes</span>
+                    <span class="row-desc">Clicking a checkbox updates that line safely with hash verification.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.interactiveCheckboxes}
+                  aria-label="Interactive task checkboxes"
+                  class={["switch", { on: props.interactiveCheckboxes }]}
+                  onclick={() => props.onSetInteractiveCheckboxes(!props.interactiveCheckboxes)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+        {:else if activeCategory === "folders"}
+          <div class="group-block">
+            <div class="group-label-row">
+              <span class="group-label">Watched folders ({props.projects.length})</span>
+              <div class="folder-actions">
+                {#if props.hasClaudePlans && !props.claudePlansAdded}
+                  <button type="button" class="btn-small" onclick={props.onAddClaudePlans}>
+                    Watch ~/.claude/plans
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="btn-small"
+                  disabled={props.importDiscovering}
+                  onclick={props.onImportProjects}
+                >
+                  Import projects…
+                </button>
+                <button type="button" class="btn-small btn-accent" onclick={props.onAddFolder}>
+                  Add folder
+                </button>
+              </div>
+            </div>
+
+            <div class="settings-card">
+              {#if props.projects.length === 0}
+                <div class="card-empty">No watched folders yet. Add a project folder to begin.</div>
+              {:else}
+                {#each props.projects as project (project.id)}
+                  <div class="card-row">
+                    <div class="row-left">
+                      <span class="tile tile-blue"><Folder size={14} strokeWidth={1.9} /></span>
+                      <div class="row-text">
+                        <span class="row-title">{project.name}</span>
+                        <span class="row-desc">
+                          {project.totalCount} files{project.muted ? " · Muted" : ""}
+                        </span>
+                      </div>
+                    </div>
+                    <div class="folder-row-btns">
+                      <button
+                        type="button"
+                        class="step-btn"
+                        aria-label={project.muted ? "Unmute folder" : "Mute folder"}
+                        title={project.muted ? "Unmute folder" : "Mute folder"}
+                        onclick={() => props.onToggleMute(project)}
+                      >
+                        {#if project.muted}
+                          <BellOff size={15} strokeWidth={1.75} />
+                        {:else}
+                          <Bell size={15} strokeWidth={1.75} />
+                        {/if}
+                      </button>
+                      <button
+                        type="button"
+                        class="step-btn"
+                        aria-label="Remove folder"
+                        title="Remove from app (never deletes files)"
+                        onclick={() => props.onRemoveProject(project)}
+                      >
+                        <X size={15} strokeWidth={1.75} />
+                      </button>
+                    </div>
+                  </div>
+                {/each}
+              {/if}
+            </div>
+          </div>
+
+        {:else if activeCategory === "history"}
+          <div class="group-block">
+            <div class="group-label">Version History</div>
+            {#if !props.historyStatus.healthy}
+              <div class="history-alert" role="alert">
+                <TriangleAlert size={16} strokeWidth={1.75} />
+                <span>
+                  {props.historyStatus.errorMessage ??
+                    "Version history is paused because its database could not be opened."}
+                </span>
+              </div>
+            {/if}
+            <div class="settings-card">
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-blue"><History size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Keep version history</span>
+                    <span class="row-desc">Changes made while closed appear as one version at next launch.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.historyStatus.enabled}
+                  disabled={props.historyBusy || !props.historyStatus.healthy}
+                  aria-label="Keep version history"
+                  class={["switch", { on: props.historyStatus.enabled }]}
+                  onclick={() => props.onToggleHistoryEnabled(!props.historyStatus.enabled)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-red"><Trash2 size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Stored snapshots</span>
+                    <span class="row-desc">
+                      {props.historyStatus.totalVersions} versions · {formatBytes(props.historyStatus.totalBytes)} compressed
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="btn-small btn-danger"
+                  disabled={props.historyBusy ||
+                    !props.historyStatus.healthy ||
+                    props.historyStatus.totalVersions === 0}
+                  onclick={props.onDeleteAllHistory}
+                >
+                  Delete all
+                </button>
+              </div>
+            </div>
+          </div>
+
+        {:else if activeCategory === "shortcuts"}
+          <div class="group-block">
+            <div class="group-label">Keyboard Shortcuts</div>
+            <div class="settings-card">
+              {#each SHORTCUTS as s (s.keys)}
+                <div class="card-row shortcut-row">
+                  <span class="row-title">{s.desc}</span>
+                  <kbd class="kbd-badge">{s.keys}</kbd>
+                </div>
+              {/each}
+            </div>
+          </div>
+
+        {:else}
+          <div class="group-block">
+            <div class="group-label">Diagnostics &amp; Reset</div>
+            <div class="settings-card">
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-purple"><Gauge size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Performance overlay</span>
+                    <span class="row-desc">Show live frame timing readout (⌘⇧D).</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.perfOverlayOpen}
+                  aria-label="Performance overlay"
+                  class={["switch", { on: props.perfOverlayOpen }]}
+                  onclick={() => props.onTogglePerfOverlay(!props.perfOverlayOpen)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-blue"><BookOpen size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Interactive Guide</span>
+                    <span class="row-desc">Walk through every feature with real UI screenshots.</span>
+                  </div>
+                </div>
+                <button type="button" class="btn-small" onclick={props.onOpenGuide}>
+                  Open Guide
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-orange"><RotateCcw size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Reset layout widths</span>
+                    <span class="row-desc">Restore sidebar, file list, drawer, and pane widths.</span>
+                  </div>
+                </div>
+                <button type="button" class="btn-small" onclick={props.onResetLayout}>
+                  Reset widths
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-red"><Wrench size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Reset interface preferences</span>
+                    <span class="row-desc">Restore default theme, toggles, and reading options.</span>
+                  </div>
+                </div>
+                <button type="button" class="btn-small btn-danger" onclick={props.onResetAllUiPrefs}>
+                  Reset prefs
+                </button>
+              </div>
+            </div>
+          </div>
+        {/if}
+      </div>
+    </section>
+  </div>
+</div>
+
+<style>
+  .settings-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    background: rgba(0, 0, 0, 0.42);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+
+  .settings-window {
+    width: min(880px, calc(100vw - 48px));
+    height: min(560px, calc(100vh - 48px));
+    background: var(--reader);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.36);
+    display: flex;
+    overflow: hidden;
+  }
+
+  .settings-rail {
+    width: 204px;
+    flex-shrink: 0;
+    background: var(--sidebar);
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    padding: 12px 10px;
+    gap: 8px;
+  }
+
+  .rail-header {
+    padding: 4px 10px 6px;
+  }
+
+  .rail-app-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+
+  .rail-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    overflow-y: auto;
+  }
+
+  .rail-sep {
+    height: 1px;
+    background: var(--line);
+    margin: 8px 8px;
+  }
+
+  .rail-item {
+    appearance: none;
+    height: 30px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 13px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .rail-item:hover:not(.active) {
+    background: var(--selected);
+  }
+
+  .rail-item.active {
+    background: #0a5fd1;
+    color: #ffffff;
+  }
+
+  .rail-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0.9;
+  }
+
+  .settings-content {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--reader);
+  }
+
+  .content-header {
+    height: 52px;
+    padding: 0 20px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+
+  .content-header-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .history-pills {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+    overflow: hidden;
+  }
+
+  .nav-arrow-btn {
+    appearance: none;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .nav-arrow-btn + .nav-arrow-btn {
+    border-left: 1px solid var(--line);
+  }
+
+  .nav-arrow-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .nav-arrow-btn:hover:not(:disabled) {
+    background: var(--selected);
+  }
+
+  .content-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+  }
+
+  .close-btn {
+    appearance: none;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .close-btn:hover {
+    background: var(--selected);
+    color: var(--text);
+  }
+
+  .content-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 20px 24px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .group-block {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .group-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .group-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    padding-left: 2px;
+  }
+
+  .settings-card {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--list);
+    overflow: hidden;
+  }
+
+  .card-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 14px;
+    min-height: 44px;
+  }
+
+  .card-row + .card-row {
+    border-top: 1px solid var(--line);
+  }
+
+  .card-row.muted {
+    opacity: 0.52;
+  }
+
+  .card-empty {
+    padding: 16px 14px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  .row-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .row-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .row-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .row-desc {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .tile {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .tile-blue { background: #2b7de9; }
+  .tile-indigo { background: #5856d6; }
+  .tile-teal { background: #1d9a8c; }
+  .tile-green { background: #34a853; }
+  .tile-orange { background: #e67e22; }
+  .tile-red { background: #d94646; }
+  .tile-purple { background: #8e5ce6; }
+  .tile-gray { background: #6e6e73; }
+
+  .switch {
+    position: relative;
+    appearance: none;
+    width: 36px;
+    height: 20px;
+    padding: 2px;
+    border: 0;
+    border-radius: 10px;
+    background: var(--line);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .switch.on {
+    background: #0a5fd1;
+  }
+
+  .switch:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .switch-thumb {
+    display: block;
+    width: 16px;
+    height: 16px;
+    border-radius: 8px;
+    background: #ffffff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+    transform: translateX(0);
+    transition: transform 160ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .switch.on .switch-thumb {
+    transform: translateX(16px);
+  }
+
+  .segmented {
+    display: inline-flex;
+    padding: 2px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--reader);
+    flex-shrink: 0;
+  }
+
+  .seg-opt {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--ui-font);
+    font-size: 12px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .seg-opt.active {
+    background: var(--selected);
+    color: var(--text);
+    font-weight: 500;
+  }
+
+  .seg-opt:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--reader);
+    padding: 0 4px;
+    height: 28px;
+  }
+
+  .stepper-value {
+    min-width: 38px;
+    text-align: center;
+    font-family: var(--mono-font);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .step-btn {
+    appearance: none;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .step-btn:hover:not(:disabled) {
+    background: var(--selected);
+  }
+
+  .step-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .slider-control {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .slider-control input[type="range"] {
+    width: 140px;
+    accent-color: var(--accent);
+  }
+
+  .slider-value {
+    min-width: 36px;
+    text-align: right;
+    font-family: var(--mono-font);
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .editor-select {
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--reader);
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 12px;
+  }
+
+  .folder-actions,
+  .folder-row-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .btn-small {
+    appearance: none;
+    height: 26px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .btn-small:hover:not(:disabled) {
+    background: var(--selected);
+  }
+
+  .btn-small:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .btn-accent {
+    border-color: #0a5fd1;
+    background: #0a5fd1;
+    color: #ffffff;
+  }
+
+  .btn-accent:hover:not(:disabled) {
+    filter: brightness(0.95);
+    background: #0a5fd1;
+  }
+
+  .btn-danger {
+    color: #d94646;
+  }
+
+  .history-alert {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--diff-del);
+    font-size: 12px;
+  }
+
+  .shortcut-row {
+    min-height: 36px;
+    padding: 6px 14px;
+  }
+
+  .kbd-badge {
+    font-family: var(--mono-font);
+    font-size: 11px;
+    padding: 2px 8px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: var(--reader);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+</style>

@@ -10,6 +10,7 @@ export interface AutoHideSidebarOptions {
   closeAnimMs?: number;
   edgeWidthPx?: number;
   isMenuOpen: () => boolean;
+  isSuspended?: () => boolean;
   isPointInDrawer?: (clientX: number, clientY: number) => boolean;
   onStateChange: (state: DrawerState) => void;
 }
@@ -19,6 +20,7 @@ export interface AutoHideSidebarController {
   configure: (enabled: boolean, pinned: boolean) => void;
   toggle: () => void;
   hideNow: () => void;
+  reset: () => void;
   enterEdge: () => void;
   leaveEdge: () => void;
   enterDrawer: () => void;
@@ -34,7 +36,8 @@ export interface AutoHideSidebarController {
 const DEFAULT_HIDE_DELAY_MS = 300;
 const DEFAULT_OPEN_ANIM_MS = 200;
 const DEFAULT_CLOSE_ANIM_MS = 200;
-const DEFAULT_EDGE_WIDTH_PX = 6;
+const DEFAULT_EDGE_WIDTH_PX = 12;
+const EDGE_WAKE_DWELL_MS = 45;
 
 export function isDrawerOverlayShown(state: DrawerState): boolean {
   return state === "opening" || state === "open";
@@ -57,6 +60,14 @@ export function createAutoHideSidebar(
 
   let hideDelayTimer: ReturnType<typeof setTimeout> | null = null;
   let transitionTimer: ReturnType<typeof setTimeout> | null = null;
+  let edgeWakeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearEdgeWakeTimer(): void {
+    if (edgeWakeTimer !== null) {
+      clearTimeout(edgeWakeTimer);
+      edgeWakeTimer = null;
+    }
+  }
 
   function clearHideDelay(): void {
     if (hideDelayTimer !== null) {
@@ -75,16 +86,52 @@ export function createAutoHideSidebar(
   function clearAllTimers(): void {
     clearHideDelay();
     clearTransitionTimer();
+    clearEdgeWakeTimer();
   }
 
   function hasAnyHold(): boolean {
     return holds.size > 0 || opts.isMenuOpen();
   }
 
+  function isSuspendedNow(): boolean {
+    return opts.isSuspended?.() ?? false;
+  }
+
   function onTrackedPointerMove(event: PointerEvent): void {
     lastPointer = { x: event.clientX, y: event.clientY };
-    if (state !== "opening" && state !== "open") return;
     if (opts.isMenuOpen()) return;
+    if (isSuspendedNow()) {
+      clearEdgeWakeTimer();
+      return;
+    }
+    if (state === "hidden" || state === "closing") {
+      // Fallback window-level wake-up so missed pointerenter after History/Compare or macOS edge resize never leaves auto-hide stuck.
+      if (event.clientX <= edgeWidthPx && event.clientX >= 0) {
+        if (state === "closing") {
+          clearEdgeWakeTimer();
+          hold("edge");
+        } else if (edgeWakeTimer === null) {
+          edgeWakeTimer = setTimeout(() => {
+            edgeWakeTimer = null;
+            if (
+              !destroyed &&
+              enabled &&
+              state !== "pinned" &&
+              !opts.isMenuOpen() &&
+              !isSuspendedNow() &&
+              lastPointer !== null &&
+              lastPointer.x <= edgeWidthPx
+            ) {
+              hold("edge");
+            }
+          }, EDGE_WAKE_DWELL_MS);
+        }
+      } else {
+        clearEdgeWakeTimer();
+      }
+      return;
+    }
+    if (state !== "opening" && state !== "open") return;
     if (!opts.isPointInDrawer) return;
     const insideDrawer = opts.isPointInDrawer(event.clientX, event.clientY);
     const insideEdge = event.clientX <= edgeWidthPx;
@@ -113,8 +160,7 @@ export function createAutoHideSidebar(
   }
 
   function syncPointerTracking(): void {
-    const shouldTrack =
-      !destroyed && enabled && (state === "opening" || state === "open");
+    const shouldTrack = !destroyed && enabled && state !== "pinned";
     if (typeof window === "undefined") return;
     if (shouldTrack && !trackingPointer) {
       trackingPointer = true;
@@ -260,12 +306,14 @@ export function createAutoHideSidebar(
         clearAllTimers();
         lastPointer = null;
         setState("hidden");
+        syncPointerTracking();
         return;
       }
       if (nextPinned) {
         holds.clear();
         clearAllTimers();
         setState("pinned");
+        syncPointerTracking();
         return;
       }
       if (state === "pinned") {
@@ -278,6 +326,7 @@ export function createAutoHideSidebar(
         clearAllTimers();
         setState("hidden");
       }
+      syncPointerTracking();
     },
 
     toggle(): void {
@@ -293,7 +342,23 @@ export function createAutoHideSidebar(
       forceClose();
     },
 
+    reset(): void {
+      if (destroyed) return;
+      holds.clear();
+      clearAllTimers();
+      lastPointer = null;
+      if (!enabled) {
+        setState("hidden");
+        return;
+      }
+      if (state !== "pinned") {
+        setState("hidden");
+      }
+      syncPointerTracking();
+    },
+
     enterEdge(): void {
+      if (isSuspendedNow()) return;
       hold("edge");
     },
 
