@@ -277,9 +277,6 @@ pub fn build_compare_payload(
             && let Some(&pos) = pos_by_id.get(id)
         {
             chosen.push((pos, chrono_versions[pos].clone()));
-            if chosen.len() == 5 {
-                break;
-            }
         }
     }
 

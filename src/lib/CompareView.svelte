@@ -67,7 +67,6 @@
   const DEFAULT_CARD_WIDTH = 336;
   const MAX_DRAG_CARD_WIDTH = 1200;
   const MIN_SELECT = 2;
-  const MAX_SELECT = 5;
 
   let sameWidth = $state(false);
   let minimizedIds = $state<number[]>([]);
@@ -211,7 +210,7 @@
     if (selectedIds.length === 1) {
       return "Select 1 more version from the left rail to compare.";
     }
-    return `Select ${MIN_SELECT} to ${MAX_SELECT} versions from the left rail to compare.`;
+    return "Select versions from the left rail to compare.";
   });
 
   function findStepVersionId(versionId: number, delta: -1 | 1): number | null {
@@ -363,15 +362,13 @@
 
   function handleCheckboxChange(versionId: number, checked: boolean): void {
     if (checked) {
-      if (selectedIds.length >= MAX_SELECT && !selectedIds.includes(versionId)) {
-        return;
-      }
       const next = selectSorted([...selectedIds, versionId]);
       if (versions.length >= MIN_SELECT && next.length < MIN_SELECT) {
         selectedIds = next;
         cardOrder = next;
         return;
       }
+      clearedByUser = false;
       commitSelection(next);
       return;
     }
@@ -387,13 +384,30 @@
     commitSelection(next);
   }
 
+  function handleSelectAllVersions(): void {
+    if (chronologicalVersions.length < MIN_SELECT) return;
+    clearedByUser = false;
+    const allIds = chronologicalVersions.map((v) => v.id);
+    commitSelection(allIds);
+  }
+
+  function handleClearSelectedVersions(): void {
+    clearedByUser = true;
+    selectedIds = [];
+    cardOrder = [];
+    minimizedIds = [];
+    maximizedId = null;
+    activeCardId = null;
+    onSelectVersions([]);
+  }
+
   function handleCheckboxDisabled(versionId: number): boolean {
     if (versions.length <= 1) return true;
     const isChecked = selectedIds.includes(versionId);
     if (isChecked) {
-      return selectedIds.length === MIN_SELECT;
+      return selectedIds.length <= MIN_SELECT;
     }
-    return selectedIds.length >= MAX_SELECT;
+    return false;
   }
 
   function stepCardVersion(cardId: number, delta: -1 | 1): void {
@@ -820,7 +834,24 @@
       <div class="rail-list-header">
         <span class="rail-section-label">Versions ({versions.length})</span>
         {#if versions.length >= MIN_SELECT}
-          <span class="rail-hint">Select {MIN_SELECT}–{MAX_SELECT}</span>
+          <div class="rail-bulk-actions">
+            <button
+              type="button"
+              class="rail-bulk-btn"
+              onclick={handleSelectAllVersions}
+              disabled={selectedIds.length === versions.length}
+            >
+              Select all
+            </button>
+            <button
+              type="button"
+              class="rail-bulk-btn"
+              onclick={handleClearSelectedVersions}
+              disabled={selectedIds.length === 0 && clearedByUser}
+            >
+              Clear
+            </button>
+          </div>
         {/if}
       </div>
 
@@ -1046,11 +1077,14 @@
         </header>
       {/snippet}
 
-      {#snippet body({ item: view, isActive, attachScrollBody })}
+      {#snippet body({ item: view, isActive, isInRenderWindow, attachScrollBody })}
         <div
           class="card-body"
           {@attach attachScrollBody(view.card.version.id)}
         >
+          {#if !isInRenderWindow}
+            <div class="card-body-placeholder" aria-hidden="true"></div>
+          {:else}
           {#each view.card.rows as row, rowIdx (`${view.card.version.id}-${view.card.loadedOffset + rowIdx}`)}
             <div
               class={rowClass(row, isActive, view.cardActiveHunk)}
@@ -1090,6 +1124,7 @@
                 Load more lines ({view.remainingLines} left)
               </button>
             </div>
+          {/if}
           {/if}
         </div>
       {/snippet}
@@ -1449,6 +1484,38 @@
     font-size: 11px;
     font-weight: 600;
     color: var(--muted);
+  }
+
+  .rail-bulk-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .rail-bulk-btn {
+    appearance: none;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 11px;
+    padding: 2px 6px;
+    cursor: pointer;
+  }
+
+  .rail-bulk-btn:hover:not(:disabled) {
+    background: var(--selected);
+  }
+
+  .rail-bulk-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .card-body-placeholder {
+    height: 100%;
+    min-height: 120px;
   }
 
   .rail-hint {

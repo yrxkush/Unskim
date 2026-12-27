@@ -23,6 +23,7 @@
     isActive: boolean;
     isMaximized: boolean;
     width: number;
+    isInRenderWindow: boolean;
     attachScrollBody: (id?: Key) => ScrollBodyAttachment;
   }
 
@@ -1391,8 +1392,61 @@
     }
   });
 
+  let stageScrollLeft = $state(0);
+  let stageClientWidth = $state(1200);
+
+  let renderWindowRange = $derived.by(() => {
+    if (hasActiveMaximize || isSingleFillActive) {
+      return { start: 0, end: renderedItems.length - 1 };
+    }
+    const n = renderedItems.length;
+    if (n === 0) return { start: 0, end: -1 };
+    const leftEdge = stageScrollLeft;
+    const rightEdge = stageScrollLeft + Math.max(320, stageClientWidth);
+    let cursor = 0;
+    let firstVis = -1;
+    let lastVis = -1;
+    for (let i = 0; i < n; i++) {
+      const w = renderedItems[i].isMinimized ? 36 : renderedItems[i].width;
+      const start = cursor;
+      const end = cursor + w;
+      if (end >= leftEdge && start <= rightEdge) {
+        if (firstVis === -1) firstVis = i;
+        lastVis = i;
+      }
+      cursor += w + 8;
+    }
+    if (firstVis === -1) {
+      return { start: 0, end: Math.min(n - 1, 2) };
+    }
+    return {
+      start: Math.max(0, firstVis - 1),
+      end: Math.min(n - 1, lastVis + 1),
+    };
+  });
+
   onMount(() => {
+    const updateMetrics = () => {
+      if (!stageEl) return;
+      stageScrollLeft = stageEl.scrollLeft;
+      stageClientWidth = stageEl.clientWidth || 1200;
+    };
+    const onScroll = () => {
+      if (!stageEl) return;
+      stageScrollLeft = stageEl.scrollLeft;
+    };
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(updateMetrics)
+        : null;
+    if (stageEl) {
+      updateMetrics();
+      stageEl.addEventListener("scroll", onScroll, { passive: true });
+      ro?.observe(stageEl);
+    }
     return () => {
+      stageEl?.removeEventListener("scroll", onScroll);
+      ro?.disconnect();
       clearAllDragListeners();
       activeDrag = null;
       stopFlipLoop?.();
@@ -1504,6 +1558,9 @@
                 isActive: entry.isActive,
                 isMaximized: entry.isMaximized,
                 width: entry.width,
+                isInRenderWindow:
+                  entry.index >= renderWindowRange.start &&
+                  entry.index <= renderWindowRange.end,
                 attachScrollBody: makeAttachScrollBody(entry.key),
               })}
 
