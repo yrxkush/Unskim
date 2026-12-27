@@ -25,6 +25,8 @@ export interface RenderedDocument {
   headings: Heading[];
   hasCodeBlocks: boolean;
   hasMermaid: boolean;
+  hasMath?: boolean;
+  frontMatter?: string | null;
   localImages: LocalImageRef[];
   blockedRemoteImages: number;
   wordCount?: number;

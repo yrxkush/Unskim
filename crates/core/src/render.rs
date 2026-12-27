@@ -42,6 +42,7 @@ const ALLOWED_CODE_CLASSES: &[&str] = &[
     "language-lua",
     "language-makefile",
     "language-markdown",
+    "language-math",
     "language-md",
     "language-mermaid",
     "language-objc",
@@ -107,6 +108,10 @@ pub struct RenderedMarkdown {
     pub headings: Vec<Heading>,
     pub has_code_blocks: bool,
     pub has_mermaid: bool,
+    #[serde(default)]
+    pub has_math: bool,
+    #[serde(default)]
+    pub front_matter: Option<String>,
     pub local_images: Vec<LocalImageRef>,
     pub blocked_remote_images: usize,
     #[serde(default)]
@@ -126,6 +131,10 @@ pub struct RenderedDocument {
     pub headings: Vec<Heading>,
     pub has_code_blocks: bool,
     pub has_mermaid: bool,
+    #[serde(default)]
+    pub has_math: bool,
+    #[serde(default)]
+    pub front_matter: Option<String>,
     pub local_images: Vec<LocalImageRef>,
     pub blocked_remote_images: usize,
     #[serde(default)]
@@ -154,6 +163,8 @@ pub fn render_document_bytes(
             headings: Vec::new(),
             has_code_blocks: false,
             has_mermaid: false,
+            has_math: false,
+            front_matter: None,
             local_images: Vec::new(),
             blocked_remote_images: 0,
             word_count,
@@ -173,6 +184,8 @@ pub fn render_document_bytes(
         headings: rendered.headings,
         has_code_blocks: rendered.has_code_blocks,
         has_mermaid: rendered.has_mermaid,
+        has_math: rendered.has_math,
+        front_matter: rendered.front_matter,
         local_images: rendered.local_images,
         blocked_remote_images: rendered.blocked_remote_images,
         word_count: rendered.word_count,
@@ -188,6 +201,11 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
     options.extension.autolink = true;
     options.extension.tasklist = true;
     options.extension.footnotes = true;
+    options.extension.alerts = true;
+    options.extension.math_dollars = true;
+    options.extension.math_dollars_block = true;
+    options.extension.math_code = true;
+    options.extension.front_matter_delimiter = Some("---".to_string());
     options.render.r#unsafe = false;
     options.render.escape = false;
 
@@ -199,11 +217,14 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
     let mut used_slugs = std::collections::HashMap::<String, usize>::new();
     let mut has_code_blocks = false;
     let mut has_mermaid = false;
+    let mut has_math = false;
+    let mut front_matter: Option<String> = None;
     let mut local_images = Vec::new();
     let mut blocked_remote_images = 0usize;
     let mut pending_slots: Vec<(String, usize, String)> = Vec::new();
     let mut pending_anchors: Vec<String> = Vec::new();
     let mut pending_links: Vec<(&'static str, String)> = Vec::new();
+    let mut pending_math: Vec<(bool, String)> = Vec::new();
     let mut word_count = 0usize;
 
     rewrite_and_inspect_ast(
@@ -214,11 +235,14 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
         &mut used_slugs,
         &mut has_code_blocks,
         &mut has_mermaid,
+        &mut has_math,
+        &mut front_matter,
         &mut local_images,
         &mut blocked_remote_images,
         &mut pending_slots,
         &mut pending_anchors,
         &mut pending_links,
+        &mut pending_math,
         &mut word_count,
     );
 
@@ -229,13 +253,16 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
     let sanitized = sanitize_html(&raw_html);
     let with_images = replace_local_image_slots(&sanitized, &nonce, &pending_slots);
     let with_anchors = replace_heading_anchor_slots(&with_images, &nonce, &pending_anchors);
-    let final_html = replace_internal_link_slots(&with_anchors, &nonce, &pending_links);
+    let with_links = replace_internal_link_slots(&with_anchors, &nonce, &pending_links);
+    let final_html = replace_math_slots(&with_links, &nonce, &pending_math);
 
     RenderedMarkdown {
         html: final_html,
         headings,
         has_code_blocks,
         has_mermaid,
+        has_math,
+        front_matter,
         local_images,
         blocked_remote_images,
         word_count,
@@ -269,6 +296,21 @@ pub fn sanitize_html(raw_html: &str) -> String {
         .url_relative(UrlRelative::Deny)
         .link_rel(Some("noopener noreferrer"))
         .add_allowed_classes("code", ALLOWED_CODE_CLASSES)
+        .add_allowed_classes(
+            "div",
+            &[
+                "markdown-alert",
+                "markdown-alert-note",
+                "markdown-alert-tip",
+                "markdown-alert-important",
+                "markdown-alert-warning",
+                "markdown-alert-caution",
+            ],
+        )
+        .add_allowed_classes("p", &["markdown-alert-title"])
+        .add_allowed_classes("section", &["footnotes"])
+        .add_allowed_classes("sup", &["footnote-ref"])
+        .add_tags(&["section"])
         .add_tags(&["input"])
         .add_tag_attributes("input", &["checked"])
         .set_tag_attribute_value("input", "type", "checkbox")
@@ -286,16 +328,49 @@ fn rewrite_and_inspect_ast<'a>(
     used_slugs: &mut std::collections::HashMap<String, usize>,
     has_code_blocks: &mut bool,
     has_mermaid: &mut bool,
+    has_math: &mut bool,
+    front_matter: &mut Option<String>,
     local_images: &mut Vec<LocalImageRef>,
     blocked_remote_images: &mut usize,
     pending_slots: &mut Vec<(String, usize, String)>,
     pending_anchors: &mut Vec<String>,
     pending_links: &mut Vec<(&'static str, String)>,
+    pending_math: &mut Vec<(bool, String)>,
     word_count: &mut usize,
 ) {
     let mut descend = true;
     let mut data = node.data.borrow_mut();
     match &mut data.value {
+        NodeValue::FrontMatter(fm) => {
+            if front_matter.is_none() {
+                let cleaned = strip_front_matter_delimiters(fm);
+                if !cleaned.is_empty() {
+                    *front_matter = Some(cleaned);
+                }
+            }
+            descend = false;
+        }
+        NodeValue::Math(nm) => {
+            *has_math = true;
+            let math_id = pending_math.len();
+            let safe_tex = sanitize_math_source(&nm.literal);
+            pending_math.push((nm.display_math, safe_tex));
+            data.value = NodeValue::Text(Cow::Owned(format!("MATHSLOT_{nonce}_{math_id}_END")));
+            descend = false;
+        }
+        NodeValue::MathBlock(nmb) => {
+            *has_math = true;
+            let math_id = pending_math.len();
+            let safe_tex = sanitize_math_source(&nmb.literal);
+            pending_math.push((true, safe_tex));
+            data.value = NodeValue::Paragraph;
+            drop(data);
+            let tok = arena.alloc(
+                NodeValue::Text(Cow::Owned(format!("MATHSLOT_{nonce}_{math_id}_END"))).into(),
+            );
+            node.append(tok);
+            descend = false;
+        }
         NodeValue::Text(text) => {
             if !text.starts_with(&format!("HEADANCHOR_{nonce}_"))
                 && !text.starts_with(&format!("INTLINK_OPEN_{nonce}_"))
@@ -364,6 +439,8 @@ fn rewrite_and_inspect_ast<'a>(
                 .to_ascii_lowercase();
             if lang == "mermaid" {
                 *has_mermaid = true;
+            } else if lang == "math" {
+                *has_math = true;
             } else {
                 *has_code_blocks = true;
                 *word_count += cb.literal.split_whitespace().count();
@@ -428,11 +505,14 @@ fn rewrite_and_inspect_ast<'a>(
                 used_slugs,
                 has_code_blocks,
                 has_mermaid,
+                has_math,
+                front_matter,
                 local_images,
                 blocked_remote_images,
                 pending_slots,
                 pending_anchors,
                 pending_links,
+                pending_math,
                 word_count,
             );
         }
@@ -488,6 +568,73 @@ fn is_relative_markdown_link(raw: &str) -> bool {
     }
     let lower = path_part.to_ascii_lowercase();
     lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+}
+
+fn sanitize_math_source(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("javascript:")
+        || lower.contains("vbscript:")
+        || lower.contains("\\href")
+        || lower.contains("\\url")
+        || lower.contains("\\htmldata")
+        || lower.contains("\\htmlstyle")
+        || lower.contains("\\htmlclass")
+        || lower.contains("\\htmlid")
+    {
+        return "[blocked math directive]".to_string();
+    }
+    raw.to_string()
+}
+
+fn strip_front_matter_delimiters(raw: &str) -> String {
+    let mut lines: Vec<&str> = raw.lines().collect();
+    if let Some(first) = lines.first()
+        && first.trim() == "---"
+    {
+        lines.remove(0);
+    }
+    if let Some(last) = lines.last()
+        && (last.trim() == "---" || last.trim() == "...")
+    {
+        lines.pop();
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn replace_math_slots(sanitized: &str, nonce: &str, pending_math: &[(bool, String)]) -> String {
+    if pending_math.is_empty() {
+        return sanitized.to_string();
+    }
+    let prefix = format!("MATHSLOT_{nonce}_");
+    let mut out = String::with_capacity(sanitized.len());
+    let mut rest = sanitized;
+    while let Some(pos) = rest.find(&prefix) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + prefix.len()..];
+        let Some(end_rel) = after.find("_END") else {
+            out.push_str(&prefix);
+            rest = after;
+            continue;
+        };
+        let id_str = &after[..end_rel];
+        if !id_str.is_empty()
+            && id_str.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(id) = id_str.parse::<usize>()
+            && let Some((display, tex)) = pending_math.get(id)
+        {
+            out.push_str("<span class=\"math-slot\" data-math-display=\"");
+            out.push_str(if *display { "block" } else { "inline" });
+            out.push_str("\">");
+            out.push_str(&escape_html(tex));
+            out.push_str("</span>");
+            rest = &after[end_rel + "_END".len()..];
+            continue;
+        }
+        out.push_str(&prefix);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn replace_heading_anchor_slots(sanitized: &str, nonce: &str, anchors: &[String]) -> String {

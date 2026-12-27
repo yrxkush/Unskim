@@ -119,6 +119,25 @@ fn evil_fixture_neutralizes_every_attack_vector() {
     assert!(rendered.html.contains("<table>"));
     assert!(rendered.html.contains("<del>Strike</del>"));
     assert!(rendered.html.contains("class=\"language-rust\""));
+
+    // Part 3: front matter extracted as plain data (never raw HTML), alerts, footnotes, and math neutralized.
+    assert!(
+        rendered
+            .front_matter
+            .as_deref()
+            .unwrap_or("")
+            .contains("author: \"fixture\"")
+    );
+    assert!(!lower.contains("title: \"<script"));
+    assert!(rendered.html.contains("markdown-alert-note"));
+    assert!(rendered.html.contains("footnotes"));
+    assert!(rendered.has_math);
+    assert!(rendered.html.contains("math-slot"));
+    assert!(
+        rendered
+            .html
+            .contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    );
 }
 
 #[test]

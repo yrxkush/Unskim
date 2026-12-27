@@ -2365,6 +2365,15 @@
           .catch(() => {}),
       );
     }
+    if (currentDoc.hasMath) {
+      tasks.push(
+        import("$lib/math")
+          .then(({ renderMathElements }) => {
+            if (!isStale()) renderMathElements(container, isStale);
+          })
+          .catch(() => {}),
+      );
+    }
     await Promise.all(tasks);
   }
 

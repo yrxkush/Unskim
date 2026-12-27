@@ -1159,6 +1159,12 @@
         bind:this={articleEl}
         onclick={handleArticleClick}
       >
+        {#if pane.document.frontMatter}
+          <details class="front-matter-box">
+            <summary class="front-matter-summary">Properties</summary>
+            <pre class="front-matter-pre">{pane.document.frontMatter}</pre>
+          </details>
+        {/if}
         {#key docRenderKey}
           <!-- Sanitized in Rust via comrak (unsafe = false) + ammonia strict allowlist -->
           {@html pane.document.html}
@@ -2303,5 +2309,85 @@
 
   .doc-body :global(.heading-anchor) {
     display: inline;
+  }
+
+  .front-matter-box {
+    margin: 0 0 16px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--list);
+    font-family: var(--ui-font);
+    font-size: 12px;
+  }
+
+  .front-matter-summary {
+    padding: 6px 12px;
+    color: var(--muted);
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .front-matter-pre {
+    margin: 0;
+    padding: 8px 12px;
+    border-top: 1px solid var(--line);
+    font-family: var(--mono-font);
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .doc-body :global(.markdown-alert) {
+    margin: 16px 0;
+    padding: 8px 16px;
+    border-left: 3px solid var(--muted);
+    border-radius: 0 6px 6px 0;
+    background: var(--list);
+  }
+
+  .doc-body :global(.markdown-alert-title) {
+    margin: 0 0 4px;
+    font-family: var(--ui-font);
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+
+  .doc-body :global(.markdown-alert-note) {
+    border-left-color: var(--accent);
+  }
+
+  .doc-body :global(.markdown-alert-tip) {
+    border-left-color: #2f855a;
+  }
+
+  .doc-body :global(.markdown-alert-important) {
+    border-left-color: #7c3aed;
+  }
+
+  .doc-body :global(.markdown-alert-warning) {
+    border-left-color: #b7791f;
+  }
+
+  .doc-body :global(.markdown-alert-caution) {
+    border-left-color: #c53030;
+  }
+
+  .doc-body :global(.math-block) {
+    margin: 16px 0;
+    overflow-x: auto;
+    text-align: center;
+  }
+
+  .doc-body :global(.footnotes) {
+    margin-top: 32px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+    font-size: 0.88em;
+    color: var(--muted);
   }
 </style>

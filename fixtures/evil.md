@@ -1,3 +1,8 @@
+---
+title: "Security Test <script>alert(1)</script>"
+author: "fixture"
+---
+
 # Security Test Fixture
 
 This file exercises untrusted Markdown vectors. Nothing here should execute scripts, load remote resources, or read files outside this folder.
@@ -90,3 +95,18 @@ fn main() {
     println!("hello");
 }
 ```
+
+## Alerts, footnotes, and math security
+
+> [!NOTE]
+> Safe note with <img src="x" onerror="alert(1)"> and [bad](javascript:alert(1)).
+
+See footnote[^evil].
+
+[^evil]: Footnote <script>alert(1)</script> and [bad](javascript:alert(1)).
+
+Inline math $\href{javascript:alert(1)}{click}$ and $E = mc^2$.
+
+$$
+<script>alert(1)</script>
+$$
