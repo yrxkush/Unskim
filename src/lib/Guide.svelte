@@ -17,7 +17,6 @@
     copy: string;
     callouts: Callout[];
     showDemo?: boolean;
-    showShortcuts?: boolean;
   }
 
   interface Props {
@@ -43,378 +42,415 @@
   const PAGES: GuidePage[] = [
     {
       id: 1,
-      title: "See what your agents wrote, and what they changed.",
-      copy: "Pick your project folders once. Unskim writes inside them only when you press Save or confirm Restore — new and changed Markdown lands in one calm inbox.",
+      title: "What this app does",
+      copy: "A calm inbox for Markdown files written by your coding agents. Nothing is modified unless you press Save, click a checkbox, or confirm Restore.",
       callouts: [
-        { num: 1, label: "Folders and Inbox", x: 14, y: 12 },
-        { num: 2, label: "Changed and unread rows", x: 35, y: 20 },
-        { num: 3, label: "Focused document reader", x: 75, y: 19 },
+        { num: 1, label: "Projects and Inbox", x: 105, y: 120 },
+        { num: 2, label: "Changes timeline", x: 295, y: 210 },
+        { num: 3, label: "Rendered document with math and alerts", x: 760, y: 390 },
       ],
       showDemo: true,
     },
     {
       id: 2,
-      title: "Add a folder",
-      copy: "Add any local project folder (or opt in to ~/.claude/plans). Existing files are marked read on the first scan; only new or edited Markdown notifies you.",
+      title: "Adding and importing folders",
+      copy: "Add one or more project folders directly, or scan a parent folder and tick the subfolders that contain Markdown.",
       callouts: [
-        { num: 1, label: "Click Add folder in the sidebar", x: 5, y: 96 },
-        { num: 2, label: "Or start from the welcome button", x: 58, y: 39 },
+        { num: 1, label: "Add folders", x: 840, y: 460 },
+        { num: 2, label: "Import subfolders in a queue", x: 640, y: 460 },
       ],
     },
     {
       id: 3,
-      title: "Inbox and unread",
-      copy: "Brand-new files appear with a blue dot and bold title. Opening a new file marks it read and saves its first snapshot. Use Mark all read to clear the list.",
+      title: "Changes timeline",
+      copy: "Files edited since your last review stay grouped by day. Expand any file with two or more edits to inspect each recorded version.",
       callouts: [
-        { num: 1, label: "Inbox view and count", x: 8, y: 12 },
-        { num: 2, label: "Unread dot", x: 17, y: 20 },
-        { num: 3, label: "Mark all read", x: 36, y: 4 },
+        { num: 1, label: "Expand version branch", x: 245, y: 185 },
+        { num: 2, label: "Diff counts and Review button", x: 380, y: 265 },
+        { num: 3, label: "Inline word-level diff", x: 760, y: 260 },
       ],
     },
     {
       id: 4,
-      title: "Change view",
-      copy: "Old on the left, new on the right. Opening a changed file keeps the last-reviewed snapshot until you click Mark reviewed or press r.",
+      title: "Comparing versions",
+      copy: "Select any number of recorded versions side by side. Each card always compares against the version just before it in time.",
       callouts: [
-        { num: 1, label: "Diff chip (+3 -1)", x: 32, y: 21 },
-        { num: 2, label: "Last reviewed vs Current", x: 67, y: 26 },
-        { num: 3, label: "Mark reviewed (r)", x: 85, y: 11 },
+        { num: 1, label: "Select all or Clear", x: 145, y: 195 },
+        { num: 2, label: "Repeating colour accents", x: 520, y: 115 },
+        { num: 3, label: "Scroll sync and change arrows", x: 280, y: 40 },
       ],
-      showDemo: true,
     },
     {
       id: 5,
-      title: "Appearance settings",
-      copy: "Open Settings (Cmd+,) to pick System, Light, or Dark theme, switch Solid or Translucent surface, choose which area blurs, and tune blur strength and opacity.",
+      title: "Split view, centring, task view, navigator",
+      copy: "Open up to 8 files side by side. The chosen pane glides to the centre, and Task view (⇧⌘O) lets you overview and reorder everything.",
       callouts: [
-        { num: 1, label: "Theme", x: 63, y: 22 },
-        { num: 2, label: "Surface & area", x: 63, y: 32 },
-        { num: 3, label: "Blur & opacity sliders", x: 61, y: 45 },
+        { num: 1, label: "Same width, text size, Close all", x: 500, y: 38 },
+        { num: 2, label: "Active pane stays centred", x: 690, y: 300 },
+        { num: 3, label: "Bottom navigator jumps and reorders", x: 420, y: 735 },
       ],
     },
     {
       id: 6,
-      title: "Opening files and keyboard shortcuts",
-      copy: "Double-click any .md file in Finder, drag it onto the window, or run open -b dev.yrxkush.reader path/to/file.md from your terminal.",
-      callouts: [],
-      showShortcuts: true,
+      title: "Sidebar styles and auto-hide",
+      copy: "Switch between Classic two-column navigation and the Combined drawer in Settings or by right-clicking either sidebar.",
+      callouts: [
+        { num: 1, label: "Combined drawer switcher", x: 155, y: 115 },
+        { num: 2, label: "Pin open or leave auto-hiding", x: 245, y: 45 },
+      ],
+    },
+    {
+      id: 7,
+      title: "Editing, checkboxes, Vim",
+      copy: "Edit safely with atomic saves, hash checks, and history backups. Clicking a task checkbox updates only that one line, and optional Vim keys live in Settings.",
+      callouts: [
+        { num: 1, label: "CodeMirror editor with Save", x: 350, y: 215 },
+        { num: 2, label: "Live sanitised preview", x: 900, y: 270 },
+        { num: 3, label: "Interactive checkboxes", x: 760, y: 345 },
+      ],
+    },
+    {
+      id: 8,
+      title: "Outline, links, quick open, focus mode",
+      copy: "Jump by heading with the Outline (⇧⌘L), follow internal .md links and #anchors safely inside the project, Quick open with ⌘P, or hide chrome with ⇧⌘F.",
+      callouts: [
+        { num: 1, label: "Right-side Outline panel", x: 1140, y: 215 },
+        { num: 2, label: "Internal Markdown links", x: 255, y: 250 },
+        { num: 3, label: "Word count and reading time", x: 1140, y: 740 },
+      ],
+    },
+    {
+      id: 9,
+      title: "Export and print",
+      copy: "Open the Share menu on any pane toolbar to export a self-contained HTML file, print or save as PDF (⇧⌘P) with clean light styles, or copy as rich text.",
+      callouts: [
+        { num: 1, label: "Share menu on pane toolbar", x: 1095, y: 80 },
+        { num: 2, label: "Collapsed YAML Properties", x: 250, y: 155 },
+        { num: 3, label: "Rendered KaTeX and footnotes", x: 460, y: 510 },
+      ],
+    },
+    {
+      id: 10,
+      title: "Appearance and shortcuts",
+      copy: "Choose System, Light, Dark, Sepia, or High contrast, toggle Vim keys, and drive every action from the keyboard: ⌘P, ⌘K, ⇧⌘O, ⇧⌘L, ⇧⌘F, ⇧⌘P, ⌥⌘W.",
+      callouts: [
+        { num: 1, label: "Five built-in themes", x: 730, y: 315 },
+        { num: 2, label: "Optional Vim keys toggle", x: 730, y: 560 },
+      ],
     },
   ];
 
-  let systemDark = $state(
-    typeof window !== "undefined" &&
-      window.matchMedia("(prefers-color-scheme: dark)").matches,
-  );
-
-  $effect(() => {
-    if (typeof window === "undefined") return;
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    systemDark = mq.matches;
-    const onChange = () => {
-      systemDark = mq.matches;
-    };
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
+  let resolvedVariant = $derived.by(() => {
+    if (themeMode === "dark" || themeMode === "high-contrast") return "dark";
+    if (themeMode === "light" || themeMode === "sepia") return "light";
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches
+    ) {
+      return "dark";
+    }
+    return "light";
   });
 
-  let imgVariant = $derived<"light" | "dark">(
-    themeMode === "dark"
-      ? "dark"
-      : themeMode === "light"
-        ? "light"
-        : systemDark
-          ? "dark"
-          : "light",
+  let currentPage = $derived(PAGES[pageIndex]);
+  let isFirst = $derived(pageIndex === 0);
+  let isLast = $derived(pageIndex === PAGES.length - 1);
+  let imageSrc = $derived(
+    `/guide/page-${String(currentPage.id).padStart(2, "0")}-${resolvedVariant}.webp`,
   );
-  let page = $derived(PAGES[pageIndex]);
+
+  function goPrev(): void {
+    if (pageIndex > 0) pageIndex -= 1;
+  }
+
+  function goNext(): void {
+    if (pageIndex < PAGES.length - 1) pageIndex += 1;
+    else onClose();
+  }
 
   function handleKeydown(event: KeyboardEvent): void {
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       onClose();
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      event.stopPropagation();
-      if (pageIndex < PAGES.length - 1) pageIndex += 1;
     } else if (event.key === "ArrowLeft") {
       event.preventDefault();
-      event.stopPropagation();
-      if (pageIndex > 0) pageIndex -= 1;
+      goPrev();
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      if (pageIndex < PAGES.length - 1) pageIndex += 1;
     }
   }
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
 
-<div class="guide-overlay" role="dialog" aria-modal="true" aria-labelledby="guide-title">
-  <header class="guide-header" data-tauri-drag-region>
-    <span class="guide-step-label" data-tauri-drag-region>
-      Page {pageIndex + 1} of {PAGES.length}
-    </span>
-    <button
-      type="button"
-      class="guide-skip-btn"
-      onclick={onClose}
-    >
-      Skip
-    </button>
-  </header>
+<div
+  class="guide-backdrop"
+  role="presentation"
+  onclick={(e) => {
+    if (e.target === e.currentTarget) onClose();
+  }}
+>
+  <section
+    class="guide-sheet"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="guide-title"
+  >
+    <header class="guide-header">
+      <div class="guide-heading">
+        <span class="guide-step">Page {pageIndex + 1} of {PAGES.length}</span>
+        <h2 id="guide-title" class="guide-title">{currentPage.title}</h2>
+      </div>
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label="Close guide"
+        title="Close guide (Esc)"
+        data-tooltip
+        onclick={onClose}
+      >
+        <X size={16} strokeWidth={1.75} />
+      </button>
+    </header>
 
-  <div class="guide-body">
-    <div class="guide-content">
-      <h1 id="guide-title" class="guide-title">{page.title}</h1>
-      <p class="guide-copy">{page.copy}</p>
+    <div class="guide-stage">
+      <div class="guide-image-frame">
+        {#key imageSrc}
+          <img
+            src={imageSrc}
+            alt={currentPage.title}
+            class="guide-img"
+            draggable="false"
+          />
+        {/key}
 
-      {#if page.showDemo}
+        <svg
+          class="guide-callouts"
+          viewBox="0 0 1280 760"
+          preserveAspectRatio="xMidYMid meet"
+          aria-hidden="true"
+        >
+          {#each currentPage.callouts as c (c.num)}
+            <g class="callout-group">
+              <circle cx={c.x} cy={c.y} r="18" class="callout-ring" />
+              <circle cx={c.x} cy={c.y} r="15" class="callout-dot" />
+              <text x={c.x} y={c.y + 5} text-anchor="middle" class="callout-num">
+                {c.num}
+              </text>
+            </g>
+          {/each}
+        </svg>
+      </div>
+
+      <p class="guide-copy">{currentPage.copy}</p>
+
+      <ol class="guide-legend">
+        {#each currentPage.callouts as c (c.num)}
+          <li class="guide-legend-item">
+            <span class="legend-badge">{c.num}</span>
+            <span>{c.label}</span>
+          </li>
+        {/each}
+      </ol>
+
+      {#if currentPage.showDemo}
         <div class="guide-demo-row">
-          <button
-            type="button"
-            class="guide-btn guide-btn-accent"
-            disabled={demoBusy}
-            onclick={onTryDemo}
-          >
-            {!demoState.exists
-              ? "Try the demo"
-              : !demoState.edited
-                ? "Edit demo file"
-                : "Demo updated — close to inspect"}
-          </button>
           {#if demoState.exists}
             <button
               type="button"
-              class="guide-btn"
+              class="btn"
               disabled={demoBusy}
               onclick={onRemoveDemo}
             >
-              Remove demo
+              Remove demo project
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="btn"
+              disabled={demoBusy}
+              onclick={onTryDemo}
+            >
+              Try demo project
             </button>
           {/if}
         </div>
       {/if}
-
-      {#if page.showShortcuts}
-        <div class="shortcuts-grid" role="table" aria-label="Keyboard shortcuts">
-          <div class="sc-row"><kbd>j</kbd> / <kbd>k</kbd><span>Move down / up in file list</span></div>
-          <div class="sc-row"><kbd>Enter</kbd><span>Open selected file</span></div>
-          <div class="sc-row"><kbd>d</kbd><span>Toggle change view</span></div>
-          <div class="sc-row"><kbd>n</kbd> / <kbd>p</kbd><span>Jump next / previous change</span></div>
-          <div class="sc-row"><kbd>r</kbd><span>Mark reviewed (update snapshot)</span></div>
-          <div class="sc-row"><kbd>u</kbd><span>Mark unread</span></div>
-          <div class="sc-row"><kbd>e</kbd><span>Open in editor</span></div>
-          <div class="sc-row"><kbd>⌘,</kbd><span>Open Settings</span></div>
-          <div class="sc-row"><kbd>⌘\</kbd><span>Toggle sidebar</span></div>
-          <div class="sc-row"><kbd>⌘O</kbd><span>Open standalone file</span></div>
-          <div class="sc-row"><kbd>Esc</kbd><span>Return to reading or close</span></div>
-        </div>
-        <p class="guide-terminal">
-          Terminal: <code>open -b dev.yrxkush.reader path/to/file.md</code>
-        </p>
-      {:else}
-        <figure class="guide-figure">
-          <div class="guide-shot-wrap">
-            <img
-              class="guide-shot"
-              src={`/guide/page-${page.id}-${imgVariant}.png`}
-              alt={page.title}
-            />
-            {#each page.callouts as pin (pin.num)}
-              <span
-                class="guide-pin"
-                style:left={`${pin.x}%`}
-                style:top={`${pin.y}%`}
-                aria-hidden="true"
-              >
-                {pin.num}
-              </span>
-            {/each}
-          </div>
-          {#if page.callouts.length > 0}
-            <figcaption class="guide-legend">
-              {#each page.callouts as pin (pin.num)}
-                <span class="guide-legend-item">
-                  <span class="guide-legend-num">{pin.num}</span>
-                  <span>{pin.label}</span>
-                </span>
-              {/each}
-            </figcaption>
-          {/if}
-        </figure>
-      {/if}
     </div>
-  </div>
 
-  <footer class="guide-footer">
-    <button
-      type="button"
-      class="guide-btn"
-      disabled={pageIndex === 0}
-      onclick={() => (pageIndex -= 1)}
-    >
-      <ChevronLeft size={16} strokeWidth={1.75} />
-      <span>Back</span>
-    </button>
+    <footer class="guide-footer">
+      <button type="button" class="btn guide-skip" onclick={onClose}>
+        Skip
+      </button>
 
-    <div class="guide-dots" role="tablist" aria-label="Guide pages">
-      {#each PAGES as item, idx (item.id)}
+      <div class="guide-dots" role="tablist" aria-label="Guide pages">
+        {#each PAGES as p, idx (p.id)}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={idx === pageIndex}
+            aria-label={`Page ${idx + 1}: ${p.title}`}
+            class={["guide-dot", { active: idx === pageIndex }]}
+            onclick={() => (pageIndex = idx)}
+          ></button>
+        {/each}
+      </div>
+
+      <div class="guide-nav-btns">
         <button
           type="button"
-          role="tab"
-          aria-selected={idx === pageIndex}
-          aria-label={`Page ${idx + 1}: ${item.title}`}
-          class={["guide-dot", { active: idx === pageIndex }]}
-          onclick={() => (pageIndex = idx)}
-        ></button>
-      {/each}
-    </div>
-
-    {#if pageIndex < PAGES.length - 1}
-      <button
-        type="button"
-        class="guide-btn guide-btn-accent"
-        onclick={() => (pageIndex += 1)}
-      >
-        <span>Next</span>
-        <ChevronRight size={16} strokeWidth={1.75} />
-      </button>
-    {:else}
-      <button type="button" class="guide-btn guide-btn-accent" onclick={onClose}>
-        <span>Done</span>
-        <X size={16} strokeWidth={1.75} />
-      </button>
-    {/if}
-  </footer>
+          class="btn"
+          disabled={isFirst}
+          onclick={goPrev}
+        >
+          <ChevronLeft size={16} strokeWidth={1.75} />
+          <span>Back</span>
+        </button>
+        <button type="button" class="btn btn-primary" onclick={goNext}>
+          <span>{isLast ? "Done" : "Next"}</span>
+          {#if !isLast}
+            <ChevronRight size={16} strokeWidth={1.75} />
+          {/if}
+        </button>
+      </div>
+    </footer>
+  </section>
 </div>
 
 <style>
-  .guide-overlay {
+  .guide-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 60;
+    z-index: 120;
+    background: rgba(0, 0, 0, 0.48);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+
+  .guide-sheet {
+    width: min(920px, 100%);
+    max-height: min(780px, calc(100vh - 48px));
     background: var(--reader);
     color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.34);
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    border-radius: var(--window-corner-radius, 0px);
-    background-clip: padding-box;
   }
 
   .guide-header {
-    height: 52px;
-    padding: 0 24px 0 88px;
+    padding: 16px 20px;
     border-bottom: 1px solid var(--line);
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 12px;
     flex-shrink: 0;
   }
 
-  .guide-step-label {
-    font-size: 12px;
-    color: var(--muted);
-    font-family: var(--ui-font);
-  }
-
-  .guide-skip-btn {
-    appearance: none;
-    border: 0;
-    background: transparent;
-    color: var(--muted);
-    font-family: var(--ui-font);
-    font-size: 13px;
-    padding: 4px 8px;
-    border-radius: 6px;
-    cursor: pointer;
-  }
-
-  .guide-skip-btn:hover {
-    color: var(--text);
-    background: var(--list);
-  }
-
-  .guide-body {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding: 20px 32px;
-    display: flex;
-    justify-content: center;
-  }
-
-  .guide-content {
-    width: 100%;
-    max-width: 720px;
+  .guide-heading {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .guide-step {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
   }
 
   .guide-title {
     margin: 0;
-    font-size: 22px;
+    font-size: 17px;
     font-weight: 600;
-    line-height: 1.3;
   }
 
-  .guide-copy {
-    margin: 0;
-    font-size: 14px;
-    line-height: 1.5;
-    color: var(--muted);
-    max-width: 68ch;
-  }
-
-  .guide-demo-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .guide-figure {
-    margin: 0;
+  .guide-stage {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 16px 20px;
     display: flex;
     flex-direction: column;
     gap: 12px;
   }
 
-  .guide-shot-wrap {
+  .guide-image-frame {
     position: relative;
+    width: 100%;
+    aspect-ratio: 1280 / 760;
     border: 1px solid var(--line);
     border-radius: 8px;
     overflow: hidden;
     background: var(--list);
   }
 
-  .guide-shot {
-    display: block;
+  .guide-img {
     width: 100%;
-    height: auto;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    animation: guideFade 220ms cubic-bezier(0.2, 0, 0, 1);
   }
 
-  .guide-pin {
+  @keyframes guideFade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  .guide-callouts {
     position: absolute;
-    transform: translate(-50%, -50%);
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
-    background: var(--accent);
-    color: #ffffff;
-    font-size: 12px;
-    font-weight: 700;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border: 2px solid var(--reader);
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+    inset: 0;
+    width: 100%;
+    height: 100%;
     pointer-events: none;
   }
 
+  .callout-ring {
+    fill: rgba(0, 0, 0, 0.25);
+  }
+
+  .callout-dot {
+    fill: var(--accent);
+    stroke: #ffffff;
+    stroke-width: 2.5;
+  }
+
+  .callout-num {
+    fill: #ffffff;
+    font-family: var(--ui-font);
+    font-size: 14px;
+    font-weight: 700;
+  }
+
+  .guide-copy {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text);
+  }
+
   .guide-legend {
+    margin: 0;
+    padding: 0;
+    list-style: none;
     display: flex;
     flex-wrap: wrap;
-    gap: 12px 24px;
+    gap: 12px 20px;
     font-size: 12px;
     color: var(--muted);
   }
@@ -422,13 +458,13 @@
   .guide-legend-item {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
   }
 
-  .guide-legend-num {
+  .legend-badge {
     width: 18px;
     height: 18px;
-    border-radius: 4px;
+    border-radius: 50%;
     background: var(--accent);
     color: #ffffff;
     font-size: 11px;
@@ -436,122 +472,113 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
   }
 
-  .shortcuts-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-    gap: 8px 24px;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    background: var(--list);
-    padding: 16px;
-  }
-
-  .sc-row {
+  .guide-demo-row {
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 13px;
-  }
-
-  .sc-row kbd {
-    font-family: var(--mono-font);
-    font-size: 12px;
-    background: var(--reader);
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    padding: 2px 6px;
-    min-width: 24px;
-    text-align: center;
-  }
-
-  .sc-row span {
-    color: var(--muted);
-  }
-
-  .guide-terminal {
-    margin: 0;
-    font-size: 13px;
-    color: var(--muted);
-  }
-
-  .guide-terminal code {
-    font-family: var(--mono-font);
-    font-size: 12px;
-    color: var(--text);
-    background: var(--list);
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    padding: 2px 6px;
   }
 
   .guide-footer {
-    height: 56px;
-    padding: 0 24px;
+    padding: 12px 20px;
     border-top: 1px solid var(--line);
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 12px;
     flex-shrink: 0;
-    background: var(--list);
   }
 
   .guide-dots {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
   }
 
   .guide-dot {
     appearance: none;
     width: 8px;
     height: 8px;
-    border: 0;
-    border-radius: 2px;
     padding: 0;
+    border: 0;
+    border-radius: 50%;
     background: var(--line);
     cursor: pointer;
   }
 
   .guide-dot.active {
     background: var(--accent);
-    width: 20px;
+    width: 16px;
+    border-radius: 4px;
   }
 
-  .guide-btn {
+  .guide-nav-btns {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .btn {
     appearance: none;
+    height: 28px;
+    padding: 0 12px;
     border: 1px solid var(--line);
-    background: var(--reader);
+    border-radius: 6px;
+    background: var(--list);
     color: var(--text);
     font-family: var(--ui-font);
     font-size: 13px;
-    font-weight: 500;
-    padding: 6px 12px;
-    border-radius: 6px;
     display: inline-flex;
     align-items: center;
     gap: 4px;
     cursor: pointer;
   }
 
-  .guide-btn:hover:not(:disabled) {
+  .btn:hover:not(:disabled) {
     background: var(--selected);
   }
 
-  .guide-btn:disabled {
+  .btn:disabled {
     opacity: 0.45;
-    cursor: not-allowed;
+    cursor: default;
   }
 
-  .guide-btn-accent {
-    background: var(--accent);
+  .btn-primary {
     border-color: var(--accent);
+    background: var(--accent);
     color: #ffffff;
   }
 
-  .guide-btn-accent:hover:not(:disabled) {
-    opacity: 0.9;
+  .btn-primary:hover:not(:disabled) {
+    filter: brightness(0.95);
     background: var(--accent);
+  }
+
+  .icon-btn {
+    appearance: none;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .icon-btn:hover {
+    background: var(--selected);
+    color: var(--text);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .guide-img {
+      animation: none;
+    }
   }
 </style>
