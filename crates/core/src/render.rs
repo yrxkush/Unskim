@@ -572,18 +572,27 @@ fn is_relative_markdown_link(raw: &str) -> bool {
 }
 
 fn assign_task_checkbox_indices(html: &str) -> String {
-    let needle = "type=\"checkbox\" disabled=\"\">";
     let mut out = String::with_capacity(html.len() + 64);
     let mut rest = html;
     let mut idx = 0usize;
-    while let Some(pos) = rest.find(needle) {
+    while let Some(pos) = rest.find("<input ") {
         out.push_str(&rest[..pos]);
-        out.push_str("data-task-index=\"");
-        out.push_str(&idx.to_string());
-        out.push_str("\" ");
-        out.push_str(needle);
-        idx += 1;
-        rest = &rest[pos + needle.len()..];
+        let after = &rest[pos..];
+        let Some(gt_rel) = after.find('>') else {
+            out.push_str(after);
+            return out;
+        };
+        let tag = &after[..=gt_rel];
+        if tag.contains("type=\"checkbox\"") {
+            out.push_str("<input data-task-index=\"");
+            out.push_str(&idx.to_string());
+            out.push_str("\" ");
+            out.push_str(&tag["<input ".len()..]);
+            idx += 1;
+        } else {
+            out.push_str(tag);
+        }
+        rest = &after[gt_rel + 1..];
     }
     out.push_str(rest);
     out
