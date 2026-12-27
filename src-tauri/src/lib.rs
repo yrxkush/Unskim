@@ -1086,23 +1086,6 @@ fn get_appearance_capabilities() -> window_blur::AppearanceCapabilities {
 }
 
 #[tauri::command]
-async fn get_close_button_center_y(app: AppHandle) -> Result<Option<f64>, String> {
-    let (tx, rx) = mpsc::channel();
-    let app_for_main = app.clone();
-    app.run_on_main_thread(move || {
-        let center = app_for_main
-            .get_webview_window("main")
-            .and_then(|w| window_blur::close_button_center_y(&w));
-        let _ = tx.send(center);
-    })
-    .map_err(|err| format!("Could not read traffic light position: {err}"))?;
-    tauri::async_runtime::spawn_blocking(move || rx.recv())
-        .await
-        .map_err(|err| format!("Could not read traffic light position: {err}"))?
-        .map_err(|_| "Could not read traffic light position.".to_string())
-}
-
-#[tauri::command]
 async fn set_window_appearance(
     app: AppHandle,
     translucent: bool,
@@ -3480,16 +3463,6 @@ pub fn run() {
                     if let Some(w) = app.get_webview_window("main") {
                         let radius = window_blur::handle_window_resized(&w);
                         let _ = app.emit("window-corner-radius", radius);
-                        if let Some(center_y) = window_blur::close_button_center_y(&w) {
-                            let _ = app.emit("window-close-button-center", center_y);
-                        }
-                    }
-                }
-                WindowEvent::ThemeChanged(_) => {
-                    if let Some(w) = app.get_webview_window("main")
-                        && let Some(center_y) = window_blur::close_button_center_y(&w)
-                    {
-                        let _ = app.emit("window-close-button-center", center_y);
                     }
                 }
                 WindowEvent::DragDrop(drag_event) => match drag_event {
@@ -3532,7 +3505,6 @@ pub fn run() {
             try_demo,
             remove_demo,
             get_appearance_capabilities,
-            get_close_button_center_y,
             set_window_appearance,
             is_dev_mode,
             has_claude_plans_folder,
