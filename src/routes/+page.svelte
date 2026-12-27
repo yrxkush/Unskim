@@ -596,6 +596,7 @@
         sidebarOpen = true;
       }
       isNarrow = nowNarrow;
+      void refreshCloseButtonCenter();
     };
     isNarrow = window.innerWidth < NARROW_BREAKPOINT;
     if (isNarrow) sidebarOpen = false;
@@ -685,6 +686,9 @@
         }),
         listen<number>("window-corner-radius", (event) => {
           applyCornerRadius(event.payload);
+        }),
+        listen<number>("window-close-button-center", (event) => {
+          applyTopbarCenterY(event.payload);
         }),
       ]);
 
@@ -1290,6 +1294,38 @@
     );
   }
 
+  function applyTopbarCenterY(centerY: number | null | undefined): void {
+    if (typeof document === "undefined") return;
+    if (centerY === null || centerY === undefined || !Number.isFinite(centerY)) {
+      document.documentElement.style.removeProperty("--topbar-pad-top");
+      return;
+    }
+    const clamped = Math.max(14, Math.min(38, centerY));
+    // Every top-bar control is 28px high, so padding-top = round(centerY - 14) aligns centers within 0.5px.
+    const padTop = Math.max(0, Math.round(clamped - 14));
+    document.documentElement.style.setProperty("--topbar-pad-top", `${padTop}px`);
+    requestAnimationFrame(() => {
+      const sample = document.querySelector<HTMLElement>(
+        ".reader-top .toolbar-toggle, .reader-top .icon-btn, .sidebar-top .icon-btn",
+      );
+      if (!sample) return;
+      const r = sample.getBoundingClientRect();
+      const domCenter = r.top + r.height / 2;
+      console.info(
+        `[topbar] native close centerY=${clamped.toFixed(2)}px, dom control centerY=${domCenter.toFixed(2)}px, diff=${Math.abs(clamped - domCenter).toFixed(2)}px`,
+      );
+    });
+  }
+
+  async function refreshCloseButtonCenter(): Promise<void> {
+    try {
+      const center = await invoke<number | null>("get_close_button_center_y");
+      applyTopbarCenterY(center);
+    } catch {
+      // Non-macOS or unavailable in browser proxy.
+    }
+  }
+
   async function syncWindowAppearance(forceReclip = false): Promise<void> {
     try {
       const caps = await invoke<AppearanceCapabilities>("set_window_appearance", {
@@ -1300,6 +1336,7 @@
       blurAvailable = caps.blurAvailable;
       reduceTransparency = caps.reduceTransparency;
       applyCornerRadius(caps.cornerRadius);
+      applyTopbarCenterY(caps.closeButtonCenterY);
     } catch {
       // Keep CSS appearance responsive outside native macOS runtime.
     }
@@ -5973,9 +6010,9 @@
     height: 52px;
     flex-shrink: 0;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px;
-    padding: 0 12px;
+    padding: var(--topbar-pad-top, 12px) 12px 0;
     border-bottom: 1px solid var(--line);
   }
 
@@ -5991,6 +6028,9 @@
   .top-title {
     flex: 1;
     min-width: 0;
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
     font-size: 13px;
     font-weight: 600;
     white-space: nowrap;
@@ -5999,6 +6039,9 @@
   }
 
   .top-count {
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
     font-size: 11px;
     color: var(--muted);
     flex-shrink: 0;
@@ -6006,7 +6049,8 @@
 
   .reader-top {
     justify-content: space-between;
-    padding: 0 16px;
+    padding-left: 16px;
+    padding-right: 16px;
   }
 
   .reader-top.traffic-inset {
@@ -6017,6 +6061,7 @@
     display: flex;
     align-items: center;
     gap: 16px;
+    height: 28px;
     min-width: 0;
     flex: 1;
   }
@@ -6074,6 +6119,9 @@
   }
 
   .pane-count-label {
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
     font-size: 13px;
     line-height: 1;
     color: var(--muted);

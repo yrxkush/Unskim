@@ -180,6 +180,7 @@ export interface AppearanceCapabilities {
   blurAvailable: boolean;
   reduceTransparency: boolean;
   cornerRadius: number;
+  closeButtonCenterY?: number | null;
 }
 
 export interface DemoState {

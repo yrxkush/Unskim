@@ -10,6 +10,7 @@ pub struct AppearanceCapabilities {
     pub blur_available: bool,
     pub reduce_transparency: bool,
     pub corner_radius: f64,
+    pub close_button_center_y: Option<f64>,
 }
 
 #[cfg(target_os = "macos")]
@@ -145,11 +146,95 @@ mod macos {
         }
     }
 
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn close_button_center_y(ns_window: *mut c_void) -> Option<f64> {
+        if ns_window.is_null() {
+            return None;
+        }
+        unsafe {
+            if is_window_fullscreen(ns_window) {
+                return None;
+            }
+            let sel_std = sel_registerName(c"standardWindowButton:".as_ptr());
+            let sel_hidden = sel_registerName(c"isHidden".as_ptr());
+            let sel_frame = sel_registerName(c"frame".as_ptr());
+            let sel_bounds = sel_registerName(c"bounds".as_ptr());
+            let sel_convert = sel_registerName(c"convertRect:toView:".as_ptr());
+            if !responds_to(ns_window, sel_std)
+                || !responds_to(ns_window, sel_frame)
+                || sel_convert.is_null()
+            {
+                return None;
+            }
+            let msg_btn: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let btn = msg_btn(ns_window, sel_std, 0);
+            if btn.is_null() || send_bool(btn, sel_hidden) {
+                return None;
+            }
+            if !responds_to(btn, sel_bounds) || !responds_to(btn, sel_convert) {
+                return None;
+            }
+            let msg_rect: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CGRect =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_convert: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                CGRect,
+                *mut c_void,
+            ) -> CGRect = std::mem::transmute(objc_msgSend as *const ());
+
+            let win_frame = msg_rect(ns_window, sel_frame);
+            let btn_bounds = msg_rect(btn, sel_bounds);
+            let btn_in_win = msg_convert(btn, sel_convert, btn_bounds, std::ptr::null_mut());
+            let center_y =
+                win_frame.size.height - (btn_in_win.origin.y + btn_in_win.size.height * 0.5);
+            if center_y.is_finite() && center_y > 8.0 && center_y < 60.0 {
+                eprintln!("[topbar] native close button centerY={center_y:.2}px");
+                Some(center_y)
+            } else {
+                None
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    pub fn close_button_center_y(_ns_window: *mut c_void) -> Option<f64> {
+        None
+    }
+
+    pub fn window_close_button_center_y(window: &WebviewWindow) -> Option<f64> {
+        let ns_win = window.ns_window().ok()?;
+        close_button_center_y(ns_win)
+    }
+
     pub fn capabilities() -> AppearanceCapabilities {
         AppearanceCapabilities {
             blur_available: load_symbols().is_some(),
             reduce_transparency: reduce_transparency_enabled(),
             corner_radius: 0.0,
+            close_button_center_y: None,
         }
     }
 
@@ -593,15 +678,18 @@ mod macos {
             } else {
                 0.0
             };
+            let close_center_y = ns_win.and_then(close_button_center_y);
             return AppearanceCapabilities {
                 blur_available: true,
                 reduce_transparency: reduce,
                 corner_radius,
+                close_button_center_y: close_center_y,
             };
         }
 
         // Fallback when private symbol is missing: use native sidebar vibrancy effect.
         let corner_radius = ns_win.map(window_corner_radius).unwrap_or(0.0);
+        let close_center_y = ns_win.and_then(close_button_center_y);
         if active_translucent {
             let _ = window.set_effects(Some(WindowEffectsConfig {
                 effects: vec![Effect::Sidebar],
@@ -617,6 +705,7 @@ mod macos {
             blur_available: false,
             reduce_transparency: reduce,
             corner_radius,
+            close_button_center_y: close_center_y,
         }
     }
 
@@ -655,7 +744,12 @@ mod macos {
             blur_available: false,
             reduce_transparency: false,
             corner_radius: 0.0,
+            close_button_center_y: None,
         }
+    }
+
+    pub fn window_close_button_center_y(_window: &WebviewWindow) -> Option<f64> {
+        None
     }
 
     pub fn current_corner_radius(_window: &WebviewWindow) -> f64 {
@@ -686,6 +780,10 @@ pub fn current_corner_radius(window: &WebviewWindow) -> f64 {
 
 pub fn handle_window_resized(window: &WebviewWindow) -> f64 {
     macos::handle_window_resized(window)
+}
+
+pub fn close_button_center_y(window: &WebviewWindow) -> Option<f64> {
+    macos::window_close_button_center_y(window)
 }
 
 pub fn apply_window_blur(
