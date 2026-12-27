@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { DocFont, LineWidth, SortMode } from "./types";
+import type { DocFont, LineWidth, SidebarStyle, SortMode } from "./types";
 
 type MenuOpenListener = (open: boolean) => void;
 
@@ -249,7 +249,9 @@ function buildTextEditItems(
 }
 
 export interface SidebarMenuOptions {
+  sidebarStyle: SidebarStyle;
   autoHideSidebar: boolean;
+  onSelectSidebarStyle: (style: SidebarStyle) => void;
   onToggleAutoHide: (next: boolean) => void;
   onAddFolder: () => void;
   onImportProjectsFromFolder?: () => void;
@@ -263,6 +265,17 @@ export async function showSidebarMenu(
   event.preventDefault();
   event.stopPropagation();
   await createAndPopup((f) => [
+    f.checkItem({
+      text: "Classic sidebar (two columns)",
+      checked: opts.sidebarStyle === "classic",
+      action: () => opts.onSelectSidebarStyle("classic"),
+    }),
+    f.checkItem({
+      text: "Combined drawer",
+      checked: opts.sidebarStyle === "combined",
+      action: () => opts.onSelectSidebarStyle("combined"),
+    }),
+    f.separator(),
     f.checkItem({
       text: "Auto-hide sidebar",
       checked: opts.autoHideSidebar,

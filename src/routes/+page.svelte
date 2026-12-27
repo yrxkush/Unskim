@@ -78,6 +78,7 @@
     RestoreResult,
     SaveFileResponse,
     SearchHit,
+    SidebarStyle,
     SortMode,
   } from "$lib/types";
 
@@ -155,6 +156,7 @@
   let sameTextSize = $state(true);
   let editorCommand = $state("default");
   let autoHideSidebar = $state(false);
+  let sidebarStyle = $state<SidebarStyle>("classic");
   let showPaneNavigator = $state(true);
   let sortBy = $state<SortMode>("date");
   let docFont = $state<DocFont>("serif");
@@ -192,15 +194,21 @@
       (translucentArea === "full" || translucentArea === "document"),
   );
   let surfaceControlsDisabled = $derived(effectiveSurface === "solid");
-  let sidebarDockedVisible = $derived(!autoHideSidebar && sidebarOpen);
-  let drawerDockedVisible = $derived(autoHideSidebar && drawerPinned);
+  let sidebarOverlayActive = $derived(autoHideSidebar && !drawerPinned);
+  let sidebarDockedVisible = $derived(
+    sidebarStyle === "classic" && !sidebarOverlayActive && sidebarOpen,
+  );
+  let listDockedVisible = $derived(
+    sidebarStyle === "classic" && !sidebarOverlayActive,
+  );
+  let drawerDockedVisible = $derived(
+    sidebarStyle === "combined" && !sidebarOverlayActive,
+  );
   let drawerOverlayShown = $derived(
-    autoHideSidebar && !drawerPinned && isDrawerOverlayShown(drawerState),
+    sidebarOverlayActive && isDrawerOverlayShown(drawerState),
   );
   let drawerTranslucent = $derived(sidebarTranslucent || listTranslucent);
-  let readerNeedsTrafficInset = $derived(
-    !sidebarDockedVisible && !drawerDockedVisible,
-  );
+  let readerNeedsTrafficInset = $derived(sidebarOverlayActive);
 
   // Modals / overlays
   let settingsOpen = $state(false);
@@ -660,6 +668,7 @@
     sameTextSize = s.sameTextSize !== false;
     editorCommand = s.editorCommand;
     autoHideSidebar = s.autoHideSidebar;
+    sidebarStyle = s.sidebarStyle === "combined" ? "combined" : "classic";
     showPaneNavigator = s.showPaneNavigator !== false;
     sortBy = s.sortBy === "name" ? "name" : "date";
     docFont = s.docFont === "sans" ? "sans" : "serif";
@@ -672,6 +681,7 @@
       fontSize: clampFontSize(fontSize),
       editorCommand,
       autoHideSidebar,
+      sidebarStyle,
       showPaneNavigator,
       sameTextSize,
       sortBy,
@@ -843,7 +853,16 @@
     void persistCoreSettings();
   }
 
+  function setSidebarStyle(next: SidebarStyle): void {
+    sidebarStyle = next;
+    if (next === "classic") {
+      sidebarOpen = true;
+    }
+    void persistCoreSettings();
+  }
+
   function setAutoHideSidebar(next: boolean): void {
+    // Turning auto-hide off must never switch the chosen sidebar style.
     autoHideSidebar = next;
     if (!next) {
       drawerPinned = false;
@@ -2723,7 +2742,9 @@
       return;
     }
     void showSidebarMenu(event, {
+      sidebarStyle,
       autoHideSidebar,
+      onSelectSidebarStyle: (style) => setSidebarStyle(style),
       onToggleAutoHide: (next) => setAutoHideSidebar(next),
       onAddFolder: () => void addFolder(),
       onImportProjectsFromFolder: () => void importProjectsFromFolder(),
@@ -3196,8 +3217,10 @@
           } else {
             autoHideCtrl?.toggle();
           }
-        } else {
+        } else if (sidebarStyle === "classic") {
           sidebarOpen = !sidebarOpen;
+        } else {
+          setAutoHideSidebar(true);
         }
         return;
       }
@@ -3426,20 +3449,22 @@
 {#snippet drawerContent()}
   <div class="top-row drawer-top" data-tauri-drag-region>
     <div class="drawer-top-actions">
-      <button
-        type="button"
-        class={["icon-btn", { active: drawerPinned }]}
-        onclick={() => setDrawerPinned(!drawerPinned)}
-        aria-label={drawerPinned ? "Unpin drawer" : "Pin drawer"}
-        aria-pressed={drawerPinned}
-        data-tooltip
-      >
-        {#if drawerPinned}
-          <PinOff size={16} strokeWidth={1.75} />
-        {:else}
-          <Pin size={16} strokeWidth={1.75} />
-        {/if}
-      </button>
+      {#if autoHideSidebar}
+        <button
+          type="button"
+          class={["icon-btn", { active: drawerPinned }]}
+          onclick={() => setDrawerPinned(!drawerPinned)}
+          aria-label={drawerPinned ? "Unpin drawer" : "Pin drawer"}
+          aria-pressed={drawerPinned}
+          data-tooltip
+        >
+          {#if drawerPinned}
+            <PinOff size={16} strokeWidth={1.75} />
+          {:else}
+            <Pin size={16} strokeWidth={1.75} />
+          {/if}
+        </button>
+      {/if}
       <button
         type="button"
         class="icon-btn"
@@ -3676,33 +3701,94 @@
   </span>
 {/snippet}
 
+{#snippet fileListPanel(showTrafficInset: boolean, showToggleBtn: boolean)}
+  <section
+    class={["col-list", { translucent: listTranslucent }]}
+    style:width={`${listWidth}px`}
+    aria-label="File list"
+  >
+    <div
+      class={["top-row", "list-top", { "traffic-inset": showTrafficInset }]}
+      data-tauri-drag-region
+    >
+      {#if showToggleBtn}
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => {
+            if (autoHideSidebar) setDrawerPinned(!drawerPinned);
+            else sidebarOpen = true;
+          }}
+          aria-label="Toggle sidebar"
+          data-tooltip
+        >
+          <PanelLeft size={16} strokeWidth={1.75} />
+        </button>
+      {/if}
+      <span class="top-title" data-tauri-drag-region>{listHeaderTitle}</span>
+      {#if visibleFiles.length > 0}
+        <span class="top-count" data-tauri-drag-region>
+          {visibleFiles.length}
+        </span>
+      {/if}
+      {#if totalInboxCount > 0 && viewMode !== "all"}
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => void markAllRead()}
+          aria-label="Mark all read"
+          data-tooltip
+        >
+          <CheckCheck size={16} strokeWidth={1.75} />
+        </button>
+      {/if}
+    </div>
+
+    {#if projects.length === 0}
+      <div class="list-empty">
+        <span class="muted-text">No folders</span>
+      </div>
+    {:else if visibleFiles.length === 0}
+      <div class="list-empty">
+        <span class="muted-text">
+          {viewMode === "inbox" ? "Nothing new" : "No Markdown files"}
+        </span>
+      </div>
+    {:else}
+      <VirtualList
+        items={visibleFiles}
+        {selectedIndex}
+        activeFileId={focusedPane?.indexedFileId ?? null}
+        selectedIds={selectedFileIds}
+        {selectionAnchorIndex}
+        onSelect={(idx) => (selectedIndex = idx)}
+        onSelectionChange={(ids, anchor) => {
+          selectedFileIds = ids;
+          selectionAnchorIndex = anchor;
+        }}
+        onOpen={(fileId) => void openFileInPane(fileId, "replace")}
+        onOpenDiff={(fileId) =>
+          void openFileInPane(fileId, "replace", undefined, true)}
+        onRowContextMenu={handleFileListContextMenu}
+      />
+    {/if}
+  </section>
+{/snippet}
+
 <div
   class={["workspace", { resizing: resizingCol !== null, hidden: compareOpen }]}
   style={`--bg-alpha: ${bgOpacity}%;`}
 >
-  {#if autoHideSidebar}
-    {#if drawerPinned}
-      <aside
-        class={[
-          "col-drawer",
-          "drawer-pinned",
-          { translucent: drawerTranslucent },
-        ]}
-        aria-label="Navigation drawer"
-        bind:this={sidebarEl}
-        oncontextmenu={handleSidebarContextMenu}
-      >
-        {@render drawerContent()}
-      </aside>
-    {:else}
-      <!-- Invisible left-edge hover trigger for auto-hide drawer -->
-      <div
-        class="sidebar-edge-trigger"
-        role="presentation"
-        onpointerenter={() => autoHideCtrl?.enterEdge()}
-        onpointerleave={() => autoHideCtrl?.leaveEdge()}
-      ></div>
+  {#if sidebarOverlayActive}
+    <!-- Invisible left-edge hover trigger for auto-hide (Classic or Combined) -->
+    <div
+      class="sidebar-edge-trigger"
+      role="presentation"
+      onpointerenter={() => autoHideCtrl?.enterEdge()}
+      onpointerleave={() => autoHideCtrl?.leaveEdge()}
+    ></div>
 
+    {#if sidebarStyle === "combined"}
       <aside
         class={[
           "col-drawer",
@@ -3731,7 +3817,56 @@
       >
         {@render drawerContent()}
       </aside>
+    {:else}
+      <div
+        class={[
+          "classic-overlay",
+          { shown: drawerOverlayShown, translucent: drawerTranslucent },
+        ]}
+        aria-label="Sidebar and file list"
+        aria-hidden={!drawerOverlayShown}
+        inert={!drawerOverlayShown}
+        bind:this={sidebarEl}
+        onpointerenter={() => autoHideCtrl?.enterDrawer()}
+        onpointerleave={() => autoHideCtrl?.leaveDrawer()}
+        onpointerdown={() => autoHideCtrl?.clearKeyboardFocus()}
+        onfocusin={(e) => {
+          if (matchesFocusVisible(e.target)) {
+            autoHideCtrl?.setKeyboardFocus(true);
+          }
+        }}
+        onfocusout={(e) => {
+          const next = e.relatedTarget as Node | null;
+          if (!next || !sidebarEl?.contains(next)) {
+            autoHideCtrl?.setKeyboardFocus(false);
+          }
+        }}
+      >
+        <aside
+          class={["col-sidebar", { translucent: sidebarTranslucent }]}
+          style:width={`${sidebarWidth}px`}
+          aria-label="Sidebar"
+          oncontextmenu={handleSidebarContextMenu}
+        >
+          {@render sidebarContent()}
+        </aside>
+        <div class="divider-static" aria-hidden="true"></div>
+        {@render fileListPanel(false, false)}
+      </div>
     {/if}
+  {:else if drawerDockedVisible}
+    <aside
+      class={[
+        "col-drawer",
+        "drawer-pinned",
+        { translucent: drawerTranslucent },
+      ]}
+      aria-label="Navigation drawer"
+      bind:this={sidebarEl}
+      oncontextmenu={handleSidebarContextMenu}
+    >
+      {@render drawerContent()}
+    </aside>
   {:else}
     {#if sidebarDockedVisible}
       <aside
@@ -3760,93 +3895,24 @@
       ></div>
     {/if}
 
-    <section
-      class={["col-list", { translucent: listTranslucent }]}
-      style:width={`${listWidth}px`}
-      aria-label="File list"
-    >
+    {#if listDockedVisible}
+      {@render fileListPanel(!sidebarDockedVisible, !sidebarDockedVisible)}
+
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
       <div
-        class={[
-          "top-row",
-          "list-top",
-          { "traffic-inset": !sidebarDockedVisible },
-        ]}
-        data-tauri-drag-region
-      >
-        {#if !sidebarDockedVisible}
-          <button
-            type="button"
-            class="icon-btn"
-            onclick={() => (sidebarOpen = true)}
-            aria-label="Toggle sidebar"
-            data-tooltip
-          >
-            <PanelLeft size={16} strokeWidth={1.75} />
-          </button>
-        {/if}
-        <span class="top-title" data-tauri-drag-region>{listHeaderTitle}</span>
-        {#if visibleFiles.length > 0}
-          <span class="top-count" data-tauri-drag-region>
-            {visibleFiles.length}
-          </span>
-        {/if}
-        {#if totalInboxCount > 0 && viewMode !== "all"}
-          <button
-            type="button"
-            class="icon-btn"
-            onclick={() => void markAllRead()}
-            aria-label="Mark all read"
-            data-tooltip
-          >
-            <CheckCheck size={16} strokeWidth={1.75} />
-          </button>
-        {/if}
-      </div>
-
-      {#if projects.length === 0}
-        <div class="list-empty">
-          <span class="muted-text">No folders</span>
-        </div>
-      {:else if visibleFiles.length === 0}
-        <div class="list-empty">
-          <span class="muted-text">
-            {viewMode === "inbox" ? "Nothing new" : "No Markdown files"}
-          </span>
-        </div>
-      {:else}
-        <VirtualList
-          items={visibleFiles}
-          {selectedIndex}
-          activeFileId={focusedPane?.indexedFileId ?? null}
-          selectedIds={selectedFileIds}
-          {selectionAnchorIndex}
-          onSelect={(idx) => (selectedIndex = idx)}
-          onSelectionChange={(ids, anchor) => {
-            selectedFileIds = ids;
-            selectionAnchorIndex = anchor;
-          }}
-          onOpen={(fileId) => void openFileInPane(fileId, "replace")}
-          onOpenDiff={(fileId) =>
-            void openFileInPane(fileId, "replace", undefined, true)}
-          onRowContextMenu={handleFileListContextMenu}
-        />
-      {/if}
-    </section>
-
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <div
-      class="divider"
-      role="separator"
-      aria-orientation="vertical"
-      aria-label="Resize file list"
-      aria-valuemin={MIN_LIST_WIDTH}
-      aria-valuemax={MAX_LIST_WIDTH}
-      aria-valuenow={listWidth}
-      tabindex="0"
-      onpointerdown={(e) => startResize("list", e)}
-      onkeydown={(e) => handleSplitterKeydown("list", e)}
-    ></div>
+        class="divider"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize file list"
+        aria-valuemin={MIN_LIST_WIDTH}
+        aria-valuemax={MAX_LIST_WIDTH}
+        aria-valuenow={listWidth}
+        tabindex="0"
+        onpointerdown={(e) => startResize("list", e)}
+        onkeydown={(e) => handleSplitterKeydown("list", e)}
+      ></div>
+    {/if}
   {/if}
 
   <main
@@ -4344,43 +4410,31 @@
 
       <div class="sheet-body">
         <section class="settings-section">
-          <div class="settings-heading-row">
-            <h3 class="settings-heading">Appearance</h3>
-            <button type="button" class="btn" onclick={resetAppearance}>
-              Reset appearance
-            </button>
-          </div>
+          <h3 class="settings-heading">Layout</h3>
 
           <div class="settings-row">
-            <span>Theme</span>
-            <div class="segmented" role="group" aria-label="Theme">
+            <span>Sidebar style</span>
+            <div class="segmented" role="group" aria-label="Sidebar style">
               <button
                 type="button"
-                class={["seg-opt", { active: theme === "system" }]}
-                onclick={() => setTheme("system")}
+                class={["seg-opt", { active: sidebarStyle === "classic" }]}
+                onclick={() => setSidebarStyle("classic")}
               >
-                System
+                Classic
               </button>
               <button
                 type="button"
-                class={["seg-opt", { active: theme === "light" }]}
-                onclick={() => setTheme("light")}
+                class={["seg-opt", { active: sidebarStyle === "combined" }]}
+                onclick={() => setSidebarStyle("combined")}
               >
-                Light
-              </button>
-              <button
-                type="button"
-                class={["seg-opt", { active: theme === "dark" }]}
-                onclick={() => setTheme("dark")}
-              >
-                Dark
+                Combined
               </button>
             </div>
           </div>
 
           <div class="settings-row">
-            <span>Auto-hide sidebar</span>
-            <div class="segmented" role="group" aria-label="Auto-hide sidebar">
+            <span>Auto-hide</span>
+            <div class="segmented" role="group" aria-label="Auto-hide">
               <button
                 type="button"
                 class={["seg-opt", { active: !autoHideSidebar }]}
@@ -4414,6 +4468,42 @@
                 onclick={() => setShowPaneNavigator(true)}
               >
                 On
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-section">
+          <div class="settings-heading-row">
+            <h3 class="settings-heading">Appearance</h3>
+            <button type="button" class="btn" onclick={resetAppearance}>
+              Reset appearance
+            </button>
+          </div>
+
+          <div class="settings-row">
+            <span>Theme</span>
+            <div class="segmented" role="group" aria-label="Theme">
+              <button
+                type="button"
+                class={["seg-opt", { active: theme === "system" }]}
+                onclick={() => setTheme("system")}
+              >
+                System
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: theme === "light" }]}
+                onclick={() => setTheme("light")}
+              >
+                Light
+              </button>
+              <button
+                type="button"
+                class={["seg-opt", { active: theme === "dark" }]}
+                onclick={() => setTheme("dark")}
+              >
+                Dark
               </button>
             </div>
           </div>
@@ -5073,6 +5163,42 @@
     transform: translateX(0);
     opacity: 1;
     pointer-events: auto;
+  }
+
+  .classic-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 45;
+    display: flex;
+    background: var(--sidebar);
+    border-right: 1px solid var(--line);
+    transform: translateX(-100%);
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      transform var(--motion-duration) var(--motion-ease),
+      opacity var(--motion-duration) var(--motion-ease);
+    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.14);
+  }
+
+  .classic-overlay.translucent {
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    background: color-mix(in srgb, var(--sidebar) 94%, transparent);
+  }
+
+  .classic-overlay.shown {
+    transform: translateX(0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .divider-static {
+    width: 1px;
+    flex-shrink: 0;
+    background: var(--line);
   }
 
   .drawer-top {

@@ -273,6 +273,7 @@ export type RestoreResult =
   | { status: "needsConfirmRecreate" };
 
 export type SortMode = "date" | "name";
+export type SidebarStyle = "classic" | "combined";
 export type DocFont = "serif" | "sans";
 export type LineWidth = 60 | 72 | 84;
 
@@ -281,6 +282,7 @@ export interface AppSettings {
   fontSize: number;
   editorCommand: string;
   autoHideSidebar: boolean;
+  sidebarStyle: SidebarStyle;
   showPaneNavigator: boolean;
   sameTextSize: boolean;
   sortBy: SortMode;

@@ -3572,6 +3572,7 @@ mod tests {
         assert_eq!(legacy.font_size, 19);
         assert_eq!(legacy.editor_command, "zed");
         assert!(!legacy.auto_hide_sidebar);
+        assert_eq!(legacy.sidebar_style, "classic");
         assert!(legacy.show_pane_navigator);
         assert!(legacy.same_text_size);
         assert_eq!(legacy.sort_by, "date");

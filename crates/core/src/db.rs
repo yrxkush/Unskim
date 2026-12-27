@@ -20,12 +20,18 @@ pub const MIN_FONT_SIZE: u32 = 13;
 pub const MAX_FONT_SIZE: u32 = 24;
 
 pub const ALLOWED_EDITORS: &[&str] = &["default", "code", "cursor", "zed", "subl"];
+pub const DEFAULT_SIDEBAR_STYLE: &str = "classic";
+pub const ALLOWED_SIDEBAR_STYLES: &[&str] = &["classic", "combined"];
 pub const DEFAULT_SORT_BY: &str = "date";
 pub const ALLOWED_SORT_MODES: &[&str] = &["date", "name"];
 pub const DEFAULT_DOC_FONT: &str = "serif";
 pub const ALLOWED_DOC_FONTS: &[&str] = &["serif", "sans"];
 pub const DEFAULT_LINE_WIDTH: u32 = 72;
 pub const ALLOWED_LINE_WIDTHS: &[u32] = &[60, 72, 84];
+
+fn default_sidebar_style() -> String {
+    DEFAULT_SIDEBAR_STYLE.to_string()
+}
 
 fn default_sort_by() -> String {
     DEFAULT_SORT_BY.to_string()
@@ -147,6 +153,8 @@ pub struct AppSettings {
     pub editor_command: String,
     #[serde(default)]
     pub auto_hide_sidebar: bool,
+    #[serde(default = "default_sidebar_style")]
+    pub sidebar_style: String,
     #[serde(default = "default_true")]
     pub show_pane_navigator: bool,
     #[serde(default = "default_true")]
@@ -166,6 +174,7 @@ impl Default for AppSettings {
             font_size: DEFAULT_FONT_SIZE,
             editor_command: "default".to_string(),
             auto_hide_sidebar: false,
+            sidebar_style: default_sidebar_style(),
             show_pane_navigator: true,
             same_text_size: true,
             sort_by: default_sort_by(),
@@ -183,6 +192,9 @@ impl AppSettings {
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         if !ALLOWED_EDITORS.contains(&self.editor_command.as_str()) {
             self.editor_command = "default".to_string();
+        }
+        if !ALLOWED_SIDEBAR_STYLES.contains(&self.sidebar_style.as_str()) {
+            self.sidebar_style = default_sidebar_style();
         }
         if !ALLOWED_SORT_MODES.contains(&self.sort_by.as_str()) {
             self.sort_by = default_sort_by();
@@ -1280,6 +1292,9 @@ impl Database {
                 "auto_hide_sidebar" => {
                     settings.auto_hide_sidebar = matches!(value.as_str(), "true" | "1");
                 }
+                "sidebar_style" => {
+                    settings.sidebar_style = value;
+                }
                 "show_pane_navigator" => {
                     settings.show_pane_navigator = !matches!(value.as_str(), "false" | "0");
                 }
@@ -1321,6 +1336,7 @@ impl Database {
                 "false"
             }
         ])?;
+        stmt.execute(params!["sidebar_style", &clean.sidebar_style])?;
         stmt.execute(params![
             "show_pane_navigator",
             if clean.show_pane_navigator {
@@ -1680,6 +1696,7 @@ mod tests {
         let defaults = db.get_settings().unwrap();
         assert_eq!(defaults, AppSettings::default());
         assert!(!defaults.auto_hide_sidebar);
+        assert_eq!(defaults.sidebar_style, "classic");
         assert!(defaults.show_pane_navigator);
         assert!(defaults.same_text_size);
         assert_eq!(defaults.sort_by, "date");
@@ -1691,6 +1708,7 @@ mod tests {
             font_size: 20,
             editor_command: "cursor".to_string(),
             auto_hide_sidebar: true,
+            sidebar_style: "combined".to_string(),
             show_pane_navigator: false,
             same_text_size: false,
             sort_by: "name".to_string(),
@@ -1705,6 +1723,7 @@ mod tests {
             font_size: 5,
             editor_command: "invalid-editor".to_string(),
             auto_hide_sidebar: true,
+            sidebar_style: "floating".to_string(),
             show_pane_navigator: false,
             same_text_size: false,
             sort_by: "size".to_string(),
@@ -1716,6 +1735,7 @@ mod tests {
         assert_eq!(sanitized.font_size, MIN_FONT_SIZE);
         assert_eq!(sanitized.editor_command, "default");
         assert!(sanitized.auto_hide_sidebar);
+        assert_eq!(sanitized.sidebar_style, "classic");
         assert!(!sanitized.show_pane_navigator);
         assert!(!sanitized.same_text_size);
         assert_eq!(sanitized.sort_by, "date");
