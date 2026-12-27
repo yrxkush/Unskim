@@ -103,6 +103,12 @@
   const MIN_LIST_WIDTH = 240;
   const MAX_LIST_WIDTH = 400;
   const DEFAULT_LIST_WIDTH = 280;
+  const MIN_DRAWER_WIDTH = 240;
+  const MAX_DRAWER_WIDTH = 480;
+  const DEFAULT_DRAWER_WIDTH = 290;
+  const MIN_DRAWER_PROJECTS_HEIGHT = 120;
+  const MAX_DRAWER_PROJECTS_HEIGHT = 440;
+  const DEFAULT_DRAWER_PROJECTS_HEIGHT = 228;
   const NARROW_BREAKPOINT = 900;
   const MAX_OPEN_PANES = 8;
   const UI_PREFS_KEY = "ui-prefs-v1";
@@ -164,6 +170,8 @@
 
   // Local appearance prefs
   let listWidth = $state(DEFAULT_LIST_WIDTH);
+  let drawerWidth = $state(DEFAULT_DRAWER_WIDTH);
+  let drawerProjectsHeight = $state(DEFAULT_DRAWER_PROJECTS_HEIGHT);
   let sidebarOpen = $state(true);
   let drawerPinned = $state(false);
   let drawerState = $state<DrawerState>("hidden");
@@ -232,7 +240,9 @@
   let paletteInputEl = $state<HTMLInputElement | null>(null);
   let paletteSeq = 0;
   let paletteTimer: ReturnType<typeof setTimeout> | null = null;
-  let resizingCol = $state<"sidebar" | "list" | null>(null);
+  let resizingCol = $state<
+    "sidebar" | "list" | "drawerWidth" | "drawerProjects" | null
+  >(null);
 
   let pendingUrl = $state<string | null>(null);
   let pendingUrlHost = $state<string | null>(null);
@@ -702,6 +712,8 @@
         blurRadius: number;
         bgOpacity: number;
         listWidth: number;
+        drawerWidth: number;
+        drawerProjectsHeight: number;
         drawerPinned: boolean;
       }>;
       if (
@@ -731,6 +743,14 @@
       if (typeof parsed.listWidth === "number") {
         listWidth = clampListWidth(parsed.listWidth);
       }
+      if (typeof parsed.drawerWidth === "number") {
+        drawerWidth = clampDrawerWidth(parsed.drawerWidth);
+      }
+      if (typeof parsed.drawerProjectsHeight === "number") {
+        drawerProjectsHeight = clampDrawerProjectsHeight(
+          parsed.drawerProjectsHeight,
+        );
+      }
       if (typeof parsed.drawerPinned === "boolean") {
         drawerPinned = parsed.drawerPinned;
       }
@@ -750,6 +770,8 @@
           blurRadius,
           bgOpacity,
           listWidth,
+          drawerWidth,
+          drawerProjectsHeight,
           drawerPinned,
         }),
       );
@@ -771,6 +793,20 @@
 
   function clampListWidth(width: number): number {
     return Math.min(MAX_LIST_WIDTH, Math.max(MIN_LIST_WIDTH, Math.round(width)));
+  }
+
+  function clampDrawerWidth(width: number): number {
+    return Math.min(
+      MAX_DRAWER_WIDTH,
+      Math.max(MIN_DRAWER_WIDTH, Math.round(width)),
+    );
+  }
+
+  function clampDrawerProjectsHeight(height: number): number {
+    return Math.min(
+      MAX_DRAWER_PROJECTS_HEIGHT,
+      Math.max(MIN_DRAWER_PROJECTS_HEIGHT, Math.round(height)),
+    );
   }
 
   function clampBlurRadius(val: number): number {
@@ -2848,38 +2884,86 @@
     });
   }
 
-  // Column splitters
+  // Column & drawer splitters (persisted separately per style)
   function startResize(
-    which: "sidebar" | "list",
+    which: "sidebar" | "list" | "drawerWidth" | "drawerProjects",
     event: PointerEvent,
   ): void {
+    if (event.button !== 0) return;
     event.preventDefault();
+    event.stopPropagation();
     const startX = event.clientX;
-    const startWidth = which === "sidebar" ? sidebarWidth : listWidth;
+    const startY = event.clientY;
+    const startValue =
+      which === "sidebar"
+        ? sidebarWidth
+        : which === "list"
+          ? listWidth
+          : which === "drawerWidth"
+            ? drawerWidth
+            : drawerProjectsHeight;
     resizingCol = which;
     const onMove = (moveEvent: PointerEvent) => {
-      const next = startWidth + (moveEvent.clientX - startX);
-      if (which === "sidebar") {
-        sidebarWidth = clampSidebarWidth(next);
+      if (which === "drawerProjects") {
+        drawerProjectsHeight = clampDrawerProjectsHeight(
+          startValue + (moveEvent.clientY - startY),
+        );
       } else {
-        listWidth = clampListWidth(next);
+        const next = startValue + (moveEvent.clientX - startX);
+        if (which === "sidebar") sidebarWidth = clampSidebarWidth(next);
+        else if (which === "list") listWidth = clampListWidth(next);
+        else drawerWidth = clampDrawerWidth(next);
       }
     };
     const onUp = () => {
       resizingCol = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
       saveUiPrefs();
       if (which === "sidebar") void persistCoreSettings();
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
+  function resetSplitter(
+    which: "sidebar" | "list" | "drawerWidth" | "drawerProjects",
+  ): void {
+    if (which === "sidebar") {
+      sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
+      void persistCoreSettings();
+    } else if (which === "list") {
+      listWidth = DEFAULT_LIST_WIDTH;
+    } else if (which === "drawerWidth") {
+      drawerWidth = DEFAULT_DRAWER_WIDTH;
+    } else {
+      drawerProjectsHeight = DEFAULT_DRAWER_PROJECTS_HEIGHT;
+    }
+    saveUiPrefs();
   }
 
   function handleSplitterKeydown(
-    which: "sidebar" | "list",
+    which: "sidebar" | "list" | "drawerWidth" | "drawerProjects",
     event: KeyboardEvent,
   ): void {
+    if (event.key === "Enter" || event.key === "Home") {
+      event.preventDefault();
+      resetSplitter(which);
+      return;
+    }
+    if (which === "drawerProjects") {
+      const deltaY =
+        event.key === "ArrowUp" ? -16 : event.key === "ArrowDown" ? 16 : 0;
+      if (deltaY === 0) return;
+      event.preventDefault();
+      drawerProjectsHeight = clampDrawerProjectsHeight(
+        drawerProjectsHeight + deltaY,
+      );
+      saveUiPrefs();
+      return;
+    }
     const delta =
       event.key === "ArrowLeft" ? -16 : event.key === "ArrowRight" ? 16 : 0;
     if (delta === 0) return;
@@ -2887,8 +2971,11 @@
     if (which === "sidebar") {
       sidebarWidth = clampSidebarWidth(sidebarWidth + delta);
       void persistCoreSettings();
-    } else {
+    } else if (which === "list") {
       listWidth = clampListWidth(listWidth + delta);
+      saveUiPrefs();
+    } else {
+      drawerWidth = clampDrawerWidth(drawerWidth + delta);
       saveUiPrefs();
     }
   }
@@ -3480,6 +3567,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <nav
     class="drawer-switcher"
+    style:height={`${drawerProjectsHeight}px`}
     aria-label="Views"
     oncontextmenu={handleSidebarContextMenu}
   >
@@ -3562,6 +3650,22 @@
       </span>
     </button>
   </nav>
+
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div
+    class={["divider-h", { active: resizingCol === "drawerProjects" }]}
+    role="separator"
+    aria-orientation="horizontal"
+    aria-label="Resize projects and files"
+    aria-valuemin={MIN_DRAWER_PROJECTS_HEIGHT}
+    aria-valuemax={MAX_DRAWER_PROJECTS_HEIGHT}
+    aria-valuenow={drawerProjectsHeight}
+    tabindex="0"
+    onpointerdown={(e) => startResize("drawerProjects", e)}
+    ondblclick={() => resetSplitter("drawerProjects")}
+    onkeydown={(e) => handleSplitterKeydown("drawerProjects", e)}
+  ></div>
 
   <section class="drawer-files" aria-label="File list">
     <div class="drawer-files-header">
@@ -3776,7 +3880,14 @@
 {/snippet}
 
 <div
-  class={["workspace", { resizing: resizingCol !== null, hidden: compareOpen }]}
+  class={[
+    "workspace",
+    {
+      resizing: resizingCol !== null && resizingCol !== "drawerProjects",
+      "resizing-row": resizingCol === "drawerProjects",
+      hidden: compareOpen,
+    },
+  ]}
   style={`--bg-alpha: ${bgOpacity}%;`}
 >
   {#if sidebarOverlayActive}
@@ -3795,6 +3906,7 @@
           "drawer-overlay",
           { shown: drawerOverlayShown, translucent: drawerTranslucent },
         ]}
+        style:width={`${drawerWidth}px`}
         aria-label="Navigation drawer"
         aria-hidden={!drawerOverlayShown}
         inert={!drawerOverlayShown}
@@ -3816,6 +3928,24 @@
         oncontextmenu={handleSidebarContextMenu}
       >
         {@render drawerContent()}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div
+          class={[
+            "drawer-resize-edge",
+            { active: resizingCol === "drawerWidth" },
+          ]}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize drawer"
+          aria-valuemin={MIN_DRAWER_WIDTH}
+          aria-valuemax={MAX_DRAWER_WIDTH}
+          aria-valuenow={drawerWidth}
+          tabindex="0"
+          onpointerdown={(e) => startResize("drawerWidth", e)}
+          ondblclick={() => resetSplitter("drawerWidth")}
+          onkeydown={(e) => handleSplitterKeydown("drawerWidth", e)}
+        ></div>
       </aside>
     {:else}
       <div
@@ -3850,7 +3980,21 @@
         >
           {@render sidebarContent()}
         </aside>
-        <div class="divider-static" aria-hidden="true"></div>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div
+          class={["divider", { active: resizingCol === "sidebar" }]}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize sidebar"
+          aria-valuemin={MIN_SIDEBAR_WIDTH}
+          aria-valuemax={MAX_SIDEBAR_WIDTH}
+          aria-valuenow={sidebarWidth}
+          tabindex="0"
+          onpointerdown={(e) => startResize("sidebar", e)}
+          ondblclick={() => resetSplitter("sidebar")}
+          onkeydown={(e) => handleSplitterKeydown("sidebar", e)}
+        ></div>
         {@render fileListPanel(false, false)}
       </div>
     {/if}
@@ -3861,11 +4005,30 @@
         "drawer-pinned",
         { translucent: drawerTranslucent },
       ]}
+      style:width={`${drawerWidth}px`}
       aria-label="Navigation drawer"
       bind:this={sidebarEl}
       oncontextmenu={handleSidebarContextMenu}
     >
       {@render drawerContent()}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class={[
+          "drawer-resize-edge",
+          { active: resizingCol === "drawerWidth" },
+        ]}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize drawer"
+        aria-valuemin={MIN_DRAWER_WIDTH}
+        aria-valuemax={MAX_DRAWER_WIDTH}
+        aria-valuenow={drawerWidth}
+        tabindex="0"
+        onpointerdown={(e) => startResize("drawerWidth", e)}
+        ondblclick={() => resetSplitter("drawerWidth")}
+        onkeydown={(e) => handleSplitterKeydown("drawerWidth", e)}
+      ></div>
     </aside>
   {:else}
     {#if sidebarDockedVisible}
@@ -3882,7 +4045,7 @@
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
       <div
-        class="divider"
+        class={["divider", { active: resizingCol === "sidebar" }]}
         role="separator"
         aria-orientation="vertical"
         aria-label="Resize sidebar"
@@ -3891,6 +4054,7 @@
         aria-valuenow={sidebarWidth}
         tabindex="0"
         onpointerdown={(e) => startResize("sidebar", e)}
+        ondblclick={() => resetSplitter("sidebar")}
         onkeydown={(e) => handleSplitterKeydown("sidebar", e)}
       ></div>
     {/if}
@@ -3901,7 +4065,7 @@
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
       <div
-        class="divider"
+        class={["divider", { active: resizingCol === "list" }]}
         role="separator"
         aria-orientation="vertical"
         aria-label="Resize file list"
@@ -3910,6 +4074,7 @@
         aria-valuenow={listWidth}
         tabindex="0"
         onpointerdown={(e) => startResize("list", e)}
+        ondblclick={() => resetSplitter("list")}
         onkeydown={(e) => handleSplitterKeydown("list", e)}
       ></div>
     {/if}
@@ -5094,6 +5259,11 @@
     user-select: none;
   }
 
+  .workspace.resizing-row {
+    cursor: row-resize;
+    user-select: none;
+  }
+
   .workspace::after,
   .compare-shell::after {
     content: "";
@@ -5125,6 +5295,7 @@
   }
 
   .col-drawer {
+    position: relative;
     width: 290px;
     flex-shrink: 0;
     display: flex;
@@ -5214,13 +5385,11 @@
 
   .drawer-switcher {
     flex-shrink: 0;
-    max-height: 228px;
     overflow-y: auto;
     padding: 8px;
     display: flex;
     flex-direction: column;
     gap: 2px;
-    border-bottom: 1px solid var(--line);
   }
 
   .drawer-add-folder {
@@ -5297,6 +5466,107 @@
     background: color-mix(in srgb, var(--reader) var(--bg-alpha, 80%), transparent);
   }
 
+  .divider-h {
+    height: 1px;
+    flex-shrink: 0;
+    background: var(--line);
+    position: relative;
+    cursor: row-resize;
+    z-index: 5;
+  }
+
+  .divider-h::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: -4px;
+    bottom: -4px;
+  }
+
+  .divider-h::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 28px;
+    height: 3px;
+    border-radius: 2px;
+    transform: translate(-50%, -50%);
+    background: var(--muted);
+    opacity: 0;
+    transition: opacity 150ms ease;
+    pointer-events: none;
+  }
+
+  .divider-h:hover::after,
+  .divider-h:focus-visible::after,
+  .divider-h.active::after {
+    opacity: 1;
+  }
+
+  .divider-h:hover,
+  .divider-h:focus-visible,
+  .divider-h.active {
+    background: var(--accent);
+  }
+
+  .divider-h.active::after {
+    background: var(--accent);
+  }
+
+  .drawer-resize-edge {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: -4px;
+    width: 8px;
+    cursor: col-resize;
+    z-index: 10;
+  }
+
+  .drawer-resize-edge::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 2px;
+    transform: translateX(-50%);
+    background: transparent;
+  }
+
+  .drawer-resize-edge::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 3px;
+    height: 28px;
+    border-radius: 2px;
+    transform: translate(-50%, -50%);
+    background: var(--muted);
+    opacity: 0;
+    transition: opacity 150ms ease;
+    pointer-events: none;
+  }
+
+  .drawer-resize-edge:hover::after,
+  .drawer-resize-edge:focus-visible::after,
+  .drawer-resize-edge.active::after {
+    opacity: 1;
+  }
+
+  .drawer-resize-edge:hover::before,
+  .drawer-resize-edge:focus-visible::before,
+  .drawer-resize-edge.active::before {
+    background: var(--accent);
+  }
+
+  .drawer-resize-edge.active::after {
+    background: var(--accent);
+  }
+
   .divider {
     width: 1px;
     flex-shrink: 0;
@@ -5313,6 +5583,37 @@
     bottom: 0;
     left: -4px;
     right: -4px;
+  }
+
+  .divider::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 3px;
+    height: 28px;
+    border-radius: 2px;
+    transform: translate(-50%, -50%);
+    background: var(--muted);
+    opacity: 0;
+    transition: opacity 150ms ease;
+    pointer-events: none;
+  }
+
+  .divider:hover::after,
+  .divider:focus-visible::after,
+  .divider.active::after {
+    opacity: 1;
+  }
+
+  .divider:hover,
+  .divider:focus-visible,
+  .divider.active {
+    background: var(--accent);
+  }
+
+  .divider.active::after {
+    background: var(--accent);
   }
 
   .top-row {
