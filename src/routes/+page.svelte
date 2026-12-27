@@ -27,6 +27,7 @@
   import ImportFoldersModal from "$lib/ImportFoldersModal.svelte";
   import ImportProgressToast from "$lib/ImportProgressToast.svelte";
   import PaneNavigator from "$lib/PaneNavigator.svelte";
+  import PerfOverlay from "$lib/PerfOverlay.svelte";
   import TaskView from "$lib/TaskView.svelte";
   import TiledStrip, { type TiledHeaderContext } from "$lib/TiledStrip.svelte";
   import Tooltip from "$lib/Tooltip.svelte";
@@ -202,6 +203,7 @@
   // Modals / overlays
   let settingsOpen = $state(false);
   let guideOpen = $state(false);
+  let perfOverlayOpen = $state(false);
   let importDiscovery = $state<DiscoverProjectsResponse | null>(null);
   let importDiscovering = $state(false);
   let importConfirmBusy = $state(false);
@@ -3165,6 +3167,11 @@
         }
         return;
       }
+      if (key.toLowerCase() === "d" && event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        perfOverlayOpen = !perfOverlayOpen;
+        return;
+      }
       if (!event.shiftKey && !event.altKey && key >= "1" && key <= "8") {
         const idx = Number(key) - 1;
         const target = panes[idx];
@@ -4835,6 +4842,7 @@
 {/if}
 
 <Tooltip />
+<PerfOverlay visible={perfOverlayOpen} />
 
 <style>
   :root,
