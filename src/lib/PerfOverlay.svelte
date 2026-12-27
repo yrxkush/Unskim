@@ -3,9 +3,15 @@
 
   interface Props {
     visible: boolean;
+    drawerState?: string;
+    drawerLastEvent?: string;
   }
 
-  let { visible }: Props = $props();
+  let {
+    visible,
+    drawerState = "hidden",
+    drawerLastEvent = "init",
+  }: Props = $props();
 
   let lastMs = $state(0);
   let avgMs = $state(0);
@@ -133,6 +139,10 @@
       <span class={["perf-val", { bad: over20Frames > 0 }]}>
         {over20Frames} / {totalFrames}
       </span>
+      <span class="perf-label">drawer</span>
+      <span class="perf-val">{drawerState}</span>
+      <span class="perf-label">event</span>
+      <span class="perf-val perf-event">{drawerLastEvent}</span>
     </div>
   </aside>
 {/if}
@@ -211,5 +221,12 @@
   .perf-val.bad {
     color: #d13438;
     font-weight: 600;
+  }
+
+  .perf-event {
+    max-width: 130px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>
