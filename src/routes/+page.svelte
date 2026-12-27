@@ -47,17 +47,15 @@
     type CombinedDrawerState,
   } from "$lib/combinedAutoHide";
   import { formatDisplayFileName } from "$lib/fileLabels";
+  import { extractPlainLines, paneFolderLabel } from "$lib/previewText";
   import {
-    extractFirstEightLines,
-    extractPlainLines,
-    paneFolderLabel,
-  } from "$lib/previewText";
-  import { prefersReducedMotion } from "$lib/spring";
-  import {
-    SPRING_KEYFRAME_DURATION_MS,
-    buildRectFlightKeyframes,
-    type SpringKeyframeRect,
-  } from "$lib/springKeyframes";
+    SPRING_SHEET,
+    isSpringSettled,
+    prefersReducedMotion,
+    scheduleSpringTask,
+    stepSpring,
+    type Spring,
+  } from "$lib/spring";
   import {
     isNativeMenuOpen,
     showFileListMenu,
@@ -166,7 +164,6 @@
   let taskViewOpen = $state(false);
   let taskViewMounted = $state(false);
   let taskViewMorphing = $state(false);
-  let taskViewHideUnderProxies = $state(false);
   let panesSameWidth = $state(false);
   let tiledStripRef = $state<{
     focusItem: (id: string) => void;
@@ -186,30 +183,25 @@
   } | null>(null);
   let navWrapEl = $state<HTMLDivElement | null>(null);
 
-  interface TaskProxyCard {
+  interface TaskMorphPair {
     paneId: string;
-    title: string;
-    lines: string[];
-    maxW: number;
-    maxH: number;
-    from: SpringKeyframeRect;
-    to: SpringKeyframeRect;
-    delayMs: number;
+    cardEl: HTMLElement | null;
+    tileEl: HTMLElement | null;
+    matched: boolean;
+    dx: number;
+    dy: number;
+    targetScale: number;
+    clipBottom: number;
   }
 
-  let taskProxyCards = $state<TaskProxyCard[]>([]);
-  const taskProxyEls = new Map<string, HTMLElement>();
-  let activeTaskAnims: Animation[] = [];
-  let taskAnimGeneration = 0;
-
-  function attachTaskProxyEl(paneId: string) {
-    return (node: HTMLElement) => {
-      taskProxyEls.set(paneId, node);
-      return () => {
-        if (taskProxyEls.get(paneId) === node) taskProxyEls.delete(paneId);
-      };
-    };
+  interface ActiveTaskMorph {
+    spring: Spring;
+    target: number;
+    pairs: TaskMorphPair[];
   }
+
+  let taskMorph: ActiveTaskMorph | null = null;
+  let stopTaskMorphLoop: (() => void) | null = null;
   let paneCounter = 0;
   let docRenderKey = $state(0);
   let stripHostEl = $state<HTMLDivElement | null>(null);
@@ -1023,97 +1015,174 @@
   }
 
   function cancelTaskMorph(): void {
-    taskAnimGeneration += 1;
-    for (const anim of activeTaskAnims) {
-      try {
-        anim.cancel();
-      } catch {
-        // Ignore already-canceled animations.
-      }
+    if (stopTaskMorphLoop) {
+      stopTaskMorphLoop();
+      stopTaskMorphLoop = null;
     }
-    activeTaskAnims = [];
-    taskProxyCards = [];
-    taskViewMorphing = false;
-    taskViewHideUnderProxies = false;
+    taskMorph = null;
     tiledStripRef?.clearAllFlightStyles();
     taskViewRef?.clearAllFlightStyles();
-  }
-
-  function toKeyframeRect(r: DOMRect): SpringKeyframeRect {
-    return { left: r.left, top: r.top, width: r.width, height: r.height };
-  }
-
-  function fallbackEdgeRect(
-    stageRect: DOMRect | null,
-    side: "left" | "right",
-    idx: number,
-  ): SpringKeyframeRect {
-    if (!stageRect) {
-      return { left: side === "left" ? -380 : 1280, top: 60, width: 340, height: 500 };
+    if (navWrapEl) {
+      navWrapEl.style.opacity = "";
+      navWrapEl.style.pointerEvents = "";
     }
-    const left =
-      side === "right"
-        ? stageRect.right + 16 + idx * 12
-        : stageRect.left - 356 - idx * 12;
-    return {
-      left,
-      top: stageRect.top + 8,
-      width: 340,
-      height: Math.max(120, stageRect.height - 16),
-    };
+    taskViewMorphing = false;
   }
 
-  function runTaskProxyFlight(
-    opening: boolean,
-    cards: TaskProxyCard[],
-    onDone: () => void,
-  ): void {
-    const gen = ++taskAnimGeneration;
-    flushSync(() => {
-      taskProxyCards = cards;
+  function applyTaskMorphFrame(morph: ActiveTaskMorph): void {
+    const p = Math.max(0, Math.min(1, morph.spring.x));
+    const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+    // Tight symmetric cross-fade so real panes land on their tiles before tiles appear (zero double-text).
+    const matchedCardOpacity = clamp01((0.92 - p) / 0.22);
+    const matchedTileOpacity = clamp01((p - 0.68) / 0.22);
+    const unmatchedCardOpacity = clamp01(1 - p * 2.6);
+    const unmatchedTileOpacity = clamp01((p - 0.38) / 0.48);
+
+    for (const pair of morph.pairs) {
+      if (pair.matched && pair.cardEl && pair.tileEl) {
+        const s = 1 + (pair.targetScale - 1) * p;
+        const tx = pair.dx * p;
+        const ty = pair.dy * p;
+        const clipB = pair.clipBottom * p;
+        const localRadius = 8 / Math.max(0.15, s);
+
+        pair.cardEl.style.transformOrigin = "top left";
+        pair.cardEl.style.willChange = "transform, opacity";
+        pair.cardEl.style.zIndex = "35";
+        pair.cardEl.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${s.toFixed(4)})`;
+        pair.cardEl.style.clipPath =
+          clipB > 0.5
+            ? `inset(0 0 ${clipB.toFixed(2)}px 0 round ${localRadius.toFixed(1)}px)`
+            : "";
+        pair.cardEl.style.opacity = matchedCardOpacity.toFixed(3);
+
+        pair.tileEl.style.willChange = "opacity";
+        pair.tileEl.style.transform = "";
+        pair.tileEl.style.opacity = matchedTileOpacity.toFixed(3);
+      } else {
+        if (pair.cardEl) {
+          pair.cardEl.style.opacity = unmatchedCardOpacity.toFixed(3);
+        }
+        if (pair.tileEl) {
+          pair.tileEl.style.willChange = "transform, opacity";
+          pair.tileEl.style.transform = `translate3d(0, ${((1 - p) * 14).toFixed(2)}px, 0)`;
+          pair.tileEl.style.opacity = unmatchedTileOpacity.toFixed(3);
+        }
+      }
+    }
+
+    if (navWrapEl) {
+      navWrapEl.style.opacity = clamp01(1 - p * 1.4).toFixed(3);
+      navWrapEl.style.pointerEvents = p > 0.15 ? "none" : "";
+    }
+  }
+
+  function startTaskMorphLoop(): void {
+    if (stopTaskMorphLoop) return;
+    stopTaskMorphLoop = scheduleSpringTask((dt) => {
+      const morph = taskMorph;
+      if (!morph) {
+        stopTaskMorphLoop = null;
+        return false;
+      }
+
+      stepSpring(
+        morph.spring,
+        morph.target,
+        SPRING_SHEET.response,
+        SPRING_SHEET.bounce,
+        dt,
+      );
+
+      if (isSpringSettled(morph.spring, morph.target, 0.002, 0.01)) {
+        const landedTarget = morph.target;
+        stopTaskMorphLoop = null;
+        taskMorph = null;
+        tiledStripRef?.clearAllFlightStyles();
+        taskViewRef?.clearAllFlightStyles();
+        if (navWrapEl) {
+          navWrapEl.style.opacity = "";
+          navWrapEl.style.pointerEvents = "";
+        }
+        taskViewMorphing = false;
+        if (landedTarget === 0) {
+          taskViewMounted = false;
+        }
+        return false;
+      }
+
+      applyTaskMorphFrame(morph);
+      return true;
     });
+  }
 
-    const anims: Animation[] = [];
-    for (const card of cards) {
-      const el = taskProxyEls.get(card.paneId);
-      if (!el || typeof el.animate !== "function") continue;
-      const keyframes = buildRectFlightKeyframes(card.from, card.to, {
-        durationMs: SPRING_KEYFRAME_DURATION_MS,
-        response: 0.34,
-        bounce: 0.12,
-        radiusPx: 8,
-      });
-      const anim = el.animate(keyframes, {
-        duration: SPRING_KEYFRAME_DURATION_MS,
-        delay: card.delayMs,
-        fill: "both",
-      });
-      anims.push(anim);
+  function buildTaskMorphPairs(): TaskMorphPair[] {
+    const stageRect = tiledStripRef?.getStageRect() ?? null;
+    const minSet = new Set(minimizedPaneIds);
+    const pairs: TaskMorphPair[] = [];
+
+    for (const pane of panes) {
+      const cardEl = tiledStripRef?.getCardEl(pane.paneId) ?? null;
+      const tileEl = taskViewRef?.getTileEl(pane.paneId) ?? null;
+      const cardRect = cardEl?.getBoundingClientRect() ?? null;
+      const tileRect = tileEl?.getBoundingClientRect() ?? null;
+      const isMinimized = minSet.has(pane.paneId);
+      const isOnscreen =
+        cardRect !== null &&
+        cardRect.width > 80 &&
+        cardRect.height > 80 &&
+        (stageRect === null ||
+          (cardRect.right > stageRect.left + 8 &&
+            cardRect.left < stageRect.right - 8));
+
+      const matched =
+        !isMinimized &&
+        isOnscreen &&
+        cardEl !== null &&
+        tileEl !== null &&
+        cardRect !== null &&
+        tileRect !== null &&
+        tileRect.width > 0 &&
+        tileRect.height > 0;
+
+      if (matched) {
+        const targetScale = Math.min(1, tileRect.width / cardRect.width);
+        const scaledH = cardRect.height * targetScale;
+        const clipBottom =
+          scaledH > tileRect.height
+            ? (scaledH - tileRect.height) / targetScale
+            : 0;
+        pairs.push({
+          paneId: pane.paneId,
+          cardEl,
+          tileEl,
+          matched: true,
+          dx: tileRect.left - cardRect.left,
+          dy: tileRect.top - cardRect.top,
+          targetScale,
+          clipBottom,
+        });
+      } else {
+        pairs.push({
+          paneId: pane.paneId,
+          cardEl,
+          tileEl,
+          matched: false,
+          dx: 0,
+          dy: 0,
+          targetScale: 1,
+          clipBottom: 0,
+        });
+      }
     }
-    activeTaskAnims = anims;
 
-    if (anims.length === 0) {
-      if (gen === taskAnimGeneration) onDone();
-      return;
-    }
-
-    void Promise.all(
-      anims.map((anim) => anim.finished.catch(() => undefined)),
-    ).then(() => {
-      if (gen !== taskAnimGeneration) return;
-      // Atomic single-frame handoff: show destination and remove all proxies together.
-      flushSync(() => {
-        onDone();
-        activeTaskAnims = [];
-        taskProxyCards = [];
-      });
-      void opening;
-    });
+    return pairs;
   }
 
   function setTaskViewOpen(next: boolean, focusPaneId?: string): void {
     if (next && panes.length < 3) return;
-    if (next === taskViewOpen && !focusPaneId && !taskViewMorphing) return;
+    if (next === taskViewOpen && !focusPaneId) return;
 
     if (focusPaneId && panes.some((p) => p.paneId === focusPaneId)) {
       if (minimizedPaneIds.includes(focusPaneId)) {
@@ -1126,18 +1195,6 @@
       schedulePersistOpenPanes();
     }
 
-    // Read any live proxy rectangles if toggled mid-flight so motion continues cleanly.
-    const liveProxyRects = new Map<string, SpringKeyframeRect>();
-    if (taskProxyCards.length > 0) {
-      for (const card of taskProxyCards) {
-        const el = taskProxyEls.get(card.paneId);
-        if (el) {
-          const r = el.getBoundingClientRect();
-          liveProxyRects.set(card.paneId, toKeyframeRect(r));
-        }
-      }
-    }
-
     if (prefersReducedMotion()) {
       cancelTaskMorph();
       taskViewOpen = next;
@@ -1148,109 +1205,48 @@
       return;
     }
 
-    const stageRect = tiledStripRef?.getStageRect() ?? null;
+    // Clicking mid-flight reverses the exact live spring & velocity with zero jump.
+    if (taskMorph && taskViewMounted) {
+      taskViewOpen = next;
+      taskMorph.target = next ? 1 : 0;
+      taskViewRef?.setFlightInteractive(next);
+      startTaskMorphLoop();
+      return;
+    }
 
     if (next) {
-      // Read all pane rectangles ONCE before switching layout.
-      const paneRects = new Map<string, SpringKeyframeRect>();
-      panes.forEach((p, idx) => {
-        const live = liveProxyRects.get(p.paneId);
-        if (live) {
-          paneRects.set(p.paneId, live);
-          return;
-        }
-        const r = tiledStripRef?.getCardRect(p.paneId);
-        if (r && r.width > 0 && r.height > 0) {
-          paneRects.set(p.paneId, toKeyframeRect(r));
-        } else {
-          paneRects.set(p.paneId, fallbackEdgeRect(stageRect, "right", idx));
-        }
-      });
-
-      cancelTaskMorph();
       flushSync(() => {
         taskViewOpen = true;
         taskViewMounted = true;
         taskViewMorphing = true;
-        taskViewHideUnderProxies = true;
       });
-      const tileRects = taskViewRef?.getTileRects() ?? new Map<string, DOMRect>();
-      const cards: TaskProxyCard[] = [];
-      panes.forEach((p, idx) => {
-        const tileRaw = tileRects.get(p.paneId);
-        const from = paneRects.get(p.paneId);
-        if (!tileRaw || !from) return;
-        const to = toKeyframeRect(tileRaw);
-        cards.push({
-          paneId: p.paneId,
-          title: formatDisplayFileName(p.fileName, p.relPath, p.projectName),
-          lines: extractFirstEightLines(p),
-          maxW: Math.max(1, from.width, to.width),
-          maxH: Math.max(1, from.height, to.height),
-          from,
-          to,
-          delayMs: liveProxyRects.size > 0 ? 0 : idx * 20,
-        });
-      });
-
-      runTaskProxyFlight(true, cards, () => {
-        taskViewHideUnderProxies = false;
-        taskViewMorphing = false;
-      });
+      tiledStripRef?.clearAllFlightStyles();
+      taskViewRef?.clearAllFlightStyles();
+      const pairs = buildTaskMorphPairs();
+      tiledStripRef?.setFlightMode(true);
+      taskViewRef?.setFlightInteractive(true);
+      taskMorph = { spring: { x: 0, v: 0 }, target: 1, pairs };
+      applyTaskMorphFrame(taskMorph);
+      startTaskMorphLoop();
       return;
     }
 
-    // Closing: read all tile rectangles ONCE, reveal real strip underneath, fly proxies back.
-    const tileRects = taskViewRef?.getTileRects() ?? new Map<string, DOMRect>();
-    const fromRects = new Map<string, SpringKeyframeRect>();
-    panes.forEach((p, idx) => {
-      const live = liveProxyRects.get(p.paneId);
-      const tileRaw = tileRects.get(p.paneId);
-      if (live) {
-        fromRects.set(p.paneId, live);
-      } else if (tileRaw && tileRaw.width > 0 && tileRaw.height > 0) {
-        fromRects.set(p.paneId, toKeyframeRect(tileRaw));
-      } else {
-        fromRects.set(p.paneId, fallbackEdgeRect(stageRect, "right", idx));
-      }
-    });
-
-    cancelTaskMorph();
+    // Closing Task View: keep TaskView mounted & inert until real panes finish zooming back.
     flushSync(() => {
       taskViewOpen = false;
       taskViewMorphing = true;
-      taskViewHideUnderProxies = true;
     });
     if (focusPaneId) {
       tiledStripRef?.focusItemInstant(focusPaneId);
     }
-
-    const cards: TaskProxyCard[] = [];
-    panes.forEach((p, idx) => {
-      const from = fromRects.get(p.paneId);
-      if (!from) return;
-      const r = tiledStripRef?.getCardRect(p.paneId);
-      const to =
-        r && r.width > 0 && r.height > 0
-          ? toKeyframeRect(r)
-          : fallbackEdgeRect(stageRect, "right", idx);
-      cards.push({
-        paneId: p.paneId,
-        title: formatDisplayFileName(p.fileName, p.relPath, p.projectName),
-        lines: extractFirstEightLines(p),
-        maxW: Math.max(1, from.width, to.width),
-        maxH: Math.max(1, from.height, to.height),
-        from,
-        to,
-        delayMs: liveProxyRects.size > 0 ? 0 : idx * 20,
-      });
-    });
-
-    runTaskProxyFlight(false, cards, () => {
-      taskViewMounted = false;
-      taskViewHideUnderProxies = false;
-      taskViewMorphing = false;
-    });
+    tiledStripRef?.clearAllFlightStyles();
+    taskViewRef?.clearAllFlightStyles();
+    const pairs = buildTaskMorphPairs();
+    tiledStripRef?.setFlightMode(true);
+    taskViewRef?.setFlightInteractive(false);
+    taskMorph = { spring: { x: 1, v: 0 }, target: 0, pairs };
+    applyTaskMorphFrame(taskMorph);
+    startTaskMorphLoop();
   }
 
   function jumpToPane(paneId: string): void {
@@ -4793,15 +4789,7 @@
     </div>
 
     {#if taskViewMounted && panes.length >= 3}
-      <div
-        class={[
-          "task-view-wrap",
-          {
-            morphing: taskViewMorphing,
-            "hidden-under-proxies": taskViewHideUnderProxies,
-          },
-        ]}
-      >
+      <div class={["task-view-wrap", { morphing: taskViewMorphing }]}>
         <TaskView
           bind:this={taskViewRef}
           {panes}
@@ -5733,26 +5721,6 @@
 {/if}
 
 <Tooltip />
-{#if taskProxyCards.length > 0}
-  <div class="task-proxy-layer" aria-hidden="true">
-    {#each taskProxyCards as card (card.paneId)}
-      <div
-        class="task-proxy-card"
-        style:width={`${card.maxW}px`}
-        style:height={`${card.maxH}px`}
-        {@attach attachTaskProxyEl(card.paneId)}
-      >
-        <div class="task-proxy-card-header">{card.title}</div>
-        <div class="task-proxy-card-body">
-          {#each card.lines as line}
-            <p class="task-proxy-card-line">{line}</p>
-          {/each}
-        </div>
-      </div>
-    {/each}
-  </div>
-{/if}
-
 <PerfOverlay
   visible={perfOverlayOpen}
   {drawerState}
@@ -6641,70 +6609,6 @@
     right: 0;
     bottom: 0;
     pointer-events: none;
-  }
-
-  .task-view-wrap.hidden-under-proxies {
-    visibility: hidden;
-  }
-
-  .task-proxy-layer {
-    position: fixed;
-    inset: 0;
-    z-index: 60;
-    pointer-events: none;
-    overflow: hidden;
-    contain: layout style;
-  }
-
-  .task-proxy-card {
-    position: fixed;
-    top: 0;
-    left: 0;
-    border-radius: 8px;
-    border: 1px solid var(--line);
-    background: var(--reader);
-    color: var(--text);
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
-    transform-origin: top left;
-    will-change: transform, clip-path;
-  }
-
-  .task-proxy-card-header {
-    height: 40px;
-    padding: 0 12px;
-    border-bottom: 1px solid var(--line);
-    display: flex;
-    align-items: center;
-    font-size: 13px;
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    flex-shrink: 0;
-  }
-
-  .task-proxy-card-body {
-    flex: 1;
-    min-height: 0;
-    padding: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    overflow: hidden;
-  }
-
-  .task-proxy-card-line {
-    margin: 0;
-    font-family: var(--ui-font);
-    font-size: 12px;
-    line-height: 1.45;
-    color: var(--muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
 
   .pane-nav-wrap {

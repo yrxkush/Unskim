@@ -43,7 +43,7 @@ export function extractPlainLines(
   pane: DocumentPaneState,
   maxLines = 5,
 ): string[] {
-  const preview = extractPlainPreview(pane, 640);
+  const preview = extractPlainPreview(pane, 420);
   if (!preview || preview === "Empty document" || preview === "Loading…") {
     return preview ? [preview] : [];
   }
@@ -63,34 +63,6 @@ export function extractPlainLines(
   }
   if (line && lines.length < maxLines) lines.push(line);
   return lines;
-}
-
-/** Extracts up to 8 plain-text lines (preserving original line breaks where present). */
-export function extractFirstEightLines(pane: DocumentPaneState): string[] {
-  let raw = "";
-  if (pane.editMode && pane.editorCurrentText) {
-    raw = pane.editorCurrentText;
-  } else if (pane.editorSource?.content && pane.editorDirty) {
-    raw = pane.editorSource.content;
-  } else if (pane.document?.mode === "plainText") {
-    raw = pane.document.plainText;
-  } else if (pane.document?.html) {
-    raw = decodeEntities(
-      pane.document.html
-        .slice(0, 6144)
-        .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, "")
-        .replace(/<\/(h[1-6]|p|li|tr|div|blockquote|pre)>/gi, "\n")
-        .replace(/<br\s*\/?>/gi, "\n")
-        .replace(/<[^>]+>/g, ""),
-    );
-  }
-  const lines = raw
-    .split(/\r?\n/)
-    .map((line) => line.replace(/\s+/g, " ").trim())
-    .filter((line) => line.length > 0)
-    .slice(0, 8);
-  if (lines.length > 0) return lines;
-  return [pane.loading ? "Loading…" : "Empty document"];
 }
 
 export function paneFolderLabel(pane: DocumentPaneState): string {
