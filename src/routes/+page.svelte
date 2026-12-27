@@ -173,6 +173,7 @@
     getStageRect: () => DOMRect | null;
     setFlightMode: (active: boolean) => void;
     clearAllFlightStyles: () => void;
+    reloadWidthPrefs: () => void;
   } | null>(null);
   let taskViewRef = $state<{
     getTileRects: () => Map<string, DOMRect>;
@@ -1871,6 +1872,119 @@
     }
   }
 
+  let closeAllModalOpen = $state(false);
+  let closeAllBusy = $state(false);
+  let closeAllUndo = $state<{
+    panes: DocumentPaneState[];
+    focusedPaneId: string | null;
+    minimizedPaneIds: string[];
+    maximizedPaneId: string | null;
+    widthsRaw: string | null;
+    sameWidth: boolean;
+    count: number;
+  } | null>(null);
+  let closeAllUndoTimer: ReturnType<typeof setTimeout> | null = null;
+  let dirtyPanesForCloseAll = $derived(panes.filter((p) => p.editorDirty));
+
+  function executeCloseAll(): void {
+    if (panes.length === 0) return;
+    cancelTaskMorph();
+    if (closeAllUndoTimer !== null) {
+      clearTimeout(closeAllUndoTimer);
+      closeAllUndoTimer = null;
+    }
+    let widthsRaw: string | null = null;
+    try {
+      widthsRaw = localStorage.getItem("document-pane-widths-v1");
+    } catch {
+      widthsRaw = null;
+    }
+    const snapshot = {
+      panes: [...panes],
+      focusedPaneId,
+      minimizedPaneIds: [...minimizedPaneIds],
+      maximizedPaneId,
+      widthsRaw,
+      sameWidth: panesSameWidth,
+      count: panes.length,
+    };
+    for (const p of panes) {
+      const timer = panePreviewTimers.get(p.paneId);
+      if (timer) {
+        clearTimeout(timer);
+        panePreviewTimers.delete(p.paneId);
+      }
+    }
+    panes = [];
+    focusedPaneId = null;
+    minimizedPaneIds = [];
+    maximizedPaneId = null;
+    taskViewOpen = false;
+    taskViewMounted = false;
+    closeAllModalOpen = false;
+    closeAllUndo = snapshot;
+    closeAllUndoTimer = setTimeout(() => {
+      closeAllUndoTimer = null;
+      closeAllUndo = null;
+    }, 10_000);
+    void flushPersistOpenPanes();
+  }
+
+  function requestCloseAllPanes(): void {
+    if (panes.length === 0) return;
+    if (panes.some((p) => p.editorDirty)) {
+      closeAllModalOpen = true;
+      return;
+    }
+    executeCloseAll();
+  }
+
+  async function saveAllAndClosePanes(): Promise<void> {
+    if (closeAllBusy) return;
+    closeAllBusy = true;
+    try {
+      const dirty = panes.filter((p) => p.editorDirty);
+      for (const p of dirty) {
+        if (!p.editorSource || p.indexedFileId === null) continue;
+        await handlePaneSave(p.paneId, p.editorCurrentText, p.editorSource.hash);
+      }
+      if (!panes.some((p) => p.editorDirty)) {
+        executeCloseAll();
+      } else {
+        closeAllModalOpen = false;
+        paneNotice = "Some files still have unsaved changes or conflicts.";
+      }
+    } finally {
+      closeAllBusy = false;
+    }
+  }
+
+  function undoCloseAll(): void {
+    const snap = closeAllUndo;
+    if (!snap) return;
+    if (closeAllUndoTimer !== null) {
+      clearTimeout(closeAllUndoTimer);
+      closeAllUndoTimer = null;
+    }
+    closeAllUndo = null;
+    if (snap.widthsRaw !== null) {
+      try {
+        localStorage.setItem("document-pane-widths-v1", snap.widthsRaw);
+      } catch {
+        // Ignore quota errors.
+      }
+    }
+    panesSameWidth = snap.sameWidth;
+    panes = snap.panes;
+    focusedPaneId = snap.focusedPaneId;
+    minimizedPaneIds = snap.minimizedPaneIds;
+    maximizedPaneId = snap.maximizedPaneId;
+    void tick().then(() => {
+      tiledStripRef?.reloadWidthPrefs();
+    });
+    void flushPersistOpenPanes();
+  }
+
   function requestCloseOtherPanes(keepPaneId: string): void {
     const others = panes.filter((p) => p.paneId !== keepPaneId);
     if (others.length === 0) return;
@@ -3235,6 +3349,7 @@
       onTogglePaneNavigator: (next) => setShowPaneNavigator(next),
       onClosePane: () => requestClosePane(paneId),
       onCloseOthers: () => requestCloseOtherPanes(paneId),
+      onCloseAll: () => requestCloseAllPanes(),
     });
   }
 
@@ -3620,6 +3735,11 @@
       if (key.toLowerCase() === "w" && !event.shiftKey && !event.altKey) {
         event.preventDefault();
         requestCloseFocusedPane();
+        return;
+      }
+      if (key.toLowerCase() === "w" && !event.shiftKey && event.altKey) {
+        event.preventDefault();
+        requestCloseAllPanes();
         return;
       }
       if (key === "Enter" && !event.shiftKey && !event.altKey) {
@@ -4476,6 +4596,13 @@
           <span class="pane-count-label" data-tauri-drag-region>
             {panes.length} open
           </span>
+          <button
+            type="button"
+            class="toolbar-btn"
+            onclick={requestCloseAllPanes}
+          >
+            Close all
+          </button>
         {:else if focusedPane}
           <span class="reader-filename" data-tauri-drag-region>
             {formatDisplayFileName(
@@ -5416,6 +5543,72 @@
   </div>
 {/if}
 
+{#if closeAllModalOpen}
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget && !closeAllBusy) {
+        closeAllModalOpen = false;
+      }
+    }}
+  >
+    <div
+      class="link-dialog"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="close-all-title"
+    >
+      <h2 id="close-all-title" class="sheet-title">
+        Unsaved changes
+      </h2>
+      <p class="dialog-copy">
+        These files have unsaved text:
+      </p>
+      <ul class="dirty-list">
+        {#each dirtyPanesForCloseAll as p (p.paneId)}
+          <li>{formatDisplayFileName(p.fileName, p.relPath, p.projectName)}</li>
+        {/each}
+      </ul>
+      <div class="dialog-actions">
+        <button
+          type="button"
+          class="btn"
+          disabled={closeAllBusy}
+          onclick={() => (closeAllModalOpen = false)}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="btn btn-danger"
+          disabled={closeAllBusy}
+          onclick={executeCloseAll}
+        >
+          Discard
+        </button>
+        <button
+          type="button"
+          class="btn btn-primary"
+          disabled={closeAllBusy}
+          onclick={() => void saveAllAndClosePanes()}
+        >
+          {closeAllBusy ? "Saving…" : "Save all"}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if closeAllUndo}
+  <div class="undo-toast" role="status" aria-live="polite">
+    <span class="undo-toast-text">Closed {closeAllUndo.count} files.</span>
+    <button type="button" class="toolbar-btn" onclick={undoCloseAll}>
+      Undo
+    </button>
+  </div>
+{/if}
+
 {#if confirmDeleteAllHistory}
   <div
     class="modal-backdrop"
@@ -6125,6 +6318,65 @@
     font-size: 13px;
     line-height: 1;
     color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .toolbar-btn {
+    appearance: none;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .toolbar-btn:hover {
+    background: var(--selected);
+  }
+
+  .toolbar-btn:active {
+    opacity: 0.72;
+  }
+
+  .dirty-list {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 13px;
+    color: var(--text);
+    max-height: 180px;
+    overflow-y: auto;
+  }
+
+  .undo-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 20px;
+    transform: translateX(-50%);
+    z-index: 95;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--list);
+    color: var(--text);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+    font-size: 13px;
+  }
+
+  .undo-toast-text {
     white-space: nowrap;
   }
 

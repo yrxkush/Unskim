@@ -505,6 +505,7 @@ export interface PaneToolbarMenuOptions {
   onTogglePaneNavigator: (next: boolean) => void;
   onClosePane: () => void;
   onCloseOthers: () => void;
+  onCloseAll?: () => void;
 }
 
 export async function showPaneToolbarMenu(
@@ -534,6 +535,15 @@ export async function showPaneToolbarMenu(
       enabled: opts.paneCount > 1,
       action: () => opts.onCloseOthers(),
     }),
+    ...(opts.onCloseAll
+      ? [
+          f.item({
+            text: "Close all",
+            enabled: opts.paneCount >= 2,
+            action: () => opts.onCloseAll?.(),
+          }),
+        ]
+      : []),
   ]);
 }
 

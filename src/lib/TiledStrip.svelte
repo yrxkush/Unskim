@@ -520,6 +520,10 @@
     saveWidthPrefs();
   }
 
+  export function reloadWidthPrefs(): void {
+    loadWidthPrefs(storageKey);
+  }
+
   export function getCardRect(id: Id): DOMRect | null {
     const el = cardEls.get(toKey(id));
     if (!el) return null;
