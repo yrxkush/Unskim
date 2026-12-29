@@ -17,6 +17,7 @@
   const VIRTUAL_THRESHOLD = 200;
   const COMFORTABLE_ROW_HEIGHT = 66;
   const COMPACT_ROW_HEIGHT = 32;
+  const ROW_GAP = 4;
   const OVERSCAN = 8;
   const HOLD_SELECT_DELAY_MS = 220;
   const DRAG_THRESHOLD_PX = 6;
@@ -177,6 +178,7 @@
   let rowHeight = $derived(
     density === "compact" ? COMPACT_ROW_HEIGHT : COMFORTABLE_ROW_HEIGHT,
   );
+  let rowStride = $derived(rowHeight + ROW_GAP);
   let selectedIdSet = $derived(new Set(selectedIds ?? []));
 
   let viewportEl = $state<HTMLDivElement | null>(null);
@@ -184,18 +186,20 @@
   let viewportHeight = $state(480);
 
   let isVirtualized = $derived(flattened.length > VIRTUAL_THRESHOLD);
-  let totalHeight = $derived(flattened.length * rowHeight);
+  let totalHeight = $derived(
+    flattened.length === 0 ? 0 : flattened.length * rowStride - ROW_GAP,
+  );
 
   let startIndex = $derived(
     isVirtualized
-      ? Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN)
+      ? Math.max(0, Math.floor(scrollTop / rowStride) - OVERSCAN)
       : 0,
   );
   let endIndex = $derived(
     isVirtualized
       ? Math.min(
           flattened.length,
-          Math.ceil((scrollTop + viewportHeight) / rowHeight) + OVERSCAN,
+          Math.ceil((scrollTop + viewportHeight) / rowStride) + OVERSCAN,
         )
       : flattened.length,
   );
@@ -218,7 +222,7 @@
     if (!el || idx < 0 || idx >= items.length || sweepActive) return;
     const flatPos = flattened.findIndex((f) => f.sourceIndex === idx);
     if (flatPos < 0) return;
-    const top = flatPos * rowHeight;
+    const top = flatPos * rowStride;
     const bottom = top + rowHeight;
     if (top < el.scrollTop) {
       el.scrollTop = top;
@@ -413,8 +417,8 @@
       const currContentY = clientY - vpRect.top + vp.scrollTop;
       const y0 = Math.min(g.sweepAnchorContentY, currContentY);
       const y1 = Math.max(g.sweepAnchorContentY, currContentY);
-      const i0 = Math.max(0, Math.floor(y0 / rowHeight));
-      const i1 = Math.min(flattened.length - 1, Math.floor(y1 / rowHeight));
+      const i0 = Math.max(0, Math.floor(y0 / rowStride));
+      const i1 = Math.min(flattened.length - 1, Math.floor(y1 / rowStride));
       for (let i = i0; i <= i1; i++) {
         const fl = flattened[i];
         next.add(fl.item.id);
@@ -578,10 +582,7 @@
     const overReader = isPointOverReader(event.clientX, event.clientY);
     const dragIds = [...g.dragIds];
     const sweepIdsOrdered = orderedIdsFromSet(g.sweepIds);
-    const menuItem = g.lastSweptItem ?? g.startItem;
     const menuIndex = g.lastSweptIndex >= 0 ? g.lastSweptIndex : g.startIndex;
-    const clientX = event.clientX;
-    const clientY = event.clientY;
 
     resetGesture();
 
@@ -601,18 +602,9 @@
 
       if (overReader) {
         onDropOpenFiles?.(sweepIdsOrdered);
-      } else if (menuItem && onRowContextMenu) {
-        // Open the native context menu automatically right after hold-sweep selection completes.
-        setTimeout(() => {
-          const ev = new MouseEvent("contextmenu", {
-            clientX,
-            clientY,
-            bubbles: true,
-            cancelable: true,
-          });
-          onRowContextMenu(menuItem, menuIndex, ev);
-        }, 0);
       }
+      // Keep the selected files highlighted without popping the context menu automatically;
+      // users can either drag them straight into the reader or right-click when ready.
     }
   }
 
@@ -804,7 +796,7 @@
     <div
       class="file-list-window"
       style:transform={isVirtualized
-        ? `translateY(${startIndex * rowHeight}px)`
+        ? `translateY(${startIndex * rowStride}px)`
         : undefined}
     >
       {#each visibleSlice as row (row.item.id)}
@@ -1004,6 +996,7 @@
   .file-list-window {
     display: flex;
     flex-direction: column;
+    gap: 4px;
   }
 
   .file-row {
@@ -1018,6 +1011,7 @@
 
   .file-row.selected {
     background: var(--selected);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--line) 85%, var(--muted) 25%);
   }
 
   .file-row.sweep-selected {
