@@ -865,10 +865,10 @@
                 <button
                   type="button"
                   role="switch"
-                  aria-checked={props.realityCheckSymbols ?? true}
+                  aria-checked={props.realityCheckSymbols ?? false}
                   aria-label="Check code symbols in Reality Check"
-                  class={["switch", { on: props.realityCheckSymbols ?? true }]}
-                  onclick={() => props.onSetRealityCheckSymbols?.(!(props.realityCheckSymbols ?? true))}
+                  class={["switch", { on: props.realityCheckSymbols ?? false }]}
+                  onclick={() => props.onSetRealityCheckSymbols?.(!(props.realityCheckSymbols ?? false))}
                 >
                   <span class="switch-thumb"></span>
                 </button>

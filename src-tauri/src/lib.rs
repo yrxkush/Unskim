@@ -2082,7 +2082,7 @@ async fn check_file_reality(
     include_symbols: Option<bool>,
     force_refresh: Option<bool>,
 ) -> Result<RealityReport, String> {
-    let use_symbols = include_symbols.unwrap_or(true);
+    let use_symbols = include_symbols.unwrap_or(false);
     let refresh = force_refresh.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -2118,9 +2118,9 @@ async fn check_file_reality(
         let content_hash = blake3_hex(&bytes);
         let base_stamp = compute_repo_stamp(&target.project_root);
         let cache_stamp = if use_symbols {
-            format!("{base_stamp}:sym")
+            format!("{base_stamp}:v2:sym")
         } else {
-            format!("{base_stamp}:nosym")
+            format!("{base_stamp}:v2:nosym")
         };
 
         if !refresh

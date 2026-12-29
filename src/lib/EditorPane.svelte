@@ -607,7 +607,22 @@
         {:else if previewDoc.mode === "plainText"}
           <pre class="editor-preview-plain">{previewDoc.plainText}</pre>
         {:else}
-          <div class="editor-preview-doc">{@html previewDoc.html}</div>
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="editor-preview-doc"
+            onclick={(e) => {
+              const target = e.target as HTMLElement | null;
+              if (target?.closest("a, button, input")) return;
+              const block = target?.closest<HTMLElement>("[data-line-start]");
+              const raw = block?.dataset.lineStart;
+              if (!raw) return;
+              const line = Number.parseInt(raw, 10);
+              if (Number.isFinite(line) && line >= 1) {
+                jumpToLine(line);
+              }
+            }}
+          >{@html previewDoc.html}</div>
         {/if}
       </aside>
     {/if}

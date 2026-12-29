@@ -250,8 +250,10 @@
   let latestProv = $derived(
     pane.provenance && pane.provenance.length > 0 ? pane.provenance[0] : null,
   );
-  let realityTotalCount = $derived(
-    pane.realityReport ? pane.realityReport.findings.length : 0,
+  let realityWarningCount = $derived(
+    pane.realityReport
+      ? pane.realityReport.missingPaths + pane.realityReport.unknownScripts
+      : 0,
   );
   let realityVisible = $derived(
     Boolean(pane.showReality) && pane.indexedFileId !== null,
@@ -262,6 +264,8 @@
         return "Outside project";
       case "missingPath":
         return "Missing path";
+      case "ambiguousPath":
+        return "Ambiguous";
       case "lineOutOfRange":
         return "Line out of range";
       case "unknownScript":
@@ -832,7 +836,7 @@
             "reality-pill-btn",
             {
               active: Boolean(pane.showReality),
-              "has-issues": realityTotalCount > 0,
+              "has-issues": realityWarningCount > 0,
             },
           ]}
           aria-label="Reality Check"
@@ -841,9 +845,9 @@
           data-tooltip
           onclick={() => onToggleReality?.(pane.paneId)}
         >
-          {#if realityTotalCount > 0}
+          {#if realityWarningCount > 0}
             <TriangleAlert size={13} strokeWidth={1.9} />
-            <span class="diff-chip-count">{realityTotalCount}</span>
+            <span class="diff-chip-count">{realityWarningCount}</span>
           {:else}
             <ShieldCheck size={14} strokeWidth={1.75} />
           {/if}
@@ -1584,6 +1588,9 @@
             {#if pane.realityReport.missingPaths > 0}
               <span>{pane.realityReport.missingPaths} missing</span>
             {/if}
+            {#if (pane.realityReport.ambiguousPaths ?? 0) > 0}
+              <span>{pane.realityReport.ambiguousPaths} ambiguous</span>
+            {/if}
             {#if pane.realityReport.lineErrors > 0}
               <span>{pane.realityReport.lineErrors} line</span>
             {/if}
@@ -1873,6 +1880,7 @@
     border-left: 3px solid #e67e22;
   }
 
+  .reality-item.sev-ambiguousPath,
   .reality-item.sev-unknownSymbol {
     border-left: 3px solid var(--muted);
   }

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -17,15 +17,23 @@ use crate::render::MAX_RENDER_BYTES;
 
 pub const MAX_FINDINGS: usize = 250;
 pub const MAX_INDEXED_FILES: usize = 15_000;
+pub const MAX_PATH_INDEX_FILES: usize = 30_000;
 pub const MAX_SYMBOL_FILE_BYTES: u64 = 512 * 1024;
 pub const MAX_LINE_COUNT_BYTES: u64 = 4 * 1024 * 1024;
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_LOCKFILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_WORKSPACE_MEMBERS: usize = 64;
 const MAX_SYMLINK_HOPS: usize = 40;
 const LINE_COUNT_CHUNK_BYTES: usize = 16 * 1024;
 
-const MANIFEST_FILES: &[&str] = &["package.json", "Cargo.toml", "Makefile", "makefile"];
+const MANIFEST_FILES: &[&str] = &[
+    "package.json",
+    "Cargo.toml",
+    "Cargo.lock",
+    "Makefile",
+    "makefile",
+];
 
 const BARE_PATH_EXTENSIONS: &[&str] = &[
     "rs", "ts", "js", "svelte", "py", "go", "md", "json", "toml", "yml", "yaml", "sh", "css",
@@ -237,6 +245,7 @@ const IGNORED_SYMBOLS: &[&str] = &[
 #[serde(rename_all = "camelCase")]
 pub enum RealitySeverity {
     MissingPath,
+    AmbiguousPath,
     LineOutOfRange,
     OutOfRoot,
     UnknownScript,
@@ -260,6 +269,8 @@ pub struct RealityReport {
     pub repo_stamp: String,
     pub findings: Vec<RealityFinding>,
     pub missing_paths: usize,
+    #[serde(default)]
+    pub ambiguous_paths: usize,
     pub line_errors: usize,
     pub unknown_scripts: usize,
     pub unknown_symbols: usize,
@@ -463,6 +474,7 @@ pub fn check_document_reality(
             repo_stamp,
             findings: Vec::new(),
             missing_paths: 0,
+            ambiguous_paths: 0,
             line_errors: 0,
             unknown_scripts: 0,
             unknown_symbols: 0,
@@ -481,6 +493,7 @@ pub fn check_document_reality(
             repo_stamp,
             findings: Vec::new(),
             missing_paths: 0,
+            ambiguous_paths: 0,
             line_errors: 0,
             unknown_scripts: 0,
             unknown_symbols: 0,
@@ -511,6 +524,7 @@ pub fn check_document_reality(
         doc_base_rel,
         manifests,
         active_symbols,
+        file_index: None,
         line_count_cache: HashMap::new(),
         seen_findings: HashSet::new(),
         report: RealityReport {
@@ -518,6 +532,7 @@ pub fn check_document_reality(
             repo_stamp,
             findings: Vec::new(),
             missing_paths: 0,
+            ambiguous_paths: 0,
             line_errors: 0,
             unknown_scripts: 0,
             unknown_symbols: 0,
@@ -536,6 +551,7 @@ struct DocumentChecker<'a> {
     doc_base_rel: Vec<OsString>,
     manifests: Manifests,
     active_symbols: Option<&'a SymbolIndex>,
+    file_index: Option<ProjectFileIndex>,
     line_count_cache: HashMap<PathBuf, Option<usize>>,
     seen_findings: HashSet<(RealitySeverity, String)>,
     report: RealityReport,
@@ -563,6 +579,9 @@ impl<'a> DocumentChecker<'a> {
         match severity {
             RealitySeverity::MissingPath | RealitySeverity::OutOfRoot => {
                 self.report.missing_paths += 1;
+            }
+            RealitySeverity::AmbiguousPath => {
+                self.report.ambiguous_paths += 1;
             }
             RealitySeverity::LineOutOfRange => {
                 self.report.line_errors += 1;
@@ -663,12 +682,13 @@ impl<'a> DocumentChecker<'a> {
 
         let line_cite = fragment.and_then(parse_line_fragment);
         let token = trimmed.to_string();
-        let resolved = resolve_contained_path(
+        let exact = resolve_contained_path(
             &self.canonical_root,
             &self.raw_root,
             &self.doc_base_rel,
             Path::new(&decoded_path),
         );
+        let resolved = self.fallback_by_name_or_suffix(exact, &decoded_path);
         self.handle_path_resolution(&token, &resolved, line_cite, line);
     }
 
@@ -690,7 +710,7 @@ impl<'a> DocumentChecker<'a> {
                 &[],
                 Path::new(path_part),
             );
-            let final_resolved = match root_resolved {
+            let exact = match root_resolved {
                 ResolvedPath::Exists { .. } | ResolvedPath::OutOfRoot => root_resolved,
                 ResolvedPath::Missing if !self.doc_base_rel.is_empty() => resolve_contained_path(
                     &self.canonical_root,
@@ -699,13 +719,36 @@ impl<'a> DocumentChecker<'a> {
                     Path::new(path_part),
                 ),
                 ResolvedPath::Missing => ResolvedPath::Missing,
+                ResolvedPath::Ambiguous { .. } => root_resolved,
             };
+            let final_resolved = self.fallback_by_name_or_suffix(exact, path_part);
             self.handle_path_resolution(trimmed, &final_resolved, line_cite, line);
             return;
         }
 
         if let Some(idx) = self.active_symbols {
             self.check_symbol_token(trimmed, idx, line);
+        }
+    }
+
+    fn fallback_by_name_or_suffix(&mut self, exact: ResolvedPath, raw_path: &str) -> ResolvedPath {
+        if !matches!(exact, ResolvedPath::Missing) || !can_match_by_name_or_suffix(raw_path) {
+            return exact;
+        }
+        let idx = self
+            .file_index
+            .get_or_insert_with(|| ProjectFileIndex::build(&self.canonical_root));
+        let (matches, is_dir) = idx.find_matches(raw_path);
+        match matches.len() {
+            0 => ResolvedPath::Missing,
+            1 => ResolvedPath::Exists {
+                path: self.canonical_root.join(&matches[0]),
+                is_file: !is_dir,
+            },
+            _ => ResolvedPath::Ambiguous {
+                matches: matches.iter().map(|p| format_rel_display(p)).collect(),
+                is_dir,
+            },
         }
     }
 
@@ -732,6 +775,29 @@ impl<'a> DocumentChecker<'a> {
                     token.to_string(),
                     doc_line,
                     format!("Referenced path `{token}` does not exist."),
+                    None,
+                );
+            }
+            ResolvedPath::Ambiguous { matches, is_dir } => {
+                // Ambiguous names never have line citations judged.
+                let noun = if *is_dir { "directories" } else { "files" };
+                let shown = if matches.len() <= 5 {
+                    matches.join(", ")
+                } else {
+                    format!(
+                        "{}, and {} more",
+                        matches[..5].join(", "),
+                        matches.len() - 5
+                    )
+                };
+                self.push_finding(
+                    RealitySeverity::AmbiguousPath,
+                    token.to_string(),
+                    doc_line,
+                    format!(
+                        "Ambiguous path `{token}` matches {} {noun}: {shown}.",
+                        matches.len()
+                    ),
                     None,
                 );
             }
@@ -983,11 +1049,14 @@ impl<'a> DocumentChecker<'a> {
     }
 
     fn check_symbol_token(&mut self, raw: &str, idx: &SymbolIndex, line: usize) {
+        if self.manifests.is_ignored_dep(raw) {
+            return;
+        }
         let Some(core) = extract_symbol_candidate(raw) else {
             return;
         };
 
-        if idx.contains(core) {
+        if self.manifests.is_ignored_dep(core) || idx.contains(core) {
             return;
         }
 
@@ -996,7 +1065,9 @@ impl<'a> DocumentChecker<'a> {
             if parts.iter().any(|p| p.is_empty()) {
                 return;
             }
-            if IGNORED_QUALIFIED_PREFIXES.contains(&parts[0]) {
+            if IGNORED_QUALIFIED_PREFIXES.contains(&parts[0])
+                || self.manifests.is_ignored_dep(parts[0])
+            {
                 return;
             }
             let meaningful: Vec<&str> = parts
@@ -1053,6 +1124,25 @@ struct Manifests {
     cargo_bins: HashSet<String>,
     has_makefile: bool,
     make_targets: HashSet<String>,
+    ignored_deps: HashSet<String>,
+}
+
+impl Manifests {
+    fn is_ignored_dep(&self, name: &str) -> bool {
+        self.ignored_deps.contains(name)
+            || (name.contains('-') && self.ignored_deps.contains(&name.replace('-', "_")))
+    }
+}
+
+fn insert_dep_name(set: &mut HashSet<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    set.insert(trimmed.to_string());
+    if trimmed.contains('-') {
+        set.insert(trimmed.replace('-', "_"));
+    }
 }
 
 fn load_manifests(canonical_root: &Path, raw_root: &Path) -> Manifests {
@@ -1068,17 +1158,32 @@ fn load_manifests(canonical_root: &Path, raw_root: &Path) -> Manifests {
                 manifests.package_scripts.insert(key.clone());
             }
         }
+        for dep_section in [
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies",
+        ] {
+            if let Some(Value::Object(deps)) = obj.get(dep_section) {
+                for key in deps.keys() {
+                    insert_dep_name(&mut manifests.ignored_deps, key);
+                }
+            }
+        }
     }
 
     if let Some(content) =
         read_contained_manifest(canonical_root, raw_root, Path::new("Cargo.toml"))
     {
         manifests.has_cargo_toml = true;
-        let (names, members) = parse_cargo_toml(&content);
-        manifests.cargo_bins.extend(names);
+        let parsed = parse_cargo_toml(&content);
+        manifests.cargo_bins.extend(parsed.names);
+        for dep in parsed.deps {
+            insert_dep_name(&mut manifests.ignored_deps, &dep);
+        }
 
         let mut loaded_members = 0usize;
-        for member in members {
+        for member in parsed.members {
             if loaded_members >= MAX_WORKSPACE_MEMBERS {
                 break;
             }
@@ -1090,11 +1195,25 @@ fn load_manifests(canonical_root: &Path, raw_root: &Path) -> Manifests {
                 if let Some(member_content) =
                     read_contained_manifest(canonical_root, raw_root, &member_toml)
                 {
-                    let (member_names, _) = parse_cargo_toml(&member_content);
-                    manifests.cargo_bins.extend(member_names);
+                    let member_parsed = parse_cargo_toml(&member_content);
+                    manifests.cargo_bins.extend(member_parsed.names);
+                    for dep in member_parsed.deps {
+                        insert_dep_name(&mut manifests.ignored_deps, &dep);
+                    }
                     loaded_members += 1;
                 }
             }
+        }
+    }
+
+    if let Some(lock_content) = read_contained_manifest_capped(
+        canonical_root,
+        raw_root,
+        Path::new("Cargo.lock"),
+        MAX_LOCKFILE_BYTES,
+    ) {
+        for dep in parse_cargo_lock_names(&lock_content) {
+            insert_dep_name(&mut manifests.ignored_deps, &dep);
         }
     }
 
@@ -1117,6 +1236,15 @@ fn read_contained_manifest(
     raw_root: &Path,
     rel_path: &Path,
 ) -> Option<String> {
+    read_contained_manifest_capped(canonical_root, raw_root, rel_path, MAX_MANIFEST_BYTES)
+}
+
+fn read_contained_manifest_capped(
+    canonical_root: &Path,
+    raw_root: &Path,
+    rel_path: &Path,
+    max_bytes: u64,
+) -> Option<String> {
     let ResolvedPath::Exists {
         path,
         is_file: true,
@@ -1125,14 +1253,12 @@ fn read_contained_manifest(
         return None;
     };
     let (file, meta) = open_regular_file_nofollow(&path).ok()?;
-    if meta.len() > MAX_MANIFEST_BYTES {
+    if meta.len() > max_bytes {
         return None;
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if (bytes.len() as u64) > MAX_MANIFEST_BYTES {
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if (bytes.len() as u64) > max_bytes {
         return None;
     }
     String::from_utf8(bytes).ok()
@@ -1178,12 +1304,90 @@ enum CargoSection {
     Package,
     Bin,
     Workspace,
+    Deps,
+    DepTable,
     Other,
 }
 
-fn parse_cargo_toml(content: &str) -> (Vec<String>, Vec<String>) {
-    let mut names = Vec::new();
-    let mut members = Vec::new();
+#[derive(Debug, Default)]
+struct ParsedCargoToml {
+    names: Vec<String>,
+    members: Vec<String>,
+    deps: Vec<String>,
+}
+
+fn classify_cargo_section(header: &str) -> (CargoSection, Option<String>) {
+    let inner = match header.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(s) => s.trim(),
+        None => return (CargoSection::Other, None),
+    };
+    if header == "[package]" {
+        return (CargoSection::Package, None);
+    }
+    if header == "[[bin]]" {
+        return (CargoSection::Bin, None);
+    }
+    if header == "[workspace]" {
+        return (CargoSection::Workspace, None);
+    }
+    if matches!(
+        inner,
+        "dependencies" | "dev-dependencies" | "build-dependencies" | "workspace.dependencies"
+    ) {
+        return (CargoSection::Deps, None);
+    }
+    for prefix in [
+        "dependencies.",
+        "dev-dependencies.",
+        "build-dependencies.",
+        "workspace.dependencies.",
+    ] {
+        if let Some(rest) = inner.strip_prefix(prefix) {
+            let name = rest.split('.').next().unwrap_or("").trim();
+            return (
+                CargoSection::DepTable,
+                unquote_toml_key(name).map(str::to_string),
+            );
+        }
+    }
+    if inner.starts_with("target.") {
+        for marker in [".dependencies", ".dev-dependencies", ".build-dependencies"] {
+            if inner.ends_with(marker) {
+                return (CargoSection::Deps, None);
+            }
+            let with_dot = format!("{marker}.");
+            if let Some(pos) = inner.rfind(&with_dot) {
+                let rest = &inner[pos + with_dot.len()..];
+                let name = rest.split('.').next().unwrap_or("").trim();
+                return (
+                    CargoSection::DepTable,
+                    unquote_toml_key(name).map(str::to_string),
+                );
+            }
+        }
+    }
+    (CargoSection::Other, None)
+}
+
+fn unquote_toml_key(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return (!inner.is_empty()).then_some(inner);
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return (!inner.is_empty()).then_some(inner);
+    }
+    Some(trimmed)
+}
+
+fn parse_cargo_toml(content: &str) -> ParsedCargoToml {
+    let mut parsed = ParsedCargoToml::default();
     let mut section = CargoSection::None;
     let mut in_members_array = false;
 
@@ -1194,7 +1398,7 @@ fn parse_cargo_toml(content: &str) -> (Vec<String>, Vec<String>) {
         }
 
         if in_members_array {
-            extract_quoted_strings(line, &mut members);
+            extract_quoted_strings(line, &mut parsed.members);
             if line.contains(']') {
                 in_members_array = false;
             }
@@ -1202,12 +1406,11 @@ fn parse_cargo_toml(content: &str) -> (Vec<String>, Vec<String>) {
         }
 
         if line.starts_with('[') && line.ends_with(']') {
-            section = match line {
-                "[package]" => CargoSection::Package,
-                "[[bin]]" => CargoSection::Bin,
-                "[workspace]" => CargoSection::Workspace,
-                _ => CargoSection::Other,
-            };
+            let (next_section, dep_name) = classify_cargo_section(line);
+            section = next_section;
+            if let Some(name) = dep_name {
+                parsed.deps.push(name);
+            }
             continue;
         }
 
@@ -1217,7 +1420,7 @@ fn parse_cargo_toml(content: &str) -> (Vec<String>, Vec<String>) {
                     && key.trim() == "name"
                     && let Some(name) = parse_toml_string_literal(val.trim())
                 {
-                    names.push(name);
+                    parsed.names.push(name);
                 }
             }
             CargoSection::Workspace => {
@@ -1226,18 +1429,64 @@ fn parse_cargo_toml(content: &str) -> (Vec<String>, Vec<String>) {
                 {
                     let rhs = val.trim();
                     if rhs.starts_with('[') {
-                        extract_quoted_strings(rhs, &mut members);
+                        extract_quoted_strings(rhs, &mut parsed.members);
                         if !rhs.contains(']') {
                             in_members_array = true;
                         }
                     }
                 }
             }
+            CargoSection::Deps => {
+                if let Some((key, val)) = line.split_once('=')
+                    && let Some(dep_key) = unquote_toml_key(key)
+                {
+                    parsed.deps.push(dep_key.to_string());
+                    if let Some(pkg_pos) = val.find("package") {
+                        let after = val[pkg_pos + "package".len()..].trim_start();
+                        if let Some(rhs) = after.strip_prefix('=')
+                            && let Some(real_name) = parse_toml_string_literal(rhs.trim_start())
+                        {
+                            parsed.deps.push(real_name);
+                        }
+                    }
+                }
+            }
+            CargoSection::DepTable => {
+                if let Some((key, val)) = line.split_once('=')
+                    && key.trim() == "package"
+                    && let Some(real_name) = parse_toml_string_literal(val.trim())
+                {
+                    parsed.deps.push(real_name);
+                }
+            }
             CargoSection::None | CargoSection::Other => {}
         }
     }
 
-    (names, members)
+    parsed
+}
+
+fn parse_cargo_lock_names(content: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut in_package = false;
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_package = line == "[[package]]";
+            continue;
+        }
+        if in_package
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim() == "name"
+            && let Some(name) = parse_toml_string_literal(val.trim())
+        {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -1349,7 +1598,171 @@ fn is_makefile_target_name(s: &str) -> bool {
 enum ResolvedPath {
     Exists { path: PathBuf, is_file: bool },
     Missing,
+    Ambiguous { matches: Vec<String>, is_dir: bool },
     OutOfRoot,
+}
+
+#[derive(Debug, Default)]
+struct ProjectFileIndex {
+    files_by_name: HashMap<OsString, Vec<PathBuf>>,
+    rel_files: Vec<PathBuf>,
+    dirs_by_name: HashMap<OsString, Vec<PathBuf>>,
+    rel_dirs: Vec<PathBuf>,
+}
+
+impl ProjectFileIndex {
+    fn build(canonical_root: &Path) -> Self {
+        let mut idx = Self::default();
+        let root_for_filter = canonical_root.to_path_buf();
+        let walker = WalkBuilder::new(canonical_root)
+            .hidden(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(false)
+            .follow_links(false)
+            .filter_entry(move |entry| {
+                if entry.path() == root_for_filter {
+                    return true;
+                }
+                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    return !is_ignored_dir_name(entry.file_name());
+                }
+                true
+            })
+            .build();
+
+        let mut seen = 0usize;
+        for result in walker {
+            let Ok(entry) = result else {
+                continue;
+            };
+            if entry.path() == canonical_root {
+                continue;
+            }
+            let Some(ft) = entry.file_type() else {
+                continue;
+            };
+            // Never index symlinks into the suffix matcher.
+            if ft.is_symlink() {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(canonical_root) else {
+                continue;
+            };
+            if rel.as_os_str().is_empty() || path_has_ignored_dir(canonical_root, entry.path()) {
+                continue;
+            }
+            if seen >= MAX_PATH_INDEX_FILES {
+                break;
+            }
+            let rel_buf = rel.to_path_buf();
+            if ft.is_file() {
+                seen += 1;
+                if let Some(name) = rel_buf.file_name() {
+                    idx.files_by_name
+                        .entry(name.to_os_string())
+                        .or_default()
+                        .push(rel_buf.clone());
+                }
+                idx.rel_files.push(rel_buf);
+            } else if ft.is_dir() {
+                seen += 1;
+                if let Some(name) = rel_buf.file_name() {
+                    idx.dirs_by_name
+                        .entry(name.to_os_string())
+                        .or_default()
+                        .push(rel_buf.clone());
+                }
+                idx.rel_dirs.push(rel_buf);
+            }
+        }
+
+        for list in idx.files_by_name.values_mut() {
+            list.sort();
+        }
+        idx.rel_files.sort();
+        for list in idx.dirs_by_name.values_mut() {
+            list.sort();
+        }
+        idx.rel_dirs.sort();
+        idx
+    }
+
+    fn find_matches(&self, raw_path: &str) -> (Vec<PathBuf>, bool) {
+        let want_dir = raw_path.ends_with('/');
+        let trimmed = raw_path.trim_end_matches('/');
+        let target = Path::new(trimmed);
+        let comps: Vec<&OsStr> = target
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part),
+                _ => None,
+            })
+            .collect();
+        if comps.is_empty() {
+            return (Vec::new(), want_dir);
+        }
+
+        let mut matches: Vec<PathBuf> = if want_dir {
+            if comps.len() == 1 {
+                self.dirs_by_name.get(comps[0]).cloned().unwrap_or_default()
+            } else {
+                self.rel_dirs
+                    .iter()
+                    .filter(|d| d.ends_with(target))
+                    .cloned()
+                    .collect()
+            }
+        } else if comps.len() == 1 {
+            self.files_by_name
+                .get(comps[0])
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            self.rel_files
+                .iter()
+                .filter(|f| f.ends_with(target))
+                .cloned()
+                .collect()
+        };
+        matches.sort();
+        (matches, want_dir)
+    }
+}
+
+fn can_match_by_name_or_suffix(raw_path: &str) -> bool {
+    if raw_path.is_empty()
+        || raw_path.starts_with('/')
+        || raw_path.starts_with("./")
+        || raw_path.starts_with("../")
+    {
+        return false;
+    }
+    let trimmed = raw_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut saw_normal = false;
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(_) => saw_normal = true,
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => return false,
+        }
+    }
+    saw_normal
+}
+
+fn format_rel_display(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(p) => p.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn resolve_doc_parent_rel(
@@ -2427,6 +2840,138 @@ Invalid: `make deplo`, `cargo run --bin=solo-ap`.
         assert_eq!(
             tokens.get("cargo run --bin solo-ap"),
             Some(&Some("solo-app"))
+        );
+    }
+
+    #[test]
+    fn matches_bare_names_partial_paths_ambiguity_and_skips_line_checks_on_ambiguous() {
+        let dir = TempDir::new().unwrap();
+        write_file(
+            dir.path(),
+            "crates/core/src/lib.rs",
+            "pub fn core_fn() {}\n",
+        );
+        write_file(dir.path(), "src-tauri/src/lib.rs", "pub fn app_fn() {}\n");
+        write_file(dir.path(), "src/routes/+page.svelte", "<main>hi</main>\n");
+
+        let md = "\
+Unique bare: `+page.svelte`
+Unique partial: `routes/+page.svelte`
+Ambiguous bare: `lib.rs`
+Ambiguous with line: `lib.rs:9999` and `lib.rs#L500`
+Ambiguous partial: `src/lib.rs`
+Non-boundary partial must miss: `ore/src/lib.rs`
+Truly missing: `src/does/not/exist.rs`
+";
+        let report = check_document_reality(dir.path(), "README.md", md, "amb-hash", None);
+
+        let missing: HashSet<&str> = report
+            .findings
+            .iter()
+            .filter(|f| f.severity == RealitySeverity::MissingPath)
+            .map(|f| f.token.as_str())
+            .collect();
+        let ambiguous: Vec<&RealityFinding> = report
+            .findings
+            .iter()
+            .filter(|f| f.severity == RealitySeverity::AmbiguousPath)
+            .collect();
+
+        // Unique bare & partial matches produce zero findings.
+        assert!(!missing.contains("+page.svelte"));
+        assert!(!missing.contains("routes/+page.svelte"));
+        assert!(!ambiguous.iter().any(|f| f.token == "+page.svelte"));
+
+        // Ambiguous names say "ambiguous", not "missing", and never judge line numbers.
+        assert_eq!(report.line_errors, 0);
+        assert_eq!(report.ambiguous_paths, 4);
+        for tok in ["lib.rs", "lib.rs:9999", "lib.rs#L500", "src/lib.rs"] {
+            assert!(!missing.contains(tok), "{tok} must not be missing");
+            let finding = ambiguous
+                .iter()
+                .find(|f| f.token == tok)
+                .unwrap_or_else(|| panic!("expected ambiguous finding for {tok}"));
+            assert!(
+                finding.message.to_ascii_lowercase().contains("ambiguous"),
+                "expected ambiguous wording: {}",
+                finding.message
+            );
+            assert!(finding.message.contains("crates/core/src/lib.rs"));
+            assert!(finding.message.contains("src-tauri/src/lib.rs"));
+        }
+
+        // Component boundary mismatch and truly missing path stay MissingPath.
+        assert_eq!(report.missing_paths, 2);
+        assert!(missing.contains("ore/src/lib.rs"));
+        assert!(missing.contains("src/does/not/exist.rs"));
+    }
+
+    #[test]
+    fn symbol_check_ignores_cargo_and_package_dependency_names() {
+        let dir = TempDir::new().unwrap();
+        write_file(
+            dir.path(),
+            "Cargo.toml",
+            r#"
+[package]
+name = "sample-app"
+version = "0.1.0"
+
+[dependencies]
+tauri-plugin-opener = "2"
+aliased_dep = { package = "actual-crate", version = "1" }
+
+[dev-dependencies]
+temp_helper = "1"
+
+[target.'cfg(unix)'.dependencies.unix_only_dep]
+version = "1"
+"#,
+        );
+        write_file(
+            dir.path(),
+            "Cargo.lock",
+            r#"
+[[package]]
+name = "miniz_oxide"
+version = "0.8.0"
+
+[[package]]
+name = "some-locked-crate"
+version = "1.0.0"
+"#,
+        );
+        write_file(
+            dir.path(),
+            "package.json",
+            r#"{
+  "dependencies": {
+    "@codemirror/state": "^6.0.0",
+    "highlight_pkg": "^1.0.0"
+  },
+  "devDependencies": {
+    "svelte-check": "^4.0.0"
+  }
+}"#,
+        );
+        write_file(dir.path(), "src/app.rs", "pub fn real_fn() {}\n");
+
+        let idx = SymbolIndex::build(dir.path());
+        let md = "\
+Deps: `tauri_plugin_opener`, `tauri-plugin-opener`, `tauri_plugin_opener::open_url`, `aliased_dep`, `actual_crate`, `temp_helper`, `unix_only_dep`, `miniz_oxide`, `some_locked_crate`, `some_locked_crate::Thing`, `@codemirror/state`, `highlight_pkg`, `svelte_check`.
+Real unknown: `ghost_helper()`.
+";
+        // Off (None): zero symbol findings.
+        let report_off = check_document_reality(dir.path(), "README.md", md, "dep-off", None);
+        assert_eq!(report_off.unknown_symbols, 0);
+
+        // On: dependency names ignored, real unknown still flagged.
+        let report_on = check_document_reality(dir.path(), "README.md", md, "dep-on", Some(&idx));
+        assert_eq!(report_on.unknown_symbols, 1);
+        assert_eq!(report_on.findings[0].token, "ghost_helper()");
+        assert_eq!(
+            report_on.findings[0].severity,
+            RealitySeverity::UnknownSymbol
         );
     }
 }

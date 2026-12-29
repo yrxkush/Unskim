@@ -257,7 +257,7 @@
   let interactiveCheckboxes = $state(true);
   let showProvenanceBar = $state(true);
   let autoRealityCheck = $state(true);
-  let realityCheckSymbols = $state(true);
+  let realityCheckSymbols = $state(false);
   let groupStacks = $state(true);
   let listFilter = $state<"all" | "decision" | "fyi" | "pinned" | "archived">("all");
   let activeTagFilter = $state<string | null>(null);
@@ -1658,7 +1658,7 @@
     interactiveCheckboxes = true;
     showProvenanceBar = true;
     autoRealityCheck = true;
-    realityCheckSymbols = true;
+    realityCheckSymbols = false;
     groupStacks = true;
     drawerPinned = false;
     saveUiPrefs();
@@ -4179,6 +4179,28 @@
     const trimmed = q.trim();
     if (!trimmed) {
       paletteHits = [];
+      return;
+    }
+    const tagMatch = /^tag:([a-z0-9_-]*)$/i.exec(trimmed);
+    if (tagMatch) {
+      const needle = tagMatch[1].toLowerCase();
+      paletteHits = allFiles
+        .filter((f) =>
+          (f.tags ?? []).some((t) =>
+            needle ? t.toLowerCase().includes(needle) : true,
+          ),
+        )
+        .slice(0, 40)
+        .map((f) => ({
+          fileId: f.id,
+          projectId: f.projectId,
+          projectName: f.projectName,
+          relPath: f.relPath,
+          fileName: f.fileName,
+          snippet: (f.tags ?? []).map((t) => `#${t}`).join(" "),
+          status: f.status,
+        }));
+      paletteIndex = 0;
       return;
     }
     try {
