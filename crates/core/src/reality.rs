@@ -2658,16 +2658,17 @@ Bad: `src/math.ts:0`, `src/math.ts:99`, `src/math.ts#L2-L10`, `src/empty.ts:1`.
     fn flags_parent_escape_and_symlink_escape_as_out_of_root() {
         let dir = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
-        let outside_file = write_file(outside.path(), "secret.txt", "top secret\n");
-
         #[cfg(unix)]
         {
+            let outside_file = write_file(outside.path(), "secret.txt", "top secret\n");
             std::os::unix::fs::symlink(&outside_file, dir.path().join("escape_abs.rs")).unwrap();
             std::os::unix::fs::symlink("../../etc/passwd", dir.path().join("escape_rel.rs"))
                 .unwrap();
             let inside_file = write_file(dir.path(), "src/real.rs", "fn real() {}\n");
             std::os::unix::fs::symlink(&inside_file, dir.path().join("ok_link.rs")).unwrap();
         }
+        #[cfg(not(unix))]
+        let _ = outside;
 
         let md = "\
 Escape link: [passwd](../../etc/passwd)

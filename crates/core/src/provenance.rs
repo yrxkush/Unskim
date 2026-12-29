@@ -535,6 +535,7 @@ pub fn infer_provenance_for_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
@@ -719,19 +720,24 @@ null_val: null
         fs::write(&adjacent, r#"{"agent": 42, "repo": ["x"]}"#).unwrap();
         assert_eq!(read_sidecar_provenance(dir.path(), &md), None);
 
-        // Symlink pointing outside project root
-        fs::remove_file(&adjacent).unwrap();
-        let outside_json = outside.path().join("secret.json");
-        fs::write(&outside_json, r#"{"agent":"evil"}"#).unwrap();
-        symlink(&outside_json, &adjacent).unwrap();
-        assert_eq!(read_sidecar_provenance(dir.path(), &md), None);
+        #[cfg(unix)]
+        {
+            // Symlink pointing outside project root
+            fs::remove_file(&adjacent).unwrap();
+            let outside_json = outside.path().join("secret.json");
+            fs::write(&outside_json, r#"{"agent":"evil"}"#).unwrap();
+            symlink(&outside_json, &adjacent).unwrap();
+            assert_eq!(read_sidecar_provenance(dir.path(), &md), None);
 
-        // Symlink pointing inside project root (still rejected)
-        fs::remove_file(&adjacent).unwrap();
-        let inside_json = dir.path().join("real.json");
-        fs::write(&inside_json, r#"{"agent":"symlinked-inside"}"#).unwrap();
-        symlink(&inside_json, &adjacent).unwrap();
-        assert_eq!(read_sidecar_provenance(dir.path(), &md), None);
+            // Symlink pointing inside project root (still rejected)
+            fs::remove_file(&adjacent).unwrap();
+            let inside_json = dir.path().join("real.json");
+            fs::write(&inside_json, r#"{"agent":"symlinked-inside"}"#).unwrap();
+            symlink(&inside_json, &adjacent).unwrap();
+            assert_eq!(read_sidecar_provenance(dir.path(), &md), None);
+        }
+        #[cfg(not(unix))]
+        let _ = outside;
     }
 
     #[test]
@@ -779,12 +785,17 @@ null_val: null
         .unwrap();
         assert_eq!(read_git_head_branch(dir.path()), None);
 
-        // Symlink escaping project root
-        fs::remove_file(&head).unwrap();
-        let outside_head = outside.path().join("HEAD");
-        fs::write(&outside_head, "ref: refs/heads/escaped\n").unwrap();
-        symlink(&outside_head, &head).unwrap();
-        assert_eq!(read_git_head_branch(dir.path()), None);
+        #[cfg(unix)]
+        {
+            // Symlink escaping project root
+            fs::remove_file(&head).unwrap();
+            let outside_head = outside.path().join("HEAD");
+            fs::write(&outside_head, "ref: refs/heads/escaped\n").unwrap();
+            symlink(&outside_head, &head).unwrap();
+            assert_eq!(read_git_head_branch(dir.path()), None);
+        }
+        #[cfg(not(unix))]
+        let _ = outside;
     }
 
     #[test]
