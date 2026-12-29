@@ -1,6 +1,6 @@
 # Unskim
 
-A quiet macOS desktop inbox for Markdown files written by coding agents.
+A quiet macOS and Windows desktop inbox for Markdown files written by coding agents.
 
 Pick your project folders once. Files stay right where they are — Unskim never writes, moves, or deletes anything inside a watched folder unless you explicitly press Save or confirm Restore — and new or changed Markdown shows up in one keyboard-driven inbox with line-by-line diffs since your last read.
 
@@ -34,28 +34,43 @@ Quick 2-minute walkthrough:
 
 ## Keyboard shortcuts
 
-| Key | Action |
-|---|---|
-| `j` / `k` | Move down / up in file list |
-| `Enter` | Open selected file |
-| `u` | Mark current file unread |
-| `d` | Toggle rendered view / diff view |
-| `n` / `p` | Jump to next / previous change hunk |
-| `c` | Comment on selected lines or text |
-| `Shift+C` | Toggle comments panel |
-| `e` | Open current file in configured editor |
-| `Cmd+K` | Open search & command palette |
-| `Cmd+F` | Find in document |
-| `Cmd+O` | Open a standalone Markdown file |
-| `Cmd+R` | Reload current file |
-| `Cmd+\` | Toggle sidebar |
-| `Cmd+,` | Open Settings |
-| `Cmd+=` / `Cmd+-` / `Cmd+0` | Increase / decrease / reset text size |
-| `Esc` | Close modal, palette, find bar, or popover |
+| Key                         | Action                                     |
+| --------------------------- | ------------------------------------------ |
+| `j` / `k`                   | Move down / up in file list                |
+| `Enter`                     | Open selected file                         |
+| `u`                         | Mark current file unread                   |
+| `d`                         | Toggle rendered view / diff view           |
+| `n` / `p`                   | Jump to next / previous change hunk        |
+| `c`                         | Comment on selected lines or text          |
+| `Shift+C`                   | Toggle comments panel                      |
+| `e`                         | Open current file in configured editor     |
+| `Cmd+K`                     | Open search & command palette              |
+| `Cmd+F`                     | Find in document                           |
+| `Cmd+O`                     | Open a standalone Markdown file            |
+| `Cmd+R`                     | Reload current file                        |
+| `Cmd+\`                     | Toggle sidebar                             |
+| `Cmd+,`                     | Open Settings                              |
+| `Cmd+=` / `Cmd+-` / `Cmd+0` | Increase / decrease / reset text size      |
+| `Esc`                       | Close modal, palette, find bar, or popover |
+
+## Download
+
+Automated builds are published as GitHub Actions artifacts on every push to `main`:
+
+| Platform | Latest build (`v0.5.0`) | All builds | Artifact |
+|---|---|---|---|
+| **Windows** (`*-setup.exe` + `unskim.exe`) | [Download Windows `.exe`](https://github.com/yrxkush/Unskim/actions/runs/52474564837) | [Windows Build workflow](https://github.com/yrxkush/Unskim/actions/workflows/windows-build.yml) | `Unskim-Windows-Setup-exe` |
+| **macOS** (`.dmg` + `unskim`) | [Download macOS `.dmg`](https://github.com/yrxkush/Unskim/actions/runs/52474564835) | [macOS Build workflow](https://github.com/yrxkush/Unskim/actions/workflows/macos-build.yml) | `Unskim-macOS-Installer` |
+
+> **Note:** GitHub Actions artifacts require signing in to GitHub to download. Scroll to the **Artifacts** section at the bottom of the run page and unzip the downloaded file, or use the GitHub CLI:
+> ```bash
+> gh run download 52474564837 -n Unskim-Windows-Setup-exe -D ~/Downloads/unskim-win
+> gh run download 52474564835 -n Unskim-macOS-Installer -D ~/Downloads/unskim-mac
+> ```
 
 ## Install (macOS)
 
-1. Download the `.dmg` from Releases (or build locally with `npm run tauri build`).
+1. Download **`Unskim-macOS-Installer`** from the [latest macOS build](https://github.com/yrxkush/Unskim/actions/runs/52474564835) (or build locally with `npm run tauri build`) and unzip the `.dmg`.
 2. Drag **Unskim.app** into **Applications**.
 3. If the build is unsigned, macOS Gatekeeper may ask you to allow it in **System Settings → Privacy & Security** (or right-click → **Open**).
 4. Optional quick open from terminal:
@@ -64,6 +79,14 @@ Quick 2-minute walkthrough:
    ```
 
 > **Note:** Translucent sidebar support enables Tauri's `macos-private-api` window transparency feature, which is intended for direct DMG/Homebrew distribution rather than the Mac App Store.
+
+## Install (Windows)
+
+1. Download **`Unskim-Windows-Setup-exe`** from the [latest Windows build](https://github.com/yrxkush/Unskim/actions/runs/52474564837) and unzip it.
+2. Double-click the `*-setup.exe` installer (installs per-user with no admin rights required and automatically downloads WebView2 if missing).
+3. Because the installer is currently unsigned, Windows SmartScreen may show **"Windows protected your PC"** — click **More info** → **Run anyway**.
+
+> **Current Windows status:** The app, NSIS installer, right-side window controls, and `unskim.exe` binary are built in CI. The Named Pipe IPC server (for live `unskim` review callbacks) and silent `CoreWebView2.PrintToPdf` export are not implemented yet (PDF export falls back to print / Save as PDF).
 
 ## Security & privacy
 
