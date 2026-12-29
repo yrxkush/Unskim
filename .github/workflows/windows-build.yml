@@ -50,11 +50,11 @@ jobs:
       - name: Run frontend type check
         run: npm run check
 
-      - name: Run Rust tests
-        run: cargo test --workspace
-
       - name: Build Windows CLI (unskim.exe)
         run: cargo build --release -p md-cli
+
+      - name: Run Rust tests
+        run: cargo test --workspace
 
       - name: Build Windows NSIS Setup (.exe installer)
         run: npm run tauri build -- --bundles nsis

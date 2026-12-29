@@ -72,5 +72,8 @@ jobs:
       - name: Install frontend dependencies and build web dist
         run: npm ci && npm run build
 
+      - name: Build Windows CLI (unskim.exe)
+        run: cargo build --release -p md-cli
+
       - name: Check Rust workspace compiles on Windows
         run: cargo check --workspace
