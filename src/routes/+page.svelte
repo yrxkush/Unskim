@@ -40,6 +40,8 @@
     type DrawerState,
   } from "$lib/autoHideSidebar";
   import { isWindowsPlatform, resolveUiAppIcon } from "$lib/appIcon";
+  import { IS_WINDOWS } from "$lib/platform";
+  import WindowControls from "$lib/WindowControls.svelte";
   import { formatDisplayFileName } from "$lib/fileLabels";
   import { extractPlainLines, paneFolderLabel } from "$lib/previewText";
   import {
@@ -314,7 +316,8 @@
     sidebarOverlayActive && isDrawerOverlayShown(drawerState),
   );
   let drawerTranslucent = $derived(sidebarTranslucent || listTranslucent);
-  let readerNeedsTrafficInset = $derived(sidebarOverlayActive);
+  let sidebarHiddenControls = $derived(sidebarOverlayActive);
+  let readerNeedsTrafficInset = $derived(!IS_WINDOWS && sidebarOverlayActive);
 
   // Modals / overlays
   let settingsOpen = $state(false);
@@ -714,8 +717,9 @@
 
       // Intercept titlebar double-click before Tauri's default synchronous zoom
       // so macOS animates smoothly from all four sides without jumping top-left.
+      // Windows uses native maximize/restore + Win11 Snap Layouts.
       const handleDragRegionDoubleClick = (event: MouseEvent) => {
-        if (event.button !== 0 || event.detail !== 2) return;
+        if (IS_WINDOWS || event.button !== 0 || event.detail !== 2) return;
         const target = event.target as HTMLElement | null;
         if (!target) return;
         if (target.closest("button, a, input, select, textarea, [role='button'], [role='tab']")) {
@@ -4891,7 +4895,10 @@
 {/snippet}
 
 {#snippet sidebarContent()}
-  <div class="top-row sidebar-top" data-tauri-drag-region>
+  <div
+    class={["top-row", "sidebar-top", { "win-left-align": IS_WINDOWS }]}
+    data-tauri-drag-region
+  >
     <button
       type="button"
       class="icon-btn"
@@ -4973,7 +4980,10 @@
 {/snippet}
 
 {#snippet drawerContent()}
-  <div class="top-row drawer-top" data-tauri-drag-region>
+  <div
+    class={["top-row", "drawer-top", { "win-left-align": IS_WINDOWS }]}
+    data-tauri-drag-region
+  >
     <div class="drawer-top-actions">
       {#if autoHideSidebar}
         <button
@@ -5257,7 +5267,11 @@
     aria-label="File list"
   >
     <div
-      class={["top-row", "list-top", { "traffic-inset": showTrafficInset }]}
+      class={[
+        "top-row",
+        "list-top",
+        { "traffic-inset": !IS_WINDOWS && showTrafficInset },
+      ]}
       data-tauri-drag-region
     >
       {#if showToggleBtn}
@@ -5746,7 +5760,7 @@
           <Search size={16} strokeWidth={1.75} />
         </button>
 
-        {#if readerNeedsTrafficInset}
+        {#if sidebarHiddenControls}
           <button
             type="button"
             class="icon-btn"
@@ -5756,6 +5770,10 @@
           >
             <Settings size={16} strokeWidth={1.75} />
           </button>
+        {/if}
+
+        {#if IS_WINDOWS}
+          <WindowControls />
         {/if}
       </div>
     </header>
@@ -6511,8 +6529,8 @@
     --diff-add-word: #b9e4be;
     --diff-del-word: #f4bebe;
     --window-hairline: rgba(0, 0, 0, 0.08);
-    --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-    --mono-font: ui-monospace, Menlo, monospace;
+    --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    --mono-font: ui-monospace, Menlo, "Cascadia Mono", Consolas, monospace;
     --motion-duration: 200ms;
     --motion-ease: cubic-bezier(0.2, 0, 0, 1);
     color-scheme: light;
@@ -6915,6 +6933,33 @@
   .drawer-top {
     padding-left: 84px;
     justify-content: flex-end;
+  }
+
+  .drawer-top.win-left-align,
+  .sidebar-top.win-left-align {
+    padding-left: 12px;
+    justify-content: flex-start;
+  }
+
+  :global(*::-webkit-scrollbar) {
+    width: 8px;
+    height: 8px;
+  }
+
+  :global(*::-webkit-scrollbar-track) {
+    background: transparent;
+  }
+
+  :global(*::-webkit-scrollbar-thumb) {
+    background: color-mix(in srgb, var(--muted) 32%, transparent);
+    border-radius: 6px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  :global(*::-webkit-scrollbar-thumb:hover) {
+    background: color-mix(in srgb, var(--muted) 52%, transparent);
+    background-clip: content-box;
   }
 
   .drawer-top-actions {

@@ -32,6 +32,14 @@
   import Wrench from "@lucide/svelte/icons/wrench";
   import X from "@lucide/svelte/icons/x";
   import { isWindowsPlatform, resolveUiAppIcon } from "$lib/appIcon";
+  import {
+    ALT_KEY,
+    CLI_INSTALL_LABEL,
+    IS_WINDOWS,
+    REDUCE_MOTION_NAME,
+    TRANSPARENCY_SETTING_NAME,
+    formatShortcut,
+  } from "$lib/platform";
   import { THEMES, type ThemePref } from "$lib/themes";
   import type {
     CliStatusInfo,
@@ -209,26 +217,26 @@
   }
 
   const SHORTCUTS: Array<{ keys: string; desc: string }> = [
-    { keys: "⌘T  /  ⌘\\", desc: "Show or hide sidebar / drawer" },
-    { keys: "⌘P", desc: "Quick open file (fuzzy search)" },
-    { keys: "⌘K", desc: "Search contents and commands" },
-    { keys: "⇧⌘O", desc: "Task view (3+ panes)" },
-    { keys: "⇧⌘L", desc: "Toggle document outline" },
-    { keys: "⇧⌘F", desc: "Toggle focus mode" },
-    { keys: "⇧⌘P", desc: "Print or save as PDF" },
-    { keys: "⌘E", desc: "Toggle source editor" },
-    { keys: "⌘W", desc: "Close focused pane" },
-    { keys: "⌥⌘W", desc: "Close all panes" },
-    { keys: "⌘1 – ⌘9", desc: "Jump to open pane (up to 15 in Task view)" },
-    { keys: "⌘= / ⌘- / ⌘0", desc: "Text size up, down, reset" },
-    { keys: "⌘R", desc: "Reload focused document" },
-    { keys: "⌘,", desc: "Open or close Settings" },
-    { keys: "⇧⌘D", desc: "Toggle performance overlay" },
-    { keys: "⇧⌘C", desc: "Toggle Reality Check panel" },
-    { keys: "⌥ Double-click", desc: "Edit at clicked source line" },
-    { keys: "⇧R", desc: "Revert focused diff hunk" },
-    { keys: "⇧⌘A / ⇧⌘S", desc: "Approve or send back CLI review" },
-    { keys: "p / a / t / ⇧D", desc: "Pin, archive, tags, toggle decision" },
+    { keys: `${formatShortcut("T")}  /  ${formatShortcut("\\")}`, desc: "Show or hide sidebar / drawer" },
+    { keys: formatShortcut("P"), desc: "Quick open file (fuzzy search)" },
+    { keys: formatShortcut("K"), desc: "Search contents and commands" },
+    { keys: formatShortcut("O", { shift: true }), desc: "Task view (3+ panes)" },
+    { keys: formatShortcut("L", { shift: true }), desc: "Toggle document outline" },
+    { keys: formatShortcut("F", { shift: true }), desc: "Toggle focus mode" },
+    { keys: formatShortcut("P", { shift: true }), desc: "Print or save as PDF" },
+    { keys: formatShortcut("E"), desc: "Toggle source editor" },
+    { keys: formatShortcut("W"), desc: "Close focused pane" },
+    { keys: formatShortcut("W", { alt: true }), desc: "Close all panes" },
+    { keys: `${formatShortcut("1")} – ${formatShortcut("9")}`, desc: "Jump to open pane (up to 15 in Task view)" },
+    { keys: `${formatShortcut("=")} / ${formatShortcut("-")} / ${formatShortcut("0")}`, desc: "Text size up, down, reset" },
+    { keys: formatShortcut("R"), desc: "Reload focused document" },
+    { keys: formatShortcut(","), desc: "Open or close Settings" },
+    { keys: formatShortcut("D", { shift: true }), desc: "Toggle performance overlay" },
+    { keys: formatShortcut("C", { shift: true }), desc: "Toggle Reality Check panel" },
+    { keys: `${ALT_KEY} Double-click`, desc: "Edit at clicked source line" },
+    { keys: `${IS_WINDOWS ? "Shift+R" : "⇧R"}`, desc: "Revert focused diff hunk" },
+    { keys: `${formatShortcut("A", { shift: true })} / ${formatShortcut("S", { shift: true })}`, desc: "Approve or send back CLI review" },
+    { keys: `p / a / t / ${IS_WINDOWS ? "Shift+D" : "⇧D"}`, desc: "Pin, archive, tags, toggle decision" },
     { keys: "j / k  ·  Enter", desc: "Move selection and open" },
     { keys: "Esc", desc: "Leave focus mode, Task view, or modal" },
   ];
@@ -591,7 +599,7 @@
                   <div class="row-text">
                     <span class="row-title">Surface</span>
                     {#if props.reduceTransparency}
-                      <span class="row-desc">Locked to Solid by macOS Reduce transparency.</span>
+                      <span class="row-desc">Locked to Solid by {TRANSPARENCY_SETTING_NAME}.</span>
                     {/if}
                   </div>
                 </div>
@@ -1368,7 +1376,9 @@
                       {:else if props.cliStatus?.bundledCliFound}
                         Creates symlink at {props.cliStatus.installPath} (never edits shell rc files).
                       {:else}
-                        Replace /Applications/Unskim.app with the latest release build (or run <code>cargo build -p md-cli</code> in dev) to enable one-click install.
+                        {IS_WINDOWS
+                          ? `Reinstall Unskim via Setup.exe (installs ${CLI_INSTALL_LABEL}) to enable one-click setup.`
+                          : "Replace /Applications/Unskim.app with the latest release build (or run cargo build -p md-cli in dev) to enable one-click install."}
                       {/if}
                     </span>
                   </div>
@@ -1469,7 +1479,7 @@
                   <span class="tile tile-indigo"><Sparkles size={14} strokeWidth={1.9} /></span>
                   <div class="row-text">
                     <span class="row-title">Animations</span>
-                    <span class="row-desc">Override macOS Reduce motion inside Unskim.</span>
+                    <span class="row-desc">Override {REDUCE_MOTION_NAME} inside Unskim.</span>
                   </div>
                 </div>
                 <div class="segmented" role="group" aria-label="Animations">

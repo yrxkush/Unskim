@@ -55,7 +55,20 @@ impl PlatformIpcTransport for HostPlatform {
     }
 
     fn socket_path(&self, app_data_dir: &Path) -> std::path::PathBuf {
-        app_data_dir.join("ipc").join("unskim.sock")
+        #[cfg(windows)]
+        {
+            let _ = app_data_dir;
+            let user_key = std::env::var("USERNAME")
+                .unwrap_or_else(|_| "user".to_string())
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect::<String>();
+            std::path::PathBuf::from(format!(r"\\.\pipe\unskim-{user_key}"))
+        }
+        #[cfg(not(windows))]
+        {
+            app_data_dir.join("ipc").join("unskim.sock")
+        }
     }
 }
 
@@ -74,10 +87,30 @@ impl PlatformReveal for HostPlatform {
                 Err("Finder could not reveal this path.".to_string())
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = std::process::Command::new("explorer.exe");
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            if path.is_dir() {
+                cmd.arg(path);
+            } else {
+                let mut arg = std::ffi::OsString::from("/select,");
+                arg.push(path);
+                cmd.arg(arg);
+            }
+            cmd.spawn()
+                .map_err(|err| format!("Could not open File Explorer: {err}"))?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = path;
-            Err("Reveal in file manager is only supported on macOS right now.".to_string())
+            Err(
+                "Reveal in file manager is only supported on macOS and Windows right now."
+                    .to_string(),
+            )
         }
     }
 }

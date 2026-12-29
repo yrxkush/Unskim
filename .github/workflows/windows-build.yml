@@ -1,0 +1,71 @@
+name: Windows Build (.exe Installer)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "src/**"
+      - "src-tauri/**"
+      - "package.json"
+      - "package-lock.json"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/windows-build.yml"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend type check
+        run: npm run check
+
+      - name: Run Rust tests
+        run: cargo test --workspace
+
+      - name: Build Windows CLI (unskim.exe)
+        run: cargo build --release -p md-cli
+
+      - name: Build Windows NSIS Setup (.exe installer)
+        run: npm run tauri build -- --bundles nsis
+
+      - name: Verify installer output
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe"
+          if (-not $exe) {
+            throw "Expected NSIS setup .exe installer in target/release/bundle/nsis"
+          }
+          $exe | Select-Object Name, Length
+
+      - name: Upload Windows .exe Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Unskim-Windows-Setup-exe
+          path: |
+            target/release/bundle/nsis/*-setup.exe
+            target/release/unskim.exe
+          if-no-files-found: error

@@ -10,21 +10,15 @@
     "frontendDist": "../build"
   },
   "app": {
-    "macOSPrivateApi": true,
     "windows": [
       {
+        "label": "main",
         "title": "Unskim",
         "width": 1160,
         "height": 740,
         "minWidth": 560,
         "minHeight": 420,
-        "transparent": true,
-        "titleBarStyle": "Overlay",
-        "hiddenTitle": true,
-        "trafficLightPosition": {
-          "x": 16,
-          "y": 20
-        }
+        "transparent": true
       }
     ],
     "security": {

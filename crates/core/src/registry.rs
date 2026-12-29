@@ -14,6 +14,49 @@ use crate::render::{LocalImageRef, MAX_PLAIN_TEXT_BYTES, RenderedDocument, rende
 const MACOS_O_NONBLOCK: i32 = 0x0004;
 #[cfg(target_os = "macos")]
 const MACOS_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Returns true when metadata refers to a symlink or (on Windows) any NTFS reparse point
+/// such as a directory junction.
+pub fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Rejects reserved DOS/Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`,
+/// `LPT1`–`LPT9`, with or without extensions) so opening untrusted links never hangs.
+pub fn is_windows_reserved_device_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// Strips the Windows verbatim `\\?\` prefix for clean display and string comparisons
+/// while preserving `\\?\UNC\server\share` as `\\server\share`.
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
 
 /// Opaque identifier for an opened file so UI commands never pass filesystem paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,6 +98,13 @@ pub enum ReloadResult {
 /// Opens a regular file without following a final symlink and without blocking on FIFOs.
 /// Validates `is_file()` via `fstat` on the opened descriptor to prevent TOCTOU races.
 pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, Metadata), CoreError> {
+    if is_windows_reserved_device_name(path) {
+        return Err(CoreError::NotAFile);
+    }
+    let pre_meta = fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse_point(&pre_meta) {
+        return Err(CoreError::PathOutsideRoot);
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(target_os = "macos")]
@@ -64,7 +114,7 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, Metadata), CoreE
     }
     let file = opts.open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() {
+    if !metadata.is_file() || is_symlink_or_reparse_point(&metadata) {
         return Err(CoreError::NotAFile);
     }
     Ok((file, metadata))
@@ -503,5 +553,27 @@ mod tests {
             registry.register_path(&txt),
             Err(CoreError::UnsupportedFileType)
         ));
+    }
+
+    #[test]
+    fn detects_windows_reserved_names_and_strips_verbatim_prefix() {
+        assert!(is_windows_reserved_device_name(Path::new("CON")));
+        assert!(is_windows_reserved_device_name(Path::new("nul.md")));
+        assert!(is_windows_reserved_device_name(Path::new("COM1.txt")));
+        assert!(is_windows_reserved_device_name(Path::new("lpt9")));
+        assert!(!is_windows_reserved_device_name(Path::new("config.md")));
+        assert!(!is_windows_reserved_device_name(Path::new("COM10.md")));
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\dev\plan.md"),
+            r"C:\Users\dev\plan.md"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\plan.md"),
+            r"\\server\share\plan.md"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/Users/dev/plan.md"),
+            "/Users/dev/plan.md"
+        );
     }
 }

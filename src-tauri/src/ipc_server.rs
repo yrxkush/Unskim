@@ -935,3 +935,13 @@ mod unix {
 
 #[cfg(unix)]
 pub use unix::{ActiveReviewInfo, IpcServerState, start, submit_decision};
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveReviewInfo {
+    pub request_id: String,
+    pub agent: Option<String>,
+    pub prompt_summary: Option<String>,
+    pub requested_at: i64,
+}

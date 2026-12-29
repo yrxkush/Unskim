@@ -912,7 +912,82 @@ mod macos {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+mod macos {
+    use super::AppearanceCapabilities;
+    use tauri::WebviewWindow;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+
+    fn read_windows_transparency_enabled() -> bool {
+        let mut value: u32 = 1;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                w!("EnableTransparency"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut value as *mut u32).cast()),
+                Some(&mut size),
+            )
+        };
+        if status.is_ok() { value != 0 } else { true }
+    }
+
+    pub fn capabilities() -> AppearanceCapabilities {
+        let transparency_on = read_windows_transparency_enabled();
+        AppearanceCapabilities {
+            blur_available: true,
+            reduce_transparency: !transparency_on,
+            corner_radius: 0.0,
+        }
+    }
+
+    pub fn current_corner_radius(_window: &WebviewWindow) -> f64 {
+        0.0
+    }
+
+    pub fn handle_window_resized(_window: &WebviewWindow) -> Option<f64> {
+        None
+    }
+
+    pub fn toggle_window_zoom(window: &WebviewWindow) {
+        if window.is_maximized().unwrap_or(false) {
+            let _ = window.unmaximize();
+        } else {
+            let _ = window.maximize();
+        }
+    }
+
+    pub fn set_app_icon_theme(app_theme_is_dark: bool) {
+        let _dark = super::resolve_app_icon_is_dark(false, None, app_theme_is_dark);
+    }
+
+    pub fn sync_app_icon_on_focus() {}
+
+    pub fn apply(
+        window: &WebviewWindow,
+        translucent: bool,
+        _blur_radius: u32,
+        _force_reclip: bool,
+    ) -> AppearanceCapabilities {
+        let caps = capabilities();
+        if translucent && !caps.reduce_transparency {
+            // Prefer fast Win11 Mica; fall back to Acrylic on Win10 1809+.
+            if window_vibrancy::apply_mica(window, None).is_err() {
+                let _ = window_vibrancy::apply_acrylic(window, Some((30, 30, 32, 160)));
+            }
+        } else {
+            let _ = window_vibrancy::clear_mica(window);
+            let _ = window_vibrancy::clear_acrylic(window);
+        }
+        caps
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod macos {
     use super::AppearanceCapabilities;
     use tauri::WebviewWindow;

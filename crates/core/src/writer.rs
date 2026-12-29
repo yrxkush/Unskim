@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
-use crate::registry::{is_markdown_path, open_contained_regular_file};
+use crate::registry::{is_markdown_path, is_symlink_or_reparse_point, open_contained_regular_file};
 use crate::render::MAX_RENDER_BYTES;
 use crate::watcher::EDITOR_TEMP_PREFIX;
 
@@ -292,9 +292,93 @@ fn open_temp_file(parent_dir: &Path) -> Result<(PathBuf, File), CoreError> {
     Ok((tmp_path, file))
 }
 
+fn atomic_replace_file(
+    tmp_path: &Path,
+    target_path: &Path,
+    target_existed: bool,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::thread;
+        use std::time::Duration;
+
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const REPLACEFILE_WRITE_THROUGH: u32 = 0x00000001;
+
+        unsafe extern "system" {
+            fn ReplaceFileW(
+                lp_replaced_file_name: *const u16,
+                lp_replacement_file_name: *const u16,
+                lp_backup_file_name: *const u16,
+                dw_replace_flags: u32,
+                lp_exclude: *mut core::ffi::c_void,
+                lp_reserved: *mut core::ffi::c_void,
+            ) -> i32;
+        }
+
+        let target_w: Vec<u16> = target_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let tmp_w: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // Retry briefly on transient Defender / editor sharing locks; never truncate in place.
+        let mut last_err = None;
+        for attempt in 0..5u32 {
+            let res = if target_existed {
+                let ok = unsafe {
+                    ReplaceFileW(
+                        target_w.as_ptr(),
+                        tmp_w.as_ptr(),
+                        std::ptr::null(),
+                        REPLACEFILE_WRITE_THROUGH,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok != 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            } else {
+                fs::rename(tmp_path, target_path)
+            };
+            match res {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let retryable = matches!(
+                        err.raw_os_error(),
+                        Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+                    );
+                    last_err = Some(err);
+                    if !retryable || attempt == 4 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25 * (attempt as u64 + 1)));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("ReplaceFileW failed")))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_existed;
+        fs::rename(tmp_path, target_path)
+    }
+}
+
 /// Atomically writes `bytes` to `path` only when the on-disk file matches `expected_hash`.
-/// Never follows symlinks, never exposes a force bypass, preserves existing file permissions,
-/// writes via a sibling `.md-edit-tmp-*` file, and removes that temp file on any failure.
+/// Never follows symlinks or NTFS reparse points, never exposes a force bypass, preserves
+/// existing file permissions, writes via a sibling `.md-edit-tmp-*` file, and removes that
+/// temp file on any failure.
 pub fn atomic_write_if_hash_matches<F>(
     path: &Path,
     allowed_root: Option<&Path>,
@@ -311,9 +395,9 @@ where
         None => None,
     };
 
-    let (target_path, canonical_parent, existing_perms, previous_bytes) =
+    let (target_path, canonical_parent, existing_perms, previous_bytes, target_existed) =
         match fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if is_symlink_or_reparse_point(&meta) => {
                 return Err(CoreError::PathOutsideRoot);
             }
             Ok(meta) if !meta.file_type().is_file() => {
@@ -346,6 +430,7 @@ where
                     parent,
                     Some(metadata.permissions()),
                     prev_bytes,
+                    true,
                 )
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -368,12 +453,12 @@ where
                     return Err(CoreError::PathOutsideRoot);
                 }
                 if fs::symlink_metadata(&target_path)
-                    .map(|m| m.file_type().is_symlink())
+                    .map(|m| is_symlink_or_reparse_point(&m))
                     .unwrap_or(false)
                 {
                     return Err(CoreError::PathOutsideRoot);
                 }
-                (target_path, canonical_parent, None, None)
+                (target_path, canonical_parent, None, None, false)
             }
             Err(err) => return Err(CoreError::Io(err)),
         };
@@ -389,7 +474,7 @@ where
     }
     drop(tmp_file);
 
-    fs::rename(&tmp_path, &target_path)?;
+    atomic_replace_file(&tmp_path, &target_path, target_existed)?;
     guard.disarm();
 
     if let Ok(dir) = File::open(&canonical_parent) {

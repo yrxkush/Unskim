@@ -3,6 +3,7 @@ mod hooks;
 
 use std::fs;
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,8 +36,24 @@ fn install_signal_handlers() {
     }
 }
 
+#[cfg(windows)]
+extern "system" fn handle_console_ctrl(_ctrl_type: u32) -> i32 {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+    1
+}
+
+#[cfg(windows)]
+fn install_signal_handlers() {
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(handle_console_ctrl), 1);
+    }
+}
+
 fn main() {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     install_signal_handlers();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -258,7 +275,7 @@ fn cmd_open_or_review(args: &[String], force_wait: bool) -> Result<i32, client::
     let params_val = serde_json::to_value(&params)
         .map_err(|err| client::ClientError::new(EXIT_ERROR, err.to_string()))?;
 
-    let paths = client::IpcPaths::default_macos()
+    let paths = client::IpcPaths::default_platform()
         .map_err(|msg| client::ClientError::new(EXIT_ERROR, msg))?;
 
     if !wait {
@@ -324,7 +341,7 @@ fn cmd_inbox(args: &[String]) -> Result<i32, client::ClientError> {
         }
         i += 1;
     }
-    let paths = client::IpcPaths::default_macos()
+    let paths = client::IpcPaths::default_platform()
         .map_err(|msg| client::ClientError::new(EXIT_ERROR, msg))?;
     let params = serde_json::to_value(InboxParams { filter })
         .map_err(|err| client::ClientError::new(EXIT_ERROR, err.to_string()))?;
@@ -633,7 +650,7 @@ fn cmd_open_dir(args: &[String]) -> Result<i32, client::ClientError> {
 
     let has_prov =
         prov.agent.is_some() || prov.session_id.is_some() || prov.prompt_summary.is_some();
-    let paths = client::IpcPaths::default_macos()
+    let paths = client::IpcPaths::default_platform()
         .map_err(|msg| client::ClientError::new(EXIT_ERROR, msg))?;
 
     let mut opened = 0usize;
@@ -805,6 +822,7 @@ fn cmd_check_dir(args: &[String]) -> Result<i32, client::ClientError> {
 
 fn cmd_debug() -> Result<i32, client::ClientError> {
     let rc = cmd_doctor()?;
+    #[cfg(unix)]
     if let Some(home) = std::env::var_os("HOME") {
         let symlink_path = PathBuf::from(home)
             .join(".local")
@@ -824,7 +842,12 @@ fn cmd_debug() -> Result<i32, client::ClientError> {
             Err(_) => println!("symlink : not installed at {}", symlink_path.display()),
         }
     }
-    let paths = client::IpcPaths::default_macos()
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let bin_dir = PathBuf::from(local).join("Unskim").join("bin");
+        println!("cli_bin : {}", bin_dir.display());
+    }
+    let paths = client::IpcPaths::default_platform()
         .map_err(|msg| client::ClientError::new(EXIT_ERROR, msg))?;
     if let Ok(evt) = client::send_request_once(&paths, "status", serde_json::json!({}), false)
         && let Some(payload) = evt.payload
@@ -937,7 +960,7 @@ fn cmd_hook(args: &[String]) -> Result<i32, client::ClientError> {
         return Ok(EXIT_OK);
     }
 
-    let paths = client::IpcPaths::default_macos()
+    let paths = client::IpcPaths::default_platform()
         .map_err(|msg| client::ClientError::new(EXIT_ERROR, msg))?;
 
     let prov = IpcProvenance {
@@ -1006,7 +1029,7 @@ fn cmd_hook(args: &[String]) -> Result<i32, client::ClientError> {
 }
 
 fn cmd_status() -> Result<i32, client::ClientError> {
-    let paths = client::IpcPaths::default_macos()
+    let paths = client::IpcPaths::default_platform()
         .map_err(|msg| client::ClientError::new(EXIT_ERROR, msg))?;
     let evt = client::send_request_once(&paths, "status", serde_json::json!({}), false)?;
     if let Some(payload) = evt.payload {
@@ -1019,7 +1042,7 @@ fn cmd_status() -> Result<i32, client::ClientError> {
 }
 
 fn cmd_doctor() -> Result<i32, client::ClientError> {
-    let paths = client::IpcPaths::default_macos()
+    let paths = client::IpcPaths::default_platform()
         .map_err(|msg| client::ClientError::new(EXIT_ERROR, msg))?;
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
@@ -1044,11 +1067,14 @@ fn cmd_doctor() -> Result<i32, client::ClientError> {
                 } else {
                     "socket"
                 };
+                #[cfg(unix)]
                 println!(
                     "{label:8}: {kind} mode={:04o} uid={}",
                     m.mode() & 0o7777,
                     m.uid()
                 );
+                #[cfg(not(unix))]
+                println!("{label:8}: {kind}");
             }
             Err(_) => println!("{label:8}: missing"),
         }

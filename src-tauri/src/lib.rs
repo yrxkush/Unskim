@@ -1473,10 +1473,11 @@ async fn add_claude_plans_folder(app: AppHandle) -> Result<ProjectSummary, Strin
             "Could not locate your home folder. Add the folder manually.".to_string()
         })?;
         if !path.is_dir() {
-            return Err(
-                "~/.claude/plans does not exist yet. Run Claude Code once or add another folder."
-                    .to_string(),
-            );
+            #[cfg(windows)]
+            let msg = r"%USERPROFILE%\.claude\plans does not exist yet. Run Claude Code once or add another folder.";
+            #[cfg(not(windows))]
+            let msg = "~/.claude/plans does not exist yet. Run Claude Code once or add another folder.";
+            return Err(msg.to_string());
         }
         add_folder_inner(&app, &path)
     })
@@ -2085,18 +2086,23 @@ async fn submit_review_decision(
 fn find_bundled_cli_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    let beside = dir.join("unskim");
+    let bin_name = if cfg!(windows) {
+        "unskim.exe"
+    } else {
+        "unskim"
+    };
+    let beside = dir.join(bin_name);
     if beside.is_file() {
         return Some(beside);
     }
     // In local dev runs (target/debug or target/release outside an .app bundle),
-    // allow one-click symlink install when `unskim` has been built in the sibling target folder.
+    // allow one-click install when `unskim` has been built in the sibling target folder.
     let in_bundle = dir
         .components()
         .any(|c| c.as_os_str().to_string_lossy().ends_with(".app"));
     if !in_bundle && let Some(target_dir) = dir.parent() {
         for profile in ["release", "debug"] {
-            let candidate = target_dir.join(profile).join("unskim");
+            let candidate = target_dir.join(profile).join(bin_name);
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -2106,12 +2112,24 @@ fn find_bundled_cli_binary() -> Option<PathBuf> {
 }
 
 fn default_cli_install_path() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| "HOME environment variable is not set.".to_string())?;
-    Ok(PathBuf::from(home)
-        .join(".local")
-        .join("bin")
-        .join("unskim"))
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| "LOCALAPPDATA environment variable is not set.".to_string())?;
+        Ok(PathBuf::from(local)
+            .join("Unskim")
+            .join("bin")
+            .join("unskim.exe"))
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| "HOME environment variable is not set.".to_string())?;
+        Ok(PathBuf::from(home)
+            .join(".local")
+            .join("bin")
+            .join("unskim"))
+    }
 }
 
 #[tauri::command]
@@ -2185,10 +2203,108 @@ async fn install_cli_symlink() -> Result<String, String> {
             .map_err(|err| format!("Could not create symlink at {}: {err}", dest.display()))?;
         Ok(dest.to_string_lossy().into_owned())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        Err("CLI symlink install is currently supported on macOS only.".to_string())
+        let source_bin = find_bundled_cli_binary().ok_or_else(|| {
+            "Bundled `unskim.exe` was not found next to Unskim.exe. Reinstall Unskim.".to_string()
+        })?;
+        let dest = default_cli_install_path()?;
+        let bin_dir = dest
+            .parent()
+            .ok_or_else(|| "Could not determine CLI install folder.".to_string())?;
+        std::fs::create_dir_all(bin_dir)
+            .map_err(|err| format!("Could not create {}: {err}", bin_dir.display()))?;
+        std::fs::copy(&source_bin, &dest)
+            .map_err(|err| format!("Could not copy unskim.exe to {}: {err}", dest.display()))?;
+
+        // Best-effort: append `%LOCALAPPDATA%\Unskim\bin` to user-level HKCU\Environment\Path (no Admin prompt).
+        let dir_str = bin_dir.to_string_lossy().into_owned();
+        if let Err(err) = ensure_windows_user_path_entry(&dir_str) {
+            return Ok(format!(
+                "{} (copied; add {} to your user PATH manually: {err})",
+                dest.display(),
+                dir_str
+            ));
+        }
+        Ok(dest.to_string_lossy().into_owned())
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err("CLI install is currently supported on macOS and Windows only.".to_string())
+    }
+}
+
+#[cfg(windows)]
+fn ensure_windows_user_path_entry(dir_str: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
+    };
+    use windows::core::w;
+
+    let mut key = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Environment"),
+            Some(0),
+            KEY_READ | KEY_WRITE,
+            &mut key,
+        )
+    };
+    if status.is_err() {
+        return Err(format!("RegOpenKeyExW failed: {:?}", status));
+    }
+
+    let mut buf_bytes = 0u32;
+    let _ = unsafe { RegQueryValueExW(key, w!("Path"), None, None, None, Some(&mut buf_bytes)) };
+    let mut existing = String::new();
+    if buf_bytes > 0 {
+        let mut raw = vec![0u8; buf_bytes as usize];
+        let q = unsafe {
+            RegQueryValueExW(
+                key,
+                w!("Path"),
+                None,
+                None,
+                Some(raw.as_mut_ptr()),
+                Some(&mut buf_bytes),
+            )
+        };
+        if q.is_ok() {
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            existing = String::from_utf16_lossy(&units);
+        }
+    }
+
+    let already = existing
+        .split(';')
+        .any(|p| p.trim().eq_ignore_ascii_case(dir_str.trim()));
+    if !already {
+        let updated = if existing.trim().is_empty() {
+            dir_str.to_string()
+        } else {
+            format!("{};{}", existing.trim_end_matches(';'), dir_str)
+        };
+        let wide: Vec<u16> = std::ffi::OsStr::new(&updated)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let bytes =
+            unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+        let s = unsafe { RegSetValueExW(key, w!("Path"), Some(0), REG_EXPAND_SZ, Some(bytes)) };
+        if s.is_err() {
+            let _ = unsafe { RegCloseKey(key) };
+            return Err(format!("RegSetValueExW failed: {:?}", s));
+        }
+    }
+    let _ = unsafe { RegCloseKey(key) };
+    Ok(())
 }
 
 #[tauri::command]
@@ -2769,7 +2885,7 @@ async fn reveal_in_finder(
                 }
                 Err(err) => return Err(format!("Could not access file: {err}")),
             };
-            if meta.file_type().is_symlink() {
+            if md_core::is_symlink_or_reparse_point(&meta) {
                 return Err("Cannot reveal a symlinked path outside the project.".to_string());
             }
             let canon_root = std::fs::canonicalize(&target.project_root)
@@ -3354,7 +3470,16 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|err| format!("Could not open Windows clipboard: {err}"))?;
+        clipboard
+            .set_text(text.to_string())
+            .map_err(|err| format!("Clipboard copy failed: {err}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = text;
         Ok(())
@@ -3438,6 +3563,25 @@ async fn open_in_editor(
                 .unwrap_or_else(|_| "default".to_string())
         };
 
+        #[cfg(target_os = "windows")]
+        let status = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            match editor.as_str() {
+                "code" | "cursor" | "zed" | "subl" => Command::new("cmd")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["/C", editor.as_str(), "--"])
+                    .arg(&path)
+                    .spawn(),
+                _ => Command::new("cmd")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["/C", "start", ""])
+                    .arg(&path)
+                    .spawn(),
+            }
+        };
+
+        #[cfg(not(target_os = "windows"))]
         let status = match editor.as_str() {
             "code" => Command::new("code").arg("--").arg(&path).spawn(),
             "cursor" => Command::new("cursor").arg("--").arg(&path).spawn(),
@@ -4383,7 +4527,24 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Single-instance MUST be registered first on Windows so double-clicked .md files
+    // route into the existing window instead of spawning a second process.
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+        for arg in argv.into_iter().skip(1) {
+            let p = PathBuf::from(&arg);
+            if p.is_file() && is_markdown_path(&p) {
+                handle_incoming_path_async(app.clone(), p);
+            }
+        }
+    }));
+
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -4428,16 +4589,12 @@ pub fn run() {
                 }
             }
 
-            let ipc_server_state = {
-                #[cfg(unix)]
-                {
-                    match ipc_server::start(app.handle().clone(), data_dir.clone()) {
-                        Ok(s) => Some(s),
-                        Err(err) => {
-                            eprintln!("IPC server disabled: {err}");
-                            None
-                        }
-                    }
+            #[cfg(unix)]
+            let ipc_server_state = match ipc_server::start(app.handle().clone(), data_dir.clone()) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    eprintln!("IPC server disabled: {err}");
+                    None
                 }
             };
 
@@ -4485,6 +4642,17 @@ pub fn run() {
             }
             // Change #4: backfill baseline versions for any indexed file with no history yet.
             spawn_history_backfill(app.handle().clone());
+
+            // On Windows, cold-start .md file associations arrive via command-line arguments.
+            #[cfg(target_os = "windows")]
+            {
+                for arg in std::env::args().skip(1) {
+                    let p = PathBuf::from(&arg);
+                    if p.is_file() && is_markdown_path(&p) {
+                        handle_incoming_path_async(app.handle().clone(), p);
+                    }
+                }
+            }
 
             Ok(())
         })

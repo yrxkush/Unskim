@@ -1,7 +1,5 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,6 +12,7 @@ use md_core::ipc_proto::{
 };
 
 pub const APP_IDENTIFIER: &str = "dev.yrxkush.reader";
+#[cfg(unix)]
 const NON_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -30,20 +29,57 @@ pub struct IpcPaths {
 }
 
 impl IpcPaths {
-    pub fn default_macos() -> Result<Self, String> {
-        let home = std::env::var_os("HOME")
-            .ok_or_else(|| "HOME environment variable is not set.".to_string())?;
-        let dir = PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join(APP_IDENTIFIER)
-            .join("ipc");
-        Ok(Self {
-            sock: dir.join("unskim.sock"),
-            token: dir.join("unskim.token"),
-            pid: dir.join("unskim.pid"),
-            dir,
-        })
+    pub fn default_platform() -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var_os("HOME")
+                .ok_or_else(|| "HOME environment variable is not set.".to_string())?;
+            let dir = PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join(APP_IDENTIFIER)
+                .join("ipc");
+            Ok(Self {
+                sock: dir.join("unskim.sock"),
+                token: dir.join("unskim.token"),
+                pid: dir.join("unskim.pid"),
+                dir,
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let local_app_data = std::env::var_os("LOCALAPPDATA")
+                .or_else(|| std::env::var_os("APPDATA"))
+                .ok_or_else(|| "LOCALAPPDATA environment variable is not set.".to_string())?;
+            let dir = PathBuf::from(local_app_data)
+                .join(APP_IDENTIFIER)
+                .join("ipc");
+            let user_key = std::env::var("USERNAME")
+                .unwrap_or_else(|_| "user".to_string())
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect::<String>();
+            let pipe = PathBuf::from(format!(r"\\.\pipe\unskim-{user_key}"));
+            Ok(Self {
+                sock: pipe,
+                token: dir.join("unskim.token"),
+                pid: dir.join("unskim.pid"),
+                dir,
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let base = std::env::var_os("XDG_RUNTIME_DIR")
+                .or_else(|| std::env::var_os("HOME"))
+                .ok_or_else(|| "Could not determine IPC directory.".to_string())?;
+            let dir = PathBuf::from(base).join(APP_IDENTIFIER).join("ipc");
+            Ok(Self {
+                sock: dir.join("unskim.sock"),
+                token: dir.join("unskim.token"),
+                pid: dir.join("unskim.pid"),
+                dir,
+            })
+        }
     }
 }
 
@@ -71,8 +107,15 @@ impl ClientError {
     }
 }
 
+#[cfg(unix)]
+type IpcStream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type IpcStream = std::fs::File;
+
 /// Validates permissions and symlink safety before connecting or reading auth tokens.
+#[cfg(unix)]
 pub fn validate_ipc_security(paths: &IpcPaths) -> Result<(), ClientError> {
+    use std::os::unix::fs::MetadataExt;
     let current_uid = unsafe { getuid() };
 
     let dir_meta = fs::symlink_metadata(&paths.dir)
@@ -141,7 +184,30 @@ pub fn validate_ipc_security(paths: &IpcPaths) -> Result<(), ClientError> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn validate_ipc_security(paths: &IpcPaths) -> Result<(), ClientError> {
+    let dir_meta = fs::symlink_metadata(&paths.dir)
+        .map_err(|_| ClientError::new(EXIT_APP_UNREACHABLE, "Unskim IPC directory not found."))?;
+    if md_core::is_symlink_or_reparse_point(&dir_meta) || !dir_meta.is_dir() {
+        return Err(ClientError::new(
+            EXIT_AUTH_ERROR,
+            "Refusing unsafe IPC directory (reparse point or non-directory).",
+        ));
+    }
+    let tok_meta = fs::symlink_metadata(&paths.token)
+        .map_err(|_| ClientError::new(EXIT_AUTH_ERROR, "Unskim IPC token not found."))?;
+    if md_core::is_symlink_or_reparse_point(&tok_meta) || !tok_meta.is_file() {
+        return Err(ClientError::new(
+            EXIT_AUTH_ERROR,
+            "Refusing unsafe IPC token path (reparse point or non-file).",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn is_unix_socket(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
     (meta.mode() & 0o170000) == 0o140000
 }
 
@@ -162,12 +228,12 @@ fn read_token(token_path: &Path) -> Result<String, ClientError> {
 pub fn connect_or_launch(
     paths: &IpcPaths,
     allow_launch: bool,
-) -> Result<(UnixStream, String), ClientError> {
+) -> Result<(IpcStream, String), ClientError> {
     if let Ok(conn) = try_connect(paths) {
         return Ok(conn);
     }
 
-    // Surface unsafe perms/symlink errors immediately instead of trying to launch.
+    #[cfg(unix)]
     if paths.sock.exists() || fs::symlink_metadata(&paths.sock).is_ok() {
         validate_ipc_security(paths)?;
     }
@@ -191,19 +257,50 @@ pub fn connect_or_launch(
 
     Err(ClientError::new(
         EXIT_APP_UNREACHABLE,
-        "Launched Unskim, but its IPC socket did not become ready in time.",
+        "Launched Unskim, but its IPC transport did not become ready in time.",
     ))
 }
 
-fn try_connect(paths: &IpcPaths) -> Result<(UnixStream, String), ClientError> {
-    validate_ipc_security(paths)?;
-    let token = read_token(&paths.token)?;
-    let stream = UnixStream::connect(&paths.sock).map_err(|err| {
+#[cfg(unix)]
+fn open_stream(paths: &IpcPaths) -> Result<IpcStream, ClientError> {
+    std::os::unix::net::UnixStream::connect(&paths.sock).map_err(|err| {
         ClientError::new(
             EXIT_APP_UNREACHABLE,
             format!("Cannot connect to Unskim: {err}"),
         )
-    })?;
+    })
+}
+
+#[cfg(windows)]
+fn open_stream(paths: &IpcPaths) -> Result<IpcStream, ClientError> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&paths.sock)
+        {
+            Ok(file) => return Ok(file),
+            Err(err)
+                if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                return Err(ClientError::new(
+                    EXIT_APP_UNREACHABLE,
+                    format!("Cannot connect to Unskim named pipe: {err}"),
+                ));
+            }
+        }
+    }
+}
+
+fn try_connect(paths: &IpcPaths) -> Result<(IpcStream, String), ClientError> {
+    validate_ipc_security(paths)?;
+    let token = read_token(&paths.token)?;
+    let stream = open_stream(paths)?;
     Ok((stream, token))
 }
 
@@ -227,11 +324,36 @@ fn launch_app() -> Result<(), ClientError> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let exe_candidate = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("Unskim.exe")))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(|l| PathBuf::from(l).join("Unskim").join("Unskim.exe"))
+                    .filter(|p| p.is_file())
+            })
+            .ok_or_else(|| {
+                ClientError::new(
+                    EXIT_APP_UNREACHABLE,
+                    "Could not find Unskim.exe to auto-launch.",
+                )
+            })?;
+        Command::new(exe_candidate).spawn().map_err(|err| {
+            ClientError::new(
+                EXIT_APP_UNREACHABLE,
+                format!("Failed to launch Unskim.exe: {err}"),
+            )
+        })?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Err(ClientError::new(
             EXIT_APP_UNREACHABLE,
-            "Auto-launch is currently supported on macOS only.",
+            "Auto-launch is not supported on this platform.",
         ))
     }
 }
@@ -243,12 +365,15 @@ pub fn send_request_once(
     allow_launch: bool,
 ) -> Result<IpcEvent, ClientError> {
     let (mut stream, token) = connect_or_launch(paths, allow_launch)?;
-    stream
-        .set_read_timeout(Some(NON_WAIT_TIMEOUT))
-        .map_err(|err| ClientError::new(EXIT_ERROR, format!("Socket timeout error: {err}")))?;
-    stream
-        .set_write_timeout(Some(NON_WAIT_TIMEOUT))
-        .map_err(|err| ClientError::new(EXIT_ERROR, format!("Socket timeout error: {err}")))?;
+    #[cfg(unix)]
+    {
+        stream
+            .set_read_timeout(Some(NON_WAIT_TIMEOUT))
+            .map_err(|err| ClientError::new(EXIT_ERROR, format!("Socket timeout error: {err}")))?;
+        stream
+            .set_write_timeout(Some(NON_WAIT_TIMEOUT))
+            .map_err(|err| ClientError::new(EXIT_ERROR, format!("Socket timeout error: {err}")))?;
+    }
 
     let req = IpcRequest {
         protocol: IPC_PROTOCOL_VERSION,
@@ -299,12 +424,15 @@ pub fn send_review_and_wait(
     interrupted: &AtomicBool,
 ) -> Result<IpcEvent, ClientError> {
     let (mut stream, token) = connect_or_launch(paths, allow_launch)?;
-    stream
-        .set_read_timeout(Some(WAIT_POLL_INTERVAL))
-        .map_err(|err| ClientError::new(EXIT_ERROR, format!("Socket timeout error: {err}")))?;
-    stream
-        .set_write_timeout(Some(NON_WAIT_TIMEOUT))
-        .map_err(|err| ClientError::new(EXIT_ERROR, format!("Socket timeout error: {err}")))?;
+    #[cfg(unix)]
+    {
+        stream
+            .set_read_timeout(Some(WAIT_POLL_INTERVAL))
+            .map_err(|err| ClientError::new(EXIT_ERROR, format!("Socket timeout error: {err}")))?;
+        stream
+            .set_write_timeout(Some(NON_WAIT_TIMEOUT))
+            .map_err(|err| ClientError::new(EXIT_ERROR, format!("Socket timeout error: {err}")))?;
+    }
 
     let req_id = new_request_id();
     let req = IpcRequest {
@@ -386,13 +514,14 @@ pub fn send_review_and_wait(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
+                let _ = WAIT_POLL_INTERVAL;
                 continue;
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => {
                 return Err(ClientError::new(
                     EXIT_ERROR,
-                    format!("Socket read error: {err}"),
+                    format!("IPC read error: {err}"),
                 ));
             }
         }
@@ -400,8 +529,8 @@ pub fn send_review_and_wait(
 }
 
 fn send_cancel(paths: &IpcPaths, token: &str, req_id: &str) -> Result<(), ClientError> {
-    let mut stream = UnixStream::connect(&paths.sock)
-        .map_err(|err| ClientError::new(EXIT_APP_UNREACHABLE, err.to_string()))?;
+    let mut stream = open_stream(paths)?;
+    #[cfg(unix)]
     stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
     let cancel_req = IpcRequest {
         protocol: IPC_PROTOCOL_VERSION,
@@ -421,7 +550,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, ClientError>
     let mut limited = reader.take((MAX_IPC_FRAME_BYTES + 1) as u64);
     limited
         .read_until(b'\n', &mut buf)
-        .map_err(|err| ClientError::new(EXIT_ERROR, format!("Socket read error: {err}")))?;
+        .map_err(|err| ClientError::new(EXIT_ERROR, format!("IPC read error: {err}")))?;
     if buf.len() > MAX_IPC_FRAME_BYTES {
         return Err(ClientError::new(
             EXIT_ERROR,
@@ -431,6 +560,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, ClientError>
     Ok(buf)
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn getuid() -> u32;
 }

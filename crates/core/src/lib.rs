@@ -46,7 +46,8 @@ pub use reality::{
 };
 pub use registry::{
     FileId, FileRegistry, LocalImageTarget, OpenWithBytesResult, ReloadResult, is_markdown_path,
-    open_contained_regular_file, open_regular_file_nofollow, read_file_bytes_contained,
+    is_symlink_or_reparse_point, is_windows_reserved_device_name, open_contained_regular_file,
+    open_regular_file_nofollow, read_file_bytes_contained, strip_windows_verbatim_prefix,
 };
 pub use render::{
     Heading, LocalImageRef, MAX_PLAIN_TEXT_BYTES, MAX_RENDER_BYTES, RenderMode, RenderedDocument,
