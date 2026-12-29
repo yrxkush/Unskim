@@ -591,7 +591,7 @@ fn rewrite_and_inspect_ast<'a>(
                 match validate_relative_image_path(&raw_url) {
                     Ok((clean_rel, _mime)) => {
                         let id = local_images.len();
-                        let rel_path = clean_rel.to_string_lossy().into_owned();
+                        let rel_path = clean_rel.to_string_lossy().replace('\\', "/");
                         local_images.push(LocalImageRef {
                             id,
                             rel_path,

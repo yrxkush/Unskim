@@ -105,6 +105,9 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<(File, Metadata), CoreE
     if is_symlink_or_reparse_point(&pre_meta) {
         return Err(CoreError::PathOutsideRoot);
     }
+    if !pre_meta.is_file() {
+        return Err(CoreError::NotAFile);
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(target_os = "macos")]
