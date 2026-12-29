@@ -2564,9 +2564,9 @@ async fn check_file_reality(
         let content_hash = blake3_hex(&bytes);
         let base_stamp = compute_repo_stamp(&target.project_root);
         let cache_stamp = if use_symbols {
-            format!("{base_stamp}:v2:sym")
+            format!("{base_stamp}:v3:sym")
         } else {
-            format!("{base_stamp}:v2:nosym")
+            format!("{base_stamp}:v3:nosym")
         };
 
         if !refresh

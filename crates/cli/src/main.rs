@@ -12,8 +12,8 @@ use md_core::ipc_proto::{
     InboxParams, IpcProvenance, OpenParams, ReviewResultPayload, format_review_markdown,
 };
 use md_core::{
-    IGNORED_DIRS, RealityReport, RealitySeverity, SymbolIndex, TriageLevel, blake3_hex,
-    check_document_reality, classify_document, is_markdown_path,
+    IGNORED_DIRS, RealityContext, RealityReport, RealitySeverity, SymbolIndex, TriageLevel,
+    blake3_hex, classify_document, is_markdown_path,
 };
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -99,10 +99,13 @@ fn print_usage() {
                         [--prompt <text>] [--no-launch]
   unskim review <file.md> [same flags as open --wait]
   unskim inbox [--filter all|decision|fyi|pinned|archived|awaiting]
-  unskim check <file.md> [--root <dir>] [--strict] [--symbols] [--format json|text]
-  unskim check-dir <dir> [--root <dir>] [--strict] [--symbols] [--format json|text]
+               [--format json|text] [--no-launch]
+  unskim check <file.md> [--root <dir>] [--strict] [--include-bare]
+                         [--symbols] [--format json|text]
+  unskim check-dir <dir> [--root <dir>] [--strict] [--include-bare]
+                         [--symbols] [--format json|text]
   unskim hook <claude-post-tool|claude-stop|codex-notify|cursor>
-              [--wait] [--best-effort] [--format json|markdown] [--timeout <sec>]
+              [--wait] [--best-effort] [--no-launch] [--format json|markdown] [--timeout <sec>]
   unskim status
   unskim doctor
   unskim debug
@@ -290,6 +293,7 @@ fn cmd_open_or_review(args: &[String], force_wait: bool) -> Result<i32, client::
 
 fn cmd_inbox(args: &[String]) -> Result<i32, client::ClientError> {
     let mut filter: Option<String> = None;
+    let mut format = "json".to_string();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -297,9 +301,19 @@ fn cmd_inbox(args: &[String]) -> Result<i32, client::ClientError> {
                 i += 1;
                 filter = Some(require_arg(args, i, "--filter")?);
             }
+            "--no-launch" => {
+                // `inbox` never auto-launches the app; accepted for flag consistency.
+            }
             "--format" => {
                 i += 1;
-                let _ = require_arg(args, i, "--format")?;
+                let raw = require_arg(args, i, "--format")?;
+                if raw != "json" && raw != "text" {
+                    return Err(client::ClientError::new(
+                        EXIT_ERROR,
+                        "Expected --format json|text.",
+                    ));
+                }
+                format = raw;
             }
             other => {
                 return Err(client::ClientError::new(
@@ -316,18 +330,65 @@ fn cmd_inbox(args: &[String]) -> Result<i32, client::ClientError> {
         .map_err(|err| client::ClientError::new(EXIT_ERROR, err.to_string()))?;
     let evt = client::send_request_once(&paths, "inbox", params, false)?;
     if let Some(payload) = evt.payload {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
-        );
+        if format == "text" {
+            print_inbox_text(&payload);
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            );
+        }
     }
     Ok(EXIT_OK)
+}
+
+fn print_inbox_text(payload: &serde_json::Value) {
+    let unread = payload
+        .get("unreadCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let changed = payload
+        .get("changedCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let decision = payload
+        .get("decisionCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let awaiting = payload
+        .get("awaitingCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    println!("inbox: unread={unread} changed={changed} decision={decision} awaiting={awaiting}");
+    if let Some(items) = payload.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            let id = item.get("fileId").and_then(|v| v.as_i64()).unwrap_or(0);
+            let rel = item.get("relPath").and_then(|v| v.as_str()).unwrap_or("");
+            let proj = item
+                .get("projectName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            let triage = item
+                .get("triageLevel")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            let review = item
+                .get("reviewState")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            println!(
+                "  #{id:<4} [{status:<7} triage={triage:<8} review={review:<8}] {proj} / {rel}"
+            );
+        }
+    }
 }
 
 fn cmd_check(args: &[String]) -> Result<i32, client::ClientError> {
     let mut file_arg: Option<String> = None;
     let mut root_arg: Option<String> = None;
     let mut strict = false;
+    let mut include_bare = false;
     let mut with_symbols = false;
     let mut format = "json".to_string();
 
@@ -339,6 +400,7 @@ fn cmd_check(args: &[String]) -> Result<i32, client::ClientError> {
                 root_arg = Some(require_arg(args, i, "--root")?);
             }
             "--strict" => strict = true,
+            "--include-bare" => include_bare = true,
             "--symbols" => with_symbols = true,
             "--no-symbols" => with_symbols = false,
             "--format" => {
@@ -397,7 +459,8 @@ fn cmd_check(args: &[String]) -> Result<i32, client::ClientError> {
     let hash = blake3_hex(&bytes);
     let md = String::from_utf8_lossy(&bytes);
     let sym_idx = with_symbols.then(|| SymbolIndex::build(&root));
-    let report = check_document_reality(&root, &rel_path, &md, &hash, sym_idx.as_ref());
+    let mut ctx = RealityContext::new(&root, sym_idx.as_ref());
+    let report = ctx.check(&rel_path, &md, &hash);
     let triage = classify_document(&rel_path, &md, None);
 
     if format == "text" {
@@ -412,7 +475,14 @@ fn cmd_check(args: &[String]) -> Result<i32, client::ClientError> {
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     }
 
-    if strict && (report.missing_paths > 0 || report.unknown_scripts > 0) {
+    let strict_hits = report.missing_paths
+        + report.unknown_scripts
+        + if include_bare {
+            report.unresolved_names
+        } else {
+            0
+        };
+    if strict && strict_hits > 0 {
         Ok(EXIT_CHANGES_REQUESTED)
     } else {
         Ok(EXIT_OK)
@@ -423,6 +493,7 @@ fn severity_tag(sev: RealitySeverity) -> &'static str {
     match sev {
         RealitySeverity::OutOfRoot => "OUT_OF_ROOT",
         RealitySeverity::MissingPath => "MISSING",
+        RealitySeverity::UnresolvedName => "UNRESOLVED",
         RealitySeverity::AmbiguousPath => "AMBIGUOUS",
         RealitySeverity::LineOutOfRange => "LINE",
         RealitySeverity::UnknownScript => "SCRIPT",
@@ -433,8 +504,9 @@ fn severity_tag(sev: RealitySeverity) -> &'static str {
 fn print_check_text(rel_path: &str, triage: &md_core::TriageResult, report: &RealityReport) {
     let warnings = report.missing_paths + report.unknown_scripts;
     println!(
-        "{rel_path}  [warnings={warnings} missing={} ambiguous={} line={} script={} symbol={} triage={:?}]",
+        "{rel_path}  [warnings={warnings} missing={} bare={} ambiguous={} line={} script={} symbol={} triage={:?}]",
         report.missing_paths,
+        report.unresolved_names,
         report.ambiguous_paths,
         report.line_errors,
         report.unknown_scripts,
@@ -590,6 +662,7 @@ fn cmd_check_dir(args: &[String]) -> Result<i32, client::ClientError> {
     let mut dir_arg: Option<String> = None;
     let mut root_arg: Option<String> = None;
     let mut strict = false;
+    let mut include_bare = false;
     let mut with_symbols = false;
     let mut format = "text".to_string();
 
@@ -601,7 +674,9 @@ fn cmd_check_dir(args: &[String]) -> Result<i32, client::ClientError> {
                 root_arg = Some(require_arg(args, i, "--root")?);
             }
             "--strict" => strict = true,
+            "--include-bare" => include_bare = true,
             "--symbols" => with_symbols = true,
+            "--no-symbols" => with_symbols = false,
             "--format" => {
                 i += 1;
                 let raw = require_arg(args, i, "--format")?;
@@ -655,8 +730,11 @@ fn cmd_check_dir(args: &[String]) -> Result<i32, client::ClientError> {
     let mut files = Vec::new();
     collect_markdown_files_in_dir(&canon_dir, &mut files, 500);
     let sym_idx = with_symbols.then(|| SymbolIndex::build(&root));
+    // Build repository context once and reuse file index, manifests, and line cache across all docs.
+    let mut ctx = RealityContext::new(&root, sym_idx.as_ref());
 
     let mut total_warnings = 0usize;
+    let mut total_unresolved = 0usize;
     let mut total_ambiguous = 0usize;
     let mut total_symbols = 0usize;
     let mut json_rows = Vec::new();
@@ -671,9 +749,10 @@ fn cmd_check_dir(args: &[String]) -> Result<i32, client::ClientError> {
             .strip_prefix(&root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| file.to_string_lossy().into_owned());
-        let report = check_document_reality(&root, &rel_path, &md, &hash, sym_idx.as_ref());
+        let report = ctx.check(&rel_path, &md, &hash);
         let triage = classify_document(&rel_path, &md, None);
         total_warnings += report.missing_paths + report.unknown_scripts;
+        total_unresolved += report.unresolved_names;
         total_ambiguous += report.ambiguous_paths;
         total_symbols += report.unknown_symbols;
 
@@ -692,9 +771,10 @@ fn cmd_check_dir(args: &[String]) -> Result<i32, client::ClientError> {
 
     if format == "text" {
         println!(
-            "summary: files={} warnings={} ambiguous={} symbols={}",
+            "summary: files={} warnings={} bare={} ambiguous={} symbols={}",
             files.len(),
             total_warnings,
+            total_unresolved,
             total_ambiguous,
             total_symbols
         );
@@ -706,6 +786,7 @@ fn cmd_check_dir(args: &[String]) -> Result<i32, client::ClientError> {
                 "root": root.to_string_lossy(),
                 "fileCount": files.len(),
                 "totalWarnings": total_warnings,
+                "totalUnresolved": total_unresolved,
                 "totalAmbiguous": total_ambiguous,
                 "totalSymbols": total_symbols,
                 "files": json_rows,
@@ -714,7 +795,8 @@ fn cmd_check_dir(args: &[String]) -> Result<i32, client::ClientError> {
         );
     }
 
-    if strict && total_warnings > 0 {
+    let strict_hits = total_warnings + if include_bare { total_unresolved } else { 0 };
+    if strict && strict_hits > 0 {
         Ok(EXIT_CHANGES_REQUESTED)
     } else {
         Ok(EXIT_OK)
@@ -796,6 +878,7 @@ fn cmd_hook(args: &[String]) -> Result<i32, client::ClientError> {
     };
     let mut wait = false;
     let mut best_effort = false;
+    let mut allow_launch = true;
     let mut timeout_secs: u64 = 0;
     let mut format = "markdown".to_string();
 
@@ -804,17 +887,24 @@ fn cmd_hook(args: &[String]) -> Result<i32, client::ClientError> {
         match args[i].as_str() {
             "--wait" => wait = true,
             "--best-effort" => best_effort = true,
+            "--no-launch" => allow_launch = false,
             "--timeout" => {
                 i += 1;
                 let raw = require_arg(args, i, "--timeout")?;
-                timeout_secs = raw.parse::<u64>().unwrap_or(0);
+                timeout_secs = raw.parse::<u64>().map_err(|_| {
+                    client::ClientError::new(EXIT_ERROR, "Invalid --timeout value.")
+                })?;
             }
             "--format" => {
                 i += 1;
                 let raw = require_arg(args, i, "--format")?;
-                if raw == "json" || raw == "markdown" {
-                    format = raw;
+                if raw != "json" && raw != "markdown" {
+                    return Err(client::ClientError::new(
+                        EXIT_ERROR,
+                        "Expected --format json|markdown.",
+                    ));
                 }
+                format = raw;
             }
             other => {
                 return Err(client::ClientError::new(
@@ -876,9 +966,15 @@ fn cmd_hook(args: &[String]) -> Result<i32, client::ClientError> {
         let params_val = serde_json::to_value(&params)
             .map_err(|err| client::ClientError::new(EXIT_ERROR, err.to_string()))?;
         let res = if wait {
-            client::send_review_and_wait(&paths, params_val, true, timeout_secs, &INTERRUPTED)
+            client::send_review_and_wait(
+                &paths,
+                params_val,
+                allow_launch,
+                timeout_secs,
+                &INTERRUPTED,
+            )
         } else {
-            client::send_request_once(&paths, "open", params_val, true)
+            client::send_request_once(&paths, "open", params_val, allow_launch)
         };
         match res {
             Ok(evt) if wait => {

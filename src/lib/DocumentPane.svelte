@@ -13,6 +13,7 @@
   import Maximize2 from "@lucide/svelte/icons/maximize-2";
   import Minimize2 from "@lucide/svelte/icons/minimize-2";
   import Minus from "@lucide/svelte/icons/minus";
+  import MoreHorizontal from "@lucide/svelte/icons/more-horizontal";
   import Pencil from "@lucide/svelte/icons/pencil";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
@@ -210,6 +211,10 @@
   let provExpanded = $state(false);
   let pendingRevertHunkIdx = $state<number | null>(null);
   let expandedSectionIds = $state<Set<number>>(new Set());
+  let toolbarMenuOpen = $state(false);
+  let toolbarMenuWrapEl = $state<HTMLDivElement | null>(null);
+  let toolbarMenuEl = $state<HTMLDivElement | null>(null);
+  let toolbarMoreBtnEl = $state<HTMLButtonElement | null>(null);
 
   let lastPlainDocKey = "";
   let lastRestoredIdentity = "";
@@ -261,6 +266,8 @@
   );
   let outlineAsPopover = $derived(contentRowWidth > 0 && contentRowWidth < 660);
   let realityAsPopover = $derived(contentRowWidth > 0 && contentRowWidth < 740);
+  let isNarrowPane = $derived(paneWidth > 0 && paneWidth < 520);
+  let isUltraNarrowPane = $derived(paneWidth > 0 && paneWidth < 380);
   let latestProv = $derived(
     pane.provenance && pane.provenance.length > 0 ? pane.provenance[0] : null,
   );
@@ -268,6 +275,23 @@
     pane.realityReport
       ? pane.realityReport.missingPaths + pane.realityReport.unknownScripts
       : 0,
+  );
+  let actionableRealityFindings = $derived(
+    (pane.realityReport?.findings ?? []).filter(
+      (f) =>
+        f.severity === "outOfRoot" ||
+        f.severity === "missingPath" ||
+        f.severity === "lineOutOfRange" ||
+        f.severity === "unknownScript",
+    ),
+  );
+  let informationalRealityFindings = $derived(
+    (pane.realityReport?.findings ?? []).filter(
+      (f) =>
+        f.severity === "ambiguousPath" ||
+        f.severity === "unresolvedName" ||
+        f.severity === "unknownSymbol",
+    ),
   );
   let realityVisible = $derived(
     Boolean(pane.showReality) && pane.indexedFileId !== null,
@@ -278,6 +302,8 @@
         return "Outside project";
       case "missingPath":
         return "Missing path";
+      case "unresolvedName":
+        return "Bare name";
       case "ambiguousPath":
         return "Ambiguous";
       case "lineOutOfRange":
@@ -288,6 +314,34 @@
         return "Not yet in repo";
     }
   };
+  function closeToolbarMenu(restoreFocus = false): void {
+    toolbarMenuOpen = false;
+    if (restoreFocus) {
+      toolbarMoreBtnEl?.focus();
+    }
+  }
+  function handleToolbarMenuKeydown(event: KeyboardEvent): void {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeToolbarMenu(true);
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const menu = toolbarMenuEl;
+    if (!menu) return;
+    const items = Array.from(
+      menu.querySelectorAll<HTMLButtonElement>("button[role='menuitem']:not(:disabled)"),
+    );
+    if (items.length === 0) return;
+    event.preventDefault();
+    const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+    const nextIdx =
+      event.key === "ArrowDown"
+        ? (cur + 1 + items.length) % items.length
+        : (cur - 1 + items.length) % items.length;
+    items[nextIdx]?.focus();
+  }
   let wordCount = $derived.by(() => {
     if (isEditing) {
       const txt = pane.editorCurrentText.trim();
@@ -455,6 +509,32 @@
     if (body) ro.observe(body);
     if (row && row !== body) ro.observe(row);
     return () => ro.disconnect();
+  });
+
+  // Close the responsive toolbar overflow menu when widening or clicking outside.
+  $effect(() => {
+    if (!isNarrowPane && toolbarMenuOpen) {
+      toolbarMenuOpen = false;
+    }
+  });
+
+  $effect(() => {
+    if (!toolbarMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (toolbarMenuWrapEl && !toolbarMenuWrapEl.contains(e.target as Node)) {
+        toolbarMenuOpen = false;
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    void tick().then(() => {
+      const first = toolbarMenuEl?.querySelector<HTMLButtonElement>(
+        "button[role='menuitem']:not(:disabled)",
+      );
+      first?.focus();
+    });
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
   });
 
   // Reset plain-text expansion when switching documents.
@@ -848,27 +928,29 @@
         <GripVertical size={16} strokeWidth={1.75} />
       </button>
 
-      <button
-        type="button"
-        class="icon-btn"
-        disabled={!canGoBack}
-        aria-label="Back"
-        data-tooltip
-        onclick={() => onBack?.(pane.paneId)}
-      >
-        <ChevronLeft size={16} strokeWidth={1.75} />
-      </button>
+      {#if !isUltraNarrowPane}
+        <button
+          type="button"
+          class="icon-btn"
+          disabled={!canGoBack}
+          aria-label="Back"
+          data-tooltip
+          onclick={() => onBack?.(pane.paneId)}
+        >
+          <ChevronLeft size={16} strokeWidth={1.75} />
+        </button>
 
-      <button
-        type="button"
-        class="icon-btn"
-        disabled={!canGoForward}
-        aria-label="Forward"
-        data-tooltip
-        onclick={() => onForward?.(pane.paneId)}
-      >
-        <ChevronRight size={16} strokeWidth={1.75} />
-      </button>
+        <button
+          type="button"
+          class="icon-btn"
+          disabled={!canGoForward}
+          aria-label="Forward"
+          data-tooltip
+          onclick={() => onForward?.(pane.paneId)}
+        >
+          <ChevronRight size={16} strokeWidth={1.75} />
+        </button>
+      {/if}
 
       <div class="pane-title-group" title={pathTooltip}>
         <span class="pane-filename">{displayName}</span>
@@ -927,18 +1009,20 @@
         </button>
       {/if}
 
-      <button
-        type="button"
-        class={["icon-btn", { active: Boolean(pane.showOutline) }]}
-        disabled={outlineHeadings.length === 0 || isEditing}
-        aria-label="Outline"
-        aria-pressed={Boolean(pane.showOutline)}
-        title="Outline (⌘⇧L)"
-        data-tooltip
-        onclick={() => onToggleOutline?.(pane.paneId)}
-      >
-        <ListTree size={16} strokeWidth={1.75} />
-      </button>
+      {#if !isNarrowPane}
+        <button
+          type="button"
+          class={["icon-btn", { active: Boolean(pane.showOutline) }]}
+          disabled={outlineHeadings.length === 0 || isEditing}
+          aria-label="Outline"
+          aria-pressed={Boolean(pane.showOutline)}
+          title="Outline (⌘⇧L)"
+          data-tooltip
+          onclick={() => onToggleOutline?.(pane.paneId)}
+        >
+          <ListTree size={16} strokeWidth={1.75} />
+        </button>
+      {/if}
 
       <button
         type="button"
@@ -952,38 +1036,40 @@
         <Pencil size={16} strokeWidth={1.75} />
       </button>
 
-      <button
-        type="button"
-        class="icon-btn"
-        disabled={pane.indexedFileId === null}
-        aria-label="History"
-        data-tooltip
-        onclick={() => onOpenHistory?.(pane.paneId)}
-      >
-        <History size={16} strokeWidth={1.75} />
-      </button>
+      {#if !isNarrowPane}
+        <button
+          type="button"
+          class="icon-btn"
+          disabled={pane.indexedFileId === null}
+          aria-label="History"
+          data-tooltip
+          onclick={() => onOpenHistory?.(pane.paneId)}
+        >
+          <History size={16} strokeWidth={1.75} />
+        </button>
 
-      <button
-        type="button"
-        class="icon-btn"
-        disabled={!pane.document}
-        aria-label="Share"
-        title="Share, export, or print"
-        data-tooltip
-        onclick={(e) => onShare?.(pane.paneId, e)}
-      >
-        <Share size={16} strokeWidth={1.75} />
-      </button>
+        <button
+          type="button"
+          class="icon-btn"
+          disabled={!pane.document}
+          aria-label="Share"
+          title="Share, export, or print"
+          data-tooltip
+          onclick={(e) => onShare?.(pane.paneId, e)}
+        >
+          <Share size={16} strokeWidth={1.75} />
+        </button>
 
-      <button
-        type="button"
-        class="icon-btn"
-        aria-label="Open in editor"
-        data-tooltip
-        onclick={() => onOpenExternal?.(pane.paneId)}
-      >
-        <SquarePen size={16} strokeWidth={1.75} />
-      </button>
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Open in editor"
+          data-tooltip
+          onclick={() => onOpenExternal?.(pane.paneId)}
+        >
+          <SquarePen size={16} strokeWidth={1.75} />
+        </button>
+      {/if}
 
       <button
         type="button"
@@ -1000,15 +1086,147 @@
         {/if}
       </button>
 
-      <button
-        type="button"
-        class="icon-btn"
-        aria-label="Minimize pane"
-        data-tooltip
-        onclick={() => onMinimize?.(pane.paneId)}
-      >
-        <Minus size={16} strokeWidth={1.75} />
-      </button>
+      {#if !isUltraNarrowPane}
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Minimize pane"
+          data-tooltip
+          onclick={() => onMinimize?.(pane.paneId)}
+        >
+          <Minus size={16} strokeWidth={1.75} />
+        </button>
+      {/if}
+
+      {#if isNarrowPane}
+        <div class="toolbar-overflow-wrap" bind:this={toolbarMenuWrapEl}>
+          <button
+            bind:this={toolbarMoreBtnEl}
+            type="button"
+            class={["icon-btn", { active: toolbarMenuOpen }]}
+            aria-label="More pane actions"
+            aria-haspopup="menu"
+            aria-expanded={toolbarMenuOpen}
+            title="More actions"
+            data-tooltip
+            onclick={() => (toolbarMenuOpen = !toolbarMenuOpen)}
+          >
+            <MoreHorizontal size={16} strokeWidth={1.75} />
+          </button>
+
+          {#if toolbarMenuOpen}
+            <div
+              bind:this={toolbarMenuEl}
+              class="toolbar-overflow-menu"
+              role="menu"
+              tabindex="-1"
+              aria-label="Pane actions"
+              onkeydown={handleToolbarMenuKeydown}
+            >
+              {#if isUltraNarrowPane}
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="toolbar-menu-item"
+                  disabled={!canGoBack}
+                  onclick={() => {
+                    closeToolbarMenu();
+                    onBack?.(pane.paneId);
+                  }}
+                >
+                  <ChevronLeft size={14} strokeWidth={1.75} />
+                  <span>Back</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="toolbar-menu-item"
+                  disabled={!canGoForward}
+                  onclick={() => {
+                    closeToolbarMenu();
+                    onForward?.(pane.paneId);
+                  }}
+                >
+                  <ChevronRight size={14} strokeWidth={1.75} />
+                  <span>Forward</span>
+                </button>
+                <div class="toolbar-menu-sep" role="separator"></div>
+              {/if}
+
+              <button
+                type="button"
+                role="menuitem"
+                class="toolbar-menu-item"
+                disabled={outlineHeadings.length === 0 || isEditing}
+                onclick={() => {
+                  closeToolbarMenu();
+                  onToggleOutline?.(pane.paneId);
+                }}
+              >
+                <ListTree size={14} strokeWidth={1.75} />
+                <span>{pane.showOutline ? "Hide outline" : "Outline"}</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                class="toolbar-menu-item"
+                disabled={pane.indexedFileId === null}
+                onclick={() => {
+                  closeToolbarMenu();
+                  onOpenHistory?.(pane.paneId);
+                }}
+              >
+                <History size={14} strokeWidth={1.75} />
+                <span>History</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                class="toolbar-menu-item"
+                disabled={!pane.document}
+                onclick={(e) => {
+                  closeToolbarMenu();
+                  onShare?.(pane.paneId, e);
+                }}
+              >
+                <Share size={14} strokeWidth={1.75} />
+                <span>Share or export PDF…</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                class="toolbar-menu-item"
+                onclick={() => {
+                  closeToolbarMenu();
+                  onOpenExternal?.(pane.paneId);
+                }}
+              >
+                <SquarePen size={14} strokeWidth={1.75} />
+                <span>Open in editor</span>
+              </button>
+
+              {#if isUltraNarrowPane}
+                <div class="toolbar-menu-sep" role="separator"></div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="toolbar-menu-item"
+                  onclick={() => {
+                    closeToolbarMenu();
+                    onMinimize?.(pane.paneId);
+                  }}
+                >
+                  <Minus size={14} strokeWidth={1.75} />
+                  <span>Minimize pane</span>
+                </button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
 
       <button
         type="button"
@@ -1836,14 +2054,17 @@
             {#if pane.realityReport.missingPaths > 0}
               <span>{pane.realityReport.missingPaths} missing</span>
             {/if}
-            {#if (pane.realityReport.ambiguousPaths ?? 0) > 0}
-              <span>{pane.realityReport.ambiguousPaths} ambiguous</span>
+            {#if pane.realityReport.unknownScripts > 0}
+              <span>{pane.realityReport.unknownScripts} script</span>
             {/if}
             {#if pane.realityReport.lineErrors > 0}
               <span>{pane.realityReport.lineErrors} line</span>
             {/if}
-            {#if pane.realityReport.unknownScripts > 0}
-              <span>{pane.realityReport.unknownScripts} script</span>
+            {#if (pane.realityReport.unresolvedNames ?? 0) > 0}
+              <span>{pane.realityReport.unresolvedNames} bare</span>
+            {/if}
+            {#if (pane.realityReport.ambiguousPaths ?? 0) > 0}
+              <span>{pane.realityReport.ambiguousPaths} ambiguous</span>
             {/if}
             {#if pane.realityReport.unknownSymbols > 0}
               <span>{pane.realityReport.unknownSymbols} symbol</span>
@@ -1852,29 +2073,67 @@
           {#if pane.realityReport.symbolsSkipped}
             <p class="reality-note">Symbol check skipped: {pane.realityReport.symbolsSkipped}</p>
           {/if}
-          <ul class="reality-list">
-            {#each pane.realityReport.findings as f, idx (`${f.severity}-${f.line}-${f.token}-${idx}`)}
-              <li class={["reality-item", `sev-${f.severity}`]}>
-                <div class="reality-item-top">
-                  <span class="reality-sev">{realitySeverityLabel(f.severity)}</span>
-                  {#if f.line > 0 && onJumpToSourceLine}
-                    <button
-                      type="button"
-                      class="reality-jump-btn"
-                      onclick={() => onJumpToSourceLine(pane.paneId, f.line)}
-                    >
-                      Line {f.line}
-                    </button>
+          {#if actionableRealityFindings.length === 0}
+            <p class="reality-clean">No broken paths or unknown scripts.</p>
+          {:else}
+            <ul class="reality-list">
+              {#each actionableRealityFindings as f, idx (`${f.severity}-${f.line}-${f.token}-${idx}`)}
+                <li class={["reality-item", `sev-${f.severity}`]}>
+                  <div class="reality-item-top">
+                    <span class="reality-sev">{realitySeverityLabel(f.severity)}</span>
+                    {#if f.line > 0 && onJumpToSourceLine}
+                      <button
+                        type="button"
+                        class="reality-jump-btn"
+                        onclick={() => onJumpToSourceLine(pane.paneId, f.line)}
+                      >
+                        Line {f.line}
+                      </button>
+                    {/if}
+                  </div>
+                  <code class="reality-token">{f.token}</code>
+                  <p class="reality-msg">{f.message}</p>
+                  {#if f.suggestion}
+                    <p class="reality-sugg">Did you mean <code>{f.suggestion}</code>?</p>
                   {/if}
-                </div>
-                <code class="reality-token">{f.token}</code>
-                <p class="reality-msg">{f.message}</p>
-                {#if f.suggestion}
-                  <p class="reality-sugg">Did you mean <code>{f.suggestion}</code>?</p>
-                {/if}
-              </li>
-            {/each}
-          </ul>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          {#if informationalRealityFindings.length > 0}
+            <details
+              class="reality-info-details"
+              open={actionableRealityFindings.length === 0}
+            >
+              <summary class="reality-info-summary">
+                {informationalRealityFindings.length} informational
+                {informationalRealityFindings.length === 1 ? "note" : "notes"}
+              </summary>
+              <ul class="reality-list">
+                {#each informationalRealityFindings as f, idx (`${f.severity}-${f.line}-${f.token}-${idx}`)}
+                  <li class={["reality-item", `sev-${f.severity}`]}>
+                    <div class="reality-item-top">
+                      <span class="reality-sev">{realitySeverityLabel(f.severity)}</span>
+                      {#if f.line > 0 && onJumpToSourceLine}
+                        <button
+                          type="button"
+                          class="reality-jump-btn"
+                          onclick={() => onJumpToSourceLine(pane.paneId, f.line)}
+                        >
+                          Line {f.line}
+                        </button>
+                      {/if}
+                    </div>
+                    <code class="reality-token">{f.token}</code>
+                    <p class="reality-msg">{f.message}</p>
+                    {#if f.suggestion}
+                      <p class="reality-sugg">Did you mean <code>{f.suggestion}</code>?</p>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            </details>
+          {/if}
         {/if}
       </div>
     </aside>
@@ -2129,8 +2388,86 @@
   }
 
   .reality-item.sev-ambiguousPath,
+  .reality-item.sev-unresolvedName,
   .reality-item.sev-unknownSymbol {
     border-left: 3px solid var(--muted);
+  }
+
+  .reality-info-details {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .reality-info-summary {
+    cursor: pointer;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    user-select: none;
+    padding: 4px 2px;
+  }
+
+  .reality-info-details[open] .reality-info-summary {
+    margin-bottom: 4px;
+  }
+
+  .toolbar-overflow-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .toolbar-overflow-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    min-width: 184px;
+    padding: 4px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--reader);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    z-index: 40;
+  }
+
+  .toolbar-menu-item {
+    appearance: none;
+    width: 100%;
+    height: 28px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--ui-font);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .toolbar-menu-item:hover:not(:disabled),
+  .toolbar-menu-item:focus-visible:not(:disabled) {
+    background: var(--selected);
+    outline: none;
+  }
+
+  .toolbar-menu-item:disabled {
+    color: var(--muted);
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .toolbar-menu-sep {
+    height: 1px;
+    margin: 4px 4px;
+    background: var(--line);
   }
 
   .reality-item-top {
@@ -2221,7 +2558,7 @@
 
   .pane-title-group {
     flex: 1;
-    min-width: 0;
+    min-width: 64px;
     display: flex;
     align-items: center;
     gap: 8px;

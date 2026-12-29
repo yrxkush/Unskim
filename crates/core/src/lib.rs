@@ -41,8 +41,8 @@ pub use provenance::{
     read_sidecar_provenance, summarize_provenance,
 };
 pub use reality::{
-    RealityFinding, RealityReport, RealitySeverity, SymbolIndex, check_document_reality,
-    compute_repo_stamp,
+    RealityContext, RealityFinding, RealityReport, RealitySeverity, SymbolIndex,
+    check_document_reality, compute_repo_stamp,
 };
 pub use registry::{
     FileId, FileRegistry, LocalImageTarget, OpenWithBytesResult, ReloadResult, is_markdown_path,

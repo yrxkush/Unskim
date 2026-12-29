@@ -99,6 +99,8 @@ impl IpcProvenance {
 #[serde(rename_all = "camelCase")]
 pub struct IpcRealitySummary {
     pub missing_paths: usize,
+    #[serde(default)]
+    pub unresolved_names: usize,
     pub ambiguous_paths: usize,
     pub unknown_scripts: usize,
     pub unknown_symbols: usize,

@@ -338,12 +338,10 @@
     >
       <div class="timeline-spacer" style:height={`${offsets.total}px`}>
         {#each flatItems.slice(visibleRange.start, visibleRange.end) as item, relIdx (item.key)}
-          {@const idx = visibleRange.start + relIdx}
-          {@const topPx = offsets.list[idx]}
           {#if item.kind === "day"}
             <div
               class="tl-day"
-              style:top={`${topPx}px`}
+              style:top={`${offsets.list[visibleRange.start + relIdx]}px`}
               style:height={`${item.height}px`}
             >
               <svg class="tl-svg" width="24" height={item.height} aria-hidden="true">
@@ -354,33 +352,29 @@
               <span class="tl-day-label">{item.label}</span>
             </div>
           {:else if item.kind === "file"}
-            {@const entry = item.entry}
-            {@const cy = Math.round(item.height / 2)}
-            {@const isSelected = cursorKey === item.key || selectedFileId === entry.fileId}
-            {@const displayName = formatDisplayFileName(entry.fileName, entry.relPath, entry.projectName)}
             <div
-              class={["tl-file", { selected: isSelected, flashing: item.flashing, narrow: isNarrow }]}
-              style:top={`${topPx}px`}
+              class={["tl-file", { selected: cursorKey === item.key || selectedFileId === item.entry.fileId, flashing: item.flashing, narrow: isNarrow }]}
+              style:top={`${offsets.list[visibleRange.start + relIdx]}px`}
               style:height={`${item.height}px`}
               role="option"
-              aria-selected={isSelected}
-              data-file-id={entry.fileId}
+              aria-selected={cursorKey === item.key || selectedFileId === item.entry.fileId}
+              data-file-id={item.entry.fileId}
             >
               <svg class="tl-svg" width="24" height={item.height} aria-hidden="true">
                 {#if !item.isFirst}
-                  <line x1="12" y1="0" x2="12" y2={cy} stroke="var(--line)" stroke-width="1.5" />
+                  <line x1="12" y1="0" x2="12" y2={Math.round(item.height / 2)} stroke="var(--line)" stroke-width="1.5" />
                 {/if}
                 {#if !item.isLast || item.expanded}
-                  <line x1="12" y1={cy} x2="12" y2={item.height} stroke="var(--line)" stroke-width="1.5" />
+                  <line x1="12" y1={Math.round(item.height / 2)} x2="12" y2={item.height} stroke="var(--line)" stroke-width="1.5" />
                 {/if}
                 {#if item.expanded}
-                  <line x1="12" y1={cy} x2="24" y2={item.height} stroke="var(--line)" stroke-width="1.5" />
+                  <line x1="12" y1={Math.round(item.height / 2)} x2="24" y2={item.height} stroke="var(--line)" stroke-width="1.5" />
                 {/if}
                 <circle
                   cx="12"
-                  cy={cy}
+                  cy={Math.round(item.height / 2)}
                   r="4"
-                  fill={entry.status === "changed" || entry.status === "unread" ? "var(--accent)" : "var(--muted)"}
+                  fill={item.entry.status === "changed" || item.entry.status === "unread" ? "var(--accent)" : "var(--muted)"}
                 />
               </svg>
 
@@ -390,11 +384,11 @@
                     <button
                       type="button"
                       class="tl-expand-btn"
-                      aria-label={item.expanded ? `Collapse ${displayName}` : `Expand ${displayName}`}
+                      aria-label={item.expanded ? `Collapse ${formatDisplayFileName(item.entry.fileName, item.entry.relPath, item.entry.projectName)}` : `Expand ${formatDisplayFileName(item.entry.fileName, item.entry.relPath, item.entry.projectName)}`}
                       aria-expanded={item.expanded}
                       onclick={(e) => {
                         e.stopPropagation();
-                        toggleExpand(entry.fileId);
+                        toggleExpand(item.entry.fileId);
                       }}
                     >
                       {#if item.expanded}
@@ -406,35 +400,35 @@
                   {/if}
                   <button
                     type="button"
-                    class={["tl-file-name-btn", { bold: entry.status === "changed" || entry.status === "unread" }]}
+                    class={["tl-file-name-btn", { bold: item.entry.status === "changed" || item.entry.status === "unread" }]}
                     onclick={() => {
                       cursorKey = item.key;
-                      onOpenFile(entry.fileId);
+                      onOpenFile(item.entry.fileId);
                     }}
                   >
-                    {displayName}
+                    {formatDisplayFileName(item.entry.fileName, item.entry.relPath, item.entry.projectName)}
                   </button>
                   {#if !isNarrow}
-                    <span class="tl-folder">{entry.projectName}</span>
+                    <span class="tl-folder">{item.entry.projectName}</span>
                   {/if}
-                  <span class="tl-count">changed {entry.changeCount}x</span>
-                  {#if !isNarrow && (entry.diffAdded > 0 || entry.diffRemoved > 0)}
+                  <span class="tl-count">changed {item.entry.changeCount}x</span>
+                  {#if !isNarrow && (item.entry.diffAdded > 0 || item.entry.diffRemoved > 0)}
                     <span class="tl-diff">
-                      <span class="tl-add">+{entry.diffAdded}</span>
-                      <span class="tl-del">-{entry.diffRemoved}</span>
+                      <span class="tl-add">+{item.entry.diffAdded}</span>
+                      <span class="tl-del">-{item.entry.diffRemoved}</span>
                     </span>
                   {/if}
-                  <span class="tl-time" title={formatExact(entry.modifiedAt)}>
-                    {formatRelative(entry.modifiedAt)}
+                  <span class="tl-time" title={formatExact(item.entry.modifiedAt)}>
+                    {formatRelative(item.entry.modifiedAt)}
                   </span>
                 </div>
                 {#if isNarrow}
                   <div class="tl-file-line2">
-                    <span class="tl-folder">{entry.projectName}</span>
-                    {#if entry.diffAdded > 0 || entry.diffRemoved > 0}
+                    <span class="tl-folder">{item.entry.projectName}</span>
+                    {#if item.entry.diffAdded > 0 || item.entry.diffRemoved > 0}
                       <span class="tl-diff">
-                        <span class="tl-add">+{entry.diffAdded}</span>
-                        <span class="tl-del">-{entry.diffRemoved}</span>
+                        <span class="tl-add">+{item.entry.diffAdded}</span>
+                        <span class="tl-del">-{item.entry.diffRemoved}</span>
                       </span>
                     {/if}
                   </div>
@@ -445,11 +439,11 @@
                 <button
                   type="button"
                   class="tl-icon-btn"
-                  aria-label={`Mark ${displayName} reviewed`}
+                  aria-label={`Mark ${formatDisplayFileName(item.entry.fileName, item.entry.relPath, item.entry.projectName)} reviewed`}
                   title="Mark reviewed"
                   onclick={(e) => {
                     e.stopPropagation();
-                    onMarkReviewed(entry.fileId);
+                    onMarkReviewed(item.entry.fileId);
                   }}
                 >
                   <Check size={14} strokeWidth={2} />
@@ -457,12 +451,12 @@
                 <button
                   type="button"
                   class="tl-icon-btn"
-                  aria-label={`Open ${displayName}`}
+                  aria-label={`Open ${formatDisplayFileName(item.entry.fileName, item.entry.relPath, item.entry.projectName)}`}
                   title="Open"
                   onclick={(e) => {
                     e.stopPropagation();
                     cursorKey = item.key;
-                    onOpenFile(entry.fileId);
+                    onOpenFile(item.entry.fileId);
                   }}
                 >
                   <ExternalLink size={14} strokeWidth={1.75} />
@@ -470,44 +464,41 @@
               </div>
             </div>
           {:else}
-            {@const ver = item.version}
-            {@const cy = Math.round(item.height / 2)}
-            {@const isSelected = cursorKey === item.key}
             <button
               type="button"
-              class={["tl-version", { selected: isSelected }]}
-              style:top={`${topPx}px`}
+              class={["tl-version", { selected: cursorKey === item.key }]}
+              style:top={`${offsets.list[visibleRange.start + relIdx]}px`}
               style:height={`${item.height}px`}
               role="option"
-              aria-selected={isSelected}
+              aria-selected={cursorKey === item.key}
               onclick={() => {
                 cursorKey = item.key;
-                onOpenVersionCompare(item.entry.fileId, ver.prevVersionId, ver.id);
+                onOpenVersionCompare(item.entry.fileId, item.version.prevVersionId, item.version.id);
               }}
             >
               <svg class="tl-svg" width="44" height={item.height} aria-hidden="true">
                 <line x1="12" y1="0" x2="12" y2={item.height} stroke="var(--line)" stroke-width="1.5" />
                 {#if !item.isFirstInBranch}
-                  <line x1="28" y1="0" x2="28" y2={cy} stroke="var(--line)" stroke-width="1.5" />
+                  <line x1="28" y1="0" x2="28" y2={Math.round(item.height / 2)} stroke="var(--line)" stroke-width="1.5" />
                 {/if}
                 {#if item.isFirstInBranch}
-                  <line x1="24" y1="0" x2="28" y2={cy} stroke="var(--line)" stroke-width="1.5" />
+                  <line x1="24" y1="0" x2="28" y2={Math.round(item.height / 2)} stroke="var(--line)" stroke-width="1.5" />
                 {/if}
                 {#if item.isLastInBranch}
-                  <line x1="28" y1={cy} x2="12" y2={item.height} stroke="var(--line)" stroke-width="1.5" />
+                  <line x1="28" y1={Math.round(item.height / 2)} x2="12" y2={item.height} stroke="var(--line)" stroke-width="1.5" />
                 {:else}
-                  <line x1="28" y1={cy} x2="28" y2={item.height} stroke="var(--line)" stroke-width="1.5" />
+                  <line x1="28" y1={Math.round(item.height / 2)} x2="28" y2={item.height} stroke="var(--line)" stroke-width="1.5" />
                 {/if}
-                <circle cx="28" cy={cy} r="3" fill="var(--accent)" />
+                <circle cx="28" cy={Math.round(item.height / 2)} r="3" fill="var(--accent)" />
               </svg>
-              <span class="tl-ver-num">v{ver.versionNumber}</span>
-              <span class="tl-ver-time" title={formatExact(ver.createdAt)}>
-                {formatClock(ver.createdAt)}
+              <span class="tl-ver-num">v{item.version.versionNumber}</span>
+              <span class="tl-ver-time" title={formatExact(item.version.createdAt)}>
+                {formatClock(item.version.createdAt)}
               </span>
-              <span class="tl-ver-source">{ver.source}</span>
+              <span class="tl-ver-source">{item.version.source}</span>
               <span class="tl-diff">
-                <span class="tl-add">+{ver.addedLines}</span>
-                <span class="tl-del">-{ver.removedLines}</span>
+                <span class="tl-add">+{item.version.addedLines}</span>
+                <span class="tl-del">-{item.version.removedLines}</span>
               </span>
             </button>
           {/if}

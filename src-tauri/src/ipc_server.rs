@@ -217,6 +217,7 @@ mod unix {
             check_document_reality(&target.project_root, &entry.rel_path, &md, &hash, None);
         let summary = IpcRealitySummary {
             missing_paths: report.missing_paths,
+            unresolved_names: report.unresolved_names,
             ambiguous_paths: report.ambiguous_paths,
             unknown_scripts: report.unknown_scripts,
             unknown_symbols: report.unknown_symbols,
@@ -560,10 +561,8 @@ mod unix {
         };
 
         let clean_prov = params.provenance.as_ref().map(IpcProvenance::sanitized);
-        if let Some(ref prov) = clean_prov
-            && let Ok(db) = state.db.lock()
-        {
-            let content_hash = read_file_bytes_contained(
+        let shared_bytes = if clean_prov.is_some() || params.triage_hint.is_some() {
+            read_file_bytes_contained(
                 &canon_path,
                 Some(&project_root),
                 true,
@@ -571,7 +570,15 @@ mod unix {
             )
             .ok()
             .flatten()
-            .map(|(_, b)| blake3_hex(&b));
+            .map(|(_, b)| b)
+        } else {
+            None
+        };
+
+        if let Some(ref prov) = clean_prov
+            && let Ok(db) = state.db.lock()
+        {
+            let content_hash = shared_bytes.as_deref().map(blake3_hex);
             let _ = db.upsert_provenance(
                 file_id,
                 &ProvenanceInput {
@@ -588,18 +595,18 @@ mod unix {
 
         if let Some(hint) = params.triage_hint
             && let Ok(db) = state.db.lock()
-            && let Ok(bytes) = read_file_bytes_contained(
-                &canon_path,
-                Some(&project_root),
-                true,
-                md_core::MAX_RENDER_BYTES as u64,
-            )
         {
-            let md = bytes
-                .map(|(_, b)| String::from_utf8_lossy(&b).into_owned())
+            let md = shared_bytes
+                .as_deref()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
                 .unwrap_or_default();
             let auto = classify_document(&rel_path, &md, None);
-            let _ = db.set_file_triage_auto(file_id, hint, auto.reason.as_deref());
+            let reason = if hint == auto.level {
+                auto.reason.as_deref()
+            } else {
+                Some("Requested via CLI")
+            };
+            let _ = db.set_file_triage_auto(file_id, hint, reason);
         }
 
         if !wait {

@@ -193,9 +193,10 @@
     if (e.target === e.currentTarget) onClose();
   }}
 >
-  <section
+  <div
     class="guide-sheet"
     role="dialog"
+    tabindex="-1"
     aria-modal="true"
     aria-labelledby="guide-title"
   >
@@ -327,7 +328,7 @@
         </button>
       </div>
     </footer>
-  </section>
+  </div>
 </div>
 
 <style>

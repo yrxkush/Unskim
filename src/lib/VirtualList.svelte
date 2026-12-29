@@ -325,23 +325,21 @@
         : undefined}
     >
       {#each visibleSlice as row (row.item.id)}
-        {@const item = row.item}
-        {@const sourceIdx = row.sourceIndex}
         <div
           role="option"
-          aria-selected={isRowSelected(item, sourceIdx)}
+          aria-selected={isRowSelected(row.item, row.sourceIndex)}
           tabindex="-1"
-          data-file-id={item.id}
+          data-file-id={row.item.id}
           class={[
             "file-row",
             {
-              selected: isRowSelected(item, sourceIdx),
+              selected: isRowSelected(row.item, row.sourceIndex),
               compact: density === "compact",
               "stack-child": row.stackChild,
             },
           ]}
           style:height={`${rowHeight}px`}
-          oncontextmenu={(e) => handleRowContextMenu(item, sourceIdx, e)}
+          oncontextmenu={(e) => handleRowContextMenu(row.item, row.sourceIndex, e)}
         >
           {#if row.stackHead && row.stackKey}
             <button
@@ -365,19 +363,19 @@
           <button
             type="button"
             class="file-row-hit"
-            onclick={(e) => handleRowClick(item, sourceIdx, e)}
+            onclick={(e) => handleRowClick(row.item, row.sourceIndex, e)}
           >
             <span class="dot-slot">
-              {#if item.status === "unread"}
+              {#if row.item.status === "unread"}
                 <span class="unread-dot" aria-label="Unread"></span>
-              {:else if item.status === "changed"}
+              {:else if row.item.status === "changed"}
                 <span class="unread-dot changed-dot" aria-label="Changed"></span>
               {/if}
             </span>
 
             <span class="file-row-main">
               <span class="file-row-top">
-                {#if item.pinned}
+                {#if row.item.pinned}
                   <span class="pin-mark" aria-label="Pinned" title="Pinned">
                     <Pin size={11} strokeWidth={2} />
                   </span>
@@ -385,47 +383,47 @@
                 <span
                   class={[
                     "file-row-name",
-                    { bold: item.status !== "read" },
+                    { bold: row.item.status !== "read" },
                   ]}
                 >
-                  {displayTitle(item)}
+                  {displayTitle(row.item)}
                 </span>
                 {#if row.stackHead}
                   <span class="stack-count-badge" title={`${row.stackCount} related versions`}>
                     {row.stackCount}
                   </span>
                 {/if}
-                {#if item.status === "changed" && formatDiffCount(item)}
+                {#if row.item.status === "changed" && formatDiffCount(row.item)}
                   <span
                     class="row-diff-count"
-                    aria-label={`Changes ${formatDiffCount(item)}`}
+                    aria-label={`Changes ${formatDiffCount(row.item)}`}
                   >
-                    {formatDiffCount(item)}
+                    {formatDiffCount(row.item)}
                   </span>
                 {/if}
                 <span class="file-row-time">
-                  {formatRelativeTime(item.modifiedAt)}
+                  {formatRelativeTime(row.item.modifiedAt)}
                 </span>
               </span>
               {#if density !== "compact"}
-                <span class="file-row-sub">{formatSubtitle(item)}</span>
-                {#if effectiveTriage(item) === "decision" || (item.tags && item.tags.length > 0)}
+                <span class="file-row-sub">{formatSubtitle(row.item)}</span>
+                {#if effectiveTriage(row.item) === "decision" || (row.item.tags && row.item.tags.length > 0)}
                   <span class="file-row-meta-row">
-                    {#if effectiveTriage(item) === "decision"}
+                    {#if effectiveTriage(row.item) === "decision"}
                       <span
                         class="triage-badge"
-                        title={item.triageReason ?? "Needs your decision"}
+                        title={row.item.triageReason ?? "Needs your decision"}
                       >
                         Decision
                       </span>
                     {/if}
-                    {#if item.tags && item.tags.length > 0}
+                    {#if row.item.tags && row.item.tags.length > 0}
                       <span class="inline-tags">
-                        {#each item.tags.slice(0, 3) as tg (tg)}
+                        {#each row.item.tags.slice(0, 3) as tg (tg)}
                           <span class="mini-tag">#{tg}</span>
                         {/each}
-                        {#if item.tags.length > 3}
-                          <span class="mini-tag">+{item.tags.length - 3}</span>
+                        {#if row.item.tags.length > 3}
+                          <span class="mini-tag">+{row.item.tags.length - 3}</span>
                         {/if}
                       </span>
                     {/if}
@@ -435,7 +433,7 @@
             </span>
           </button>
 
-          {#if item.status === "changed" && density !== "compact"}
+          {#if row.item.status === "changed" && density !== "compact"}
             <button
               type="button"
               class="diff-chip-btn"
@@ -443,11 +441,11 @@
               data-tooltip
               onclick={(e) => {
                 e.stopPropagation();
-                onSelect(sourceIdx);
+                onSelect(row.sourceIndex);
                 if (onOpenDiff) {
-                  onOpenDiff(item.id, sourceIdx);
+                  onOpenDiff(row.item.id, row.sourceIndex);
                 } else {
-                  onOpen(item.id, sourceIdx);
+                  onOpen(row.item.id, row.sourceIndex);
                 }
               }}
             >

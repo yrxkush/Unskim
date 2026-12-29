@@ -245,6 +245,7 @@ const IGNORED_SYMBOLS: &[&str] = &[
 #[serde(rename_all = "camelCase")]
 pub enum RealitySeverity {
     MissingPath,
+    UnresolvedName,
     AmbiguousPath,
     LineOutOfRange,
     OutOfRoot,
@@ -269,6 +270,8 @@ pub struct RealityReport {
     pub repo_stamp: String,
     pub findings: Vec<RealityFinding>,
     pub missing_paths: usize,
+    #[serde(default)]
+    pub unresolved_names: usize,
     #[serde(default)]
     pub ambiguous_paths: usize,
     pub line_errors: usize,
@@ -458,6 +461,131 @@ pub fn compute_repo_stamp(root: &Path) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+/// Reusable repository-level context for Reality Check passes.
+///
+/// Builds manifest tables, canonical root, repo stamp, file index, and line-count cache
+/// once and shares them across every document checked via [`RealityContext::check`].
+pub struct RealityContext<'a> {
+    canonical_root: Option<PathBuf>,
+    raw_root: PathBuf,
+    repo_stamp: String,
+    manifests: Manifests,
+    active_symbols: Option<&'a SymbolIndex>,
+    symbols_skipped: Option<String>,
+    file_index: Option<ProjectFileIndex>,
+    line_count_cache: HashMap<PathBuf, Option<usize>>,
+}
+
+impl<'a> RealityContext<'a> {
+    pub fn new(root: &Path, symbol_index: Option<&'a SymbolIndex>) -> Self {
+        let repo_stamp = compute_repo_stamp(root);
+        let symbols_skipped = symbol_index.and_then(|idx| idx.skipped_reason().map(str::to_string));
+        let active_symbols =
+            symbol_index.filter(|idx| idx.skipped_reason().is_none() && idx.symbol_count() > 0);
+        let canonical_root = fs::canonicalize(root).ok();
+        let manifests = canonical_root
+            .as_deref()
+            .map(|canon| load_manifests(canon, root))
+            .unwrap_or_default();
+
+        Self {
+            canonical_root,
+            raw_root: root.to_path_buf(),
+            repo_stamp,
+            manifests,
+            active_symbols,
+            symbols_skipped,
+            file_index: None,
+            line_count_cache: HashMap::new(),
+        }
+    }
+
+    pub fn repo_stamp(&self) -> &str {
+        &self.repo_stamp
+    }
+
+    pub fn check(
+        &mut self,
+        doc_rel_path: &str,
+        markdown: &str,
+        content_hash: &str,
+    ) -> RealityReport {
+        let checked_at = current_unix_secs();
+
+        if markdown.len() > MAX_RENDER_BYTES {
+            return RealityReport {
+                content_hash: content_hash.to_string(),
+                repo_stamp: self.repo_stamp.clone(),
+                findings: Vec::new(),
+                missing_paths: 0,
+                unresolved_names: 0,
+                ambiguous_paths: 0,
+                line_errors: 0,
+                unknown_scripts: 0,
+                unknown_symbols: 0,
+                symbols_skipped: Some("file_too_large".to_string()),
+                checked_at,
+            };
+        }
+
+        let Some(canonical_root) = self.canonical_root.clone() else {
+            return RealityReport {
+                content_hash: content_hash.to_string(),
+                repo_stamp: self.repo_stamp.clone(),
+                findings: Vec::new(),
+                missing_paths: 0,
+                unresolved_names: 0,
+                ambiguous_paths: 0,
+                line_errors: 0,
+                unknown_scripts: 0,
+                unknown_symbols: 0,
+                symbols_skipped: self.symbols_skipped.clone(),
+                checked_at,
+            };
+        };
+
+        let doc_base_rel = resolve_doc_parent_rel(&canonical_root, &self.raw_root, doc_rel_path);
+
+        let mut options = Options::default();
+        options.extension.strikethrough = true;
+        options.extension.table = true;
+        options.extension.autolink = true;
+        options.extension.tasklist = true;
+        options.extension.footnotes = true;
+        options.extension.alerts = true;
+        options.extension.front_matter_delimiter = Some("---".to_string());
+        options.render.r#unsafe = false;
+
+        let arena = Arena::new();
+        let ast_root = parse_document(&arena, markdown, &options);
+
+        let report = RealityReport {
+            content_hash: content_hash.to_string(),
+            repo_stamp: self.repo_stamp.clone(),
+            findings: Vec::new(),
+            missing_paths: 0,
+            unresolved_names: 0,
+            ambiguous_paths: 0,
+            line_errors: 0,
+            unknown_scripts: 0,
+            unknown_symbols: 0,
+            symbols_skipped: self.symbols_skipped.clone(),
+            checked_at,
+        };
+
+        let mut checker = DocumentChecker {
+            ctx: self,
+            canonical_root,
+            doc_base_rel,
+            seen_findings: HashSet::new(),
+            report,
+        };
+
+        checker.walk(ast_root);
+        checker.report
+    }
+}
+
 pub fn check_document_reality(
     root: &Path,
     doc_rel_path: &str,
@@ -465,99 +593,18 @@ pub fn check_document_reality(
     content_hash: &str,
     symbol_index: Option<&SymbolIndex>,
 ) -> RealityReport {
-    let repo_stamp = compute_repo_stamp(root);
-    let checked_at = current_unix_secs();
-
-    if markdown.len() > MAX_RENDER_BYTES {
-        return RealityReport {
-            content_hash: content_hash.to_string(),
-            repo_stamp,
-            findings: Vec::new(),
-            missing_paths: 0,
-            ambiguous_paths: 0,
-            line_errors: 0,
-            unknown_scripts: 0,
-            unknown_symbols: 0,
-            symbols_skipped: Some("file_too_large".to_string()),
-            checked_at,
-        };
-    }
-
-    let symbols_skipped = symbol_index.and_then(|idx| idx.skipped_reason().map(str::to_string));
-    let active_symbols =
-        symbol_index.filter(|idx| idx.skipped_reason().is_none() && idx.symbol_count() > 0);
-
-    let Ok(canonical_root) = fs::canonicalize(root) else {
-        return RealityReport {
-            content_hash: content_hash.to_string(),
-            repo_stamp,
-            findings: Vec::new(),
-            missing_paths: 0,
-            ambiguous_paths: 0,
-            line_errors: 0,
-            unknown_scripts: 0,
-            unknown_symbols: 0,
-            symbols_skipped,
-            checked_at,
-        };
-    };
-
-    let doc_base_rel = resolve_doc_parent_rel(&canonical_root, root, doc_rel_path);
-    let manifests = load_manifests(&canonical_root, root);
-
-    let mut options = Options::default();
-    options.extension.strikethrough = true;
-    options.extension.table = true;
-    options.extension.autolink = true;
-    options.extension.tasklist = true;
-    options.extension.footnotes = true;
-    options.extension.alerts = true;
-    options.extension.front_matter_delimiter = Some("---".to_string());
-    options.render.r#unsafe = false;
-
-    let arena = Arena::new();
-    let ast_root = parse_document(&arena, markdown, &options);
-
-    let mut checker = DocumentChecker {
-        canonical_root,
-        raw_root: root.to_path_buf(),
-        doc_base_rel,
-        manifests,
-        active_symbols,
-        file_index: None,
-        line_count_cache: HashMap::new(),
-        seen_findings: HashSet::new(),
-        report: RealityReport {
-            content_hash: content_hash.to_string(),
-            repo_stamp,
-            findings: Vec::new(),
-            missing_paths: 0,
-            ambiguous_paths: 0,
-            line_errors: 0,
-            unknown_scripts: 0,
-            unknown_symbols: 0,
-            symbols_skipped,
-            checked_at,
-        },
-    };
-
-    checker.walk(ast_root);
-    checker.report
+    RealityContext::new(root, symbol_index).check(doc_rel_path, markdown, content_hash)
 }
 
-struct DocumentChecker<'a> {
+struct DocumentChecker<'a, 'b> {
+    ctx: &'b mut RealityContext<'a>,
     canonical_root: PathBuf,
-    raw_root: PathBuf,
     doc_base_rel: Vec<OsString>,
-    manifests: Manifests,
-    active_symbols: Option<&'a SymbolIndex>,
-    file_index: Option<ProjectFileIndex>,
-    line_count_cache: HashMap<PathBuf, Option<usize>>,
     seen_findings: HashSet<(RealitySeverity, String)>,
     report: RealityReport,
 }
 
-impl<'a> DocumentChecker<'a> {
+impl<'a, 'b> DocumentChecker<'a, 'b> {
     fn is_capped(&self) -> bool {
         self.report.findings.len() >= MAX_FINDINGS
     }
@@ -579,6 +626,9 @@ impl<'a> DocumentChecker<'a> {
         match severity {
             RealitySeverity::MissingPath | RealitySeverity::OutOfRoot => {
                 self.report.missing_paths += 1;
+            }
+            RealitySeverity::UnresolvedName => {
+                self.report.unresolved_names += 1;
             }
             RealitySeverity::AmbiguousPath => {
                 self.report.ambiguous_paths += 1;
@@ -602,7 +652,7 @@ impl<'a> DocumentChecker<'a> {
         });
     }
 
-    fn walk<'b>(&mut self, node: &'b AstNode<'b>) {
+    fn walk<'c>(&mut self, node: &'c AstNode<'c>) {
         if self.is_capped() {
             return;
         }
@@ -684,12 +734,13 @@ impl<'a> DocumentChecker<'a> {
         let token = trimmed.to_string();
         let exact = resolve_contained_path(
             &self.canonical_root,
-            &self.raw_root,
+            &self.ctx.raw_root,
             &self.doc_base_rel,
             Path::new(&decoded_path),
         );
         let resolved = self.fallback_by_name_or_suffix(exact, &decoded_path);
-        self.handle_path_resolution(&token, &resolved, line_cite, line);
+        // Markdown links and images are explicit references and always count as missing if absent.
+        self.handle_path_resolution(&token, &resolved, line_cite, line, true);
     }
 
     fn check_inline_code(&mut self, literal: &str, line: usize) {
@@ -705,12 +756,12 @@ impl<'a> DocumentChecker<'a> {
 
         if let Some((path_part, line_cite)) = parse_backtick_path_token(trimmed) {
             // Bare package names matching a manifest dependency (e.g. `highlight.js`) are not files.
-            if !path_part.contains('/') && self.manifests.is_ignored_dep(path_part) {
+            if !path_part.contains('/') && self.ctx.manifests.is_ignored_dep(path_part) {
                 return;
             }
             let root_resolved = resolve_contained_path(
                 &self.canonical_root,
-                &self.raw_root,
+                &self.ctx.raw_root,
                 &[],
                 Path::new(path_part),
             );
@@ -718,7 +769,7 @@ impl<'a> DocumentChecker<'a> {
                 ResolvedPath::Exists { .. } | ResolvedPath::OutOfRoot => root_resolved,
                 ResolvedPath::Missing if !self.doc_base_rel.is_empty() => resolve_contained_path(
                     &self.canonical_root,
-                    &self.raw_root,
+                    &self.ctx.raw_root,
                     &self.doc_base_rel,
                     Path::new(path_part),
                 ),
@@ -726,11 +777,14 @@ impl<'a> DocumentChecker<'a> {
                 ResolvedPath::Ambiguous { .. } => root_resolved,
             };
             let final_resolved = self.fallback_by_name_or_suffix(exact, path_part);
-            self.handle_path_resolution(trimmed, &final_resolved, line_cite, line);
+            // Slash-containing repo paths and explicit line citations are high-confidence;
+            // bare inline filenames (e.g. `plan-final.md`, `CLAUDE.md`) are quiet informational notes.
+            let is_explicit_ref = path_part.contains('/') || line_cite.is_some();
+            self.handle_path_resolution(trimmed, &final_resolved, line_cite, line, is_explicit_ref);
             return;
         }
 
-        if let Some(idx) = self.active_symbols {
+        if let Some(idx) = self.ctx.active_symbols {
             self.check_symbol_token(trimmed, idx, line);
         }
     }
@@ -739,9 +793,11 @@ impl<'a> DocumentChecker<'a> {
         if !matches!(exact, ResolvedPath::Missing) || !can_match_by_name_or_suffix(raw_path) {
             return exact;
         }
+        let canon_root = &self.canonical_root;
         let idx = self
+            .ctx
             .file_index
-            .get_or_insert_with(|| ProjectFileIndex::build(&self.canonical_root));
+            .get_or_insert_with(|| ProjectFileIndex::build(canon_root));
         let (matches, is_dir) = idx.find_matches(raw_path);
         match matches.len() {
             0 => ResolvedPath::Missing,
@@ -762,6 +818,7 @@ impl<'a> DocumentChecker<'a> {
         resolved: &ResolvedPath,
         line_cite: Option<(usize, Option<usize>)>,
         doc_line: usize,
+        is_explicit_ref: bool,
     ) {
         match resolved {
             ResolvedPath::OutOfRoot => {
@@ -774,13 +831,23 @@ impl<'a> DocumentChecker<'a> {
                 );
             }
             ResolvedPath::Missing => {
-                self.push_finding(
-                    RealitySeverity::MissingPath,
-                    token.to_string(),
-                    doc_line,
-                    format!("Referenced path `{token}` does not exist."),
-                    None,
-                );
+                if is_explicit_ref {
+                    self.push_finding(
+                        RealitySeverity::MissingPath,
+                        token.to_string(),
+                        doc_line,
+                        format!("Referenced path `{token}` does not exist."),
+                        None,
+                    );
+                } else {
+                    self.push_finding(
+                        RealitySeverity::UnresolvedName,
+                        token.to_string(),
+                        doc_line,
+                        format!("Bare filename `{token}` was not found in the project."),
+                        None,
+                    );
+                }
             }
             ResolvedPath::Ambiguous { matches, is_dir } => {
                 // Ambiguous names never have line citations judged.
@@ -842,11 +909,12 @@ impl<'a> DocumentChecker<'a> {
     }
 
     fn cached_line_count(&mut self, canonical_file: &Path) -> Option<usize> {
-        if let Some(&cached) = self.line_count_cache.get(canonical_file) {
+        if let Some(&cached) = self.ctx.line_count_cache.get(canonical_file) {
             return cached;
         }
         let counted = count_file_lines_capped(canonical_file);
-        self.line_count_cache
+        self.ctx
+            .line_count_cache
             .insert(canonical_file.to_path_buf(), counted);
         counted
     }
@@ -884,7 +952,7 @@ impl<'a> DocumentChecker<'a> {
     }
 
     fn check_npm_or_pnpm_command(&mut self, tokens: &[&str], line: usize) {
-        if !self.manifests.has_package_json {
+        if !self.ctx.manifests.has_package_json {
             return;
         }
         if tokens.len() < 3 || tokens[1] != "run" {
@@ -907,8 +975,8 @@ impl<'a> DocumentChecker<'a> {
             let Some(script) = script else {
                 return;
             };
-            if !self.manifests.package_scripts.contains(script) {
-                let suggestion = closest_match(&self.manifests.package_scripts, script);
+            if !self.ctx.manifests.package_scripts.contains(script) {
+                let suggestion = closest_match(&self.ctx.manifests.package_scripts, script);
                 let display = format!("{} run {script}", tokens[0]);
                 self.push_finding(
                     RealitySeverity::UnknownScript,
@@ -923,7 +991,7 @@ impl<'a> DocumentChecker<'a> {
     }
 
     fn check_yarn_command(&mut self, tokens: &[&str], line: usize) {
-        if !self.manifests.has_package_json || tokens.len() < 2 {
+        if !self.ctx.manifests.has_package_json || tokens.len() < 2 {
             return;
         }
         let mut idx = 1;
@@ -948,8 +1016,8 @@ impl<'a> DocumentChecker<'a> {
             if tokens[1] != "run" && YARN_BUILTINS.contains(&script) {
                 return;
             }
-            if !self.manifests.package_scripts.contains(script) {
-                let suggestion = closest_match(&self.manifests.package_scripts, script);
+            if !self.ctx.manifests.package_scripts.contains(script) {
+                let suggestion = closest_match(&self.ctx.manifests.package_scripts, script);
                 let display = format!("yarn {script}");
                 self.push_finding(
                     RealitySeverity::UnknownScript,
@@ -964,7 +1032,7 @@ impl<'a> DocumentChecker<'a> {
     }
 
     fn check_cargo_command(&mut self, tokens: &[&str], line: usize) {
-        if !self.manifests.has_cargo_toml || tokens.len() < 3 || tokens[1] != "run" {
+        if !self.ctx.manifests.has_cargo_toml || tokens.len() < 3 || tokens[1] != "run" {
             return;
         }
         let mut idx = 2;
@@ -980,8 +1048,8 @@ impl<'a> DocumentChecker<'a> {
                 let Some(bin_name) = sanitize_command_arg(raw_bin) else {
                     return;
                 };
-                if !self.manifests.cargo_bins.contains(bin_name) {
-                    let suggestion = closest_match(&self.manifests.cargo_bins, bin_name);
+                if !self.ctx.manifests.cargo_bins.contains(bin_name) {
+                    let suggestion = closest_match(&self.ctx.manifests.cargo_bins, bin_name);
                     let display = format!("cargo run --bin {bin_name}");
                     self.push_finding(
                         RealitySeverity::UnknownScript,
@@ -997,8 +1065,8 @@ impl<'a> DocumentChecker<'a> {
                 let Some(bin_name) = sanitize_command_arg(raw_bin) else {
                     return;
                 };
-                if !self.manifests.cargo_bins.contains(bin_name) {
-                    let suggestion = closest_match(&self.manifests.cargo_bins, bin_name);
+                if !self.ctx.manifests.cargo_bins.contains(bin_name) {
+                    let suggestion = closest_match(&self.ctx.manifests.cargo_bins, bin_name);
                     let display = format!("cargo run --bin {bin_name}");
                     self.push_finding(
                         RealitySeverity::UnknownScript,
@@ -1015,7 +1083,7 @@ impl<'a> DocumentChecker<'a> {
     }
 
     fn check_make_command(&mut self, tokens: &[&str], line: usize) {
-        if !self.manifests.has_makefile || tokens.len() < 2 {
+        if !self.ctx.manifests.has_makefile || tokens.len() < 2 {
             return;
         }
         let mut idx = 1;
@@ -1037,8 +1105,8 @@ impl<'a> DocumentChecker<'a> {
             if target.starts_with('.') {
                 return;
             }
-            if !self.manifests.make_targets.contains(target) {
-                let suggestion = closest_match(&self.manifests.make_targets, target);
+            if !self.ctx.manifests.make_targets.contains(target) {
+                let suggestion = closest_match(&self.ctx.manifests.make_targets, target);
                 let display = format!("make {target}");
                 self.push_finding(
                     RealitySeverity::UnknownScript,
@@ -1053,14 +1121,14 @@ impl<'a> DocumentChecker<'a> {
     }
 
     fn check_symbol_token(&mut self, raw: &str, idx: &SymbolIndex, line: usize) {
-        if self.manifests.is_ignored_dep(raw) {
+        if self.ctx.manifests.is_ignored_dep(raw) {
             return;
         }
         let Some(core) = extract_symbol_candidate(raw) else {
             return;
         };
 
-        if self.manifests.is_ignored_dep(core) || idx.contains(core) {
+        if self.ctx.manifests.is_ignored_dep(core) || idx.contains(core) {
             return;
         }
 
@@ -1070,7 +1138,7 @@ impl<'a> DocumentChecker<'a> {
                 return;
             }
             if IGNORED_QUALIFIED_PREFIXES.contains(&parts[0])
-                || self.manifests.is_ignored_dep(parts[0])
+                || self.ctx.manifests.is_ignored_dep(parts[0])
             {
                 return;
             }
@@ -2547,10 +2615,11 @@ Backticks: `src/app.rs`, `./scripts/build.sh`, `src/missing.rs`, `src/*.rs`, `--
             .map(|f| (f.token.as_str(), f.severity))
             .collect();
 
-        assert_eq!(report.missing_paths, 3);
+        assert_eq!(report.missing_paths, 2);
+        assert_eq!(report.unresolved_names, 1);
         assert!(tokens.contains(&("nope.md", RealitySeverity::MissingPath)));
         assert!(tokens.contains(&("src/missing.rs", RealitySeverity::MissingPath)));
-        assert!(tokens.contains(&("foo.md", RealitySeverity::MissingPath)));
+        assert!(tokens.contains(&("foo.md", RealitySeverity::UnresolvedName)));
         assert!(!tokens.iter().any(|(t, _)| *t == "src/app.rs"));
         assert!(!tokens.iter().any(|(t, _)| *t == "guide.md"));
         assert!(!tokens.iter().any(|(t, _)| *t == "./scripts/build.sh"));
@@ -3010,5 +3079,63 @@ Real missing path: `src/nope.ts`.
         assert!(tokens.contains("../../etc/passwd"));
         assert!(tokens.contains("src/nope.ts"));
         assert_eq!(report.missing_paths, 2);
+    }
+
+    #[test]
+    fn separates_bare_prose_names_and_reuses_context_across_docs() {
+        let dir = TempDir::new().unwrap();
+        write_file(dir.path(), "src/real.rs", "fn main() {}\n");
+
+        let doc_a = "\
+Bare prose: `plan-final.md`, `CLAUDE.md`, `previewDoc.html`.
+Explicit line ref: `missing.rs:42`.
+Explicit slash path: `src/lib/compareMock.ts`.
+Explicit link: [broken](missing.md).
+";
+        let doc_b = "Valid ref: `real.rs`, another bare prose: `draft-v2.md`.\n";
+
+        let mut ctx = RealityContext::new(dir.path(), None);
+        let r1 = ctx.check("docs/a.md", doc_a, "h1");
+        assert_eq!(r1.missing_paths, 3);
+        assert_eq!(r1.unresolved_names, 3);
+        let find = |report: &RealityReport, tok: &str| {
+            report
+                .findings
+                .iter()
+                .find(|f| f.token == tok)
+                .map(|f| f.severity)
+        };
+        assert_eq!(
+            find(&r1, "plan-final.md"),
+            Some(RealitySeverity::UnresolvedName)
+        );
+        assert_eq!(
+            find(&r1, "CLAUDE.md"),
+            Some(RealitySeverity::UnresolvedName)
+        );
+        assert_eq!(
+            find(&r1, "previewDoc.html"),
+            Some(RealitySeverity::UnresolvedName)
+        );
+        assert_eq!(
+            find(&r1, "missing.rs:42"),
+            Some(RealitySeverity::MissingPath)
+        );
+        assert_eq!(
+            find(&r1, "src/lib/compareMock.ts"),
+            Some(RealitySeverity::MissingPath)
+        );
+        assert_eq!(find(&r1, "missing.md"), Some(RealitySeverity::MissingPath));
+
+        // Second check reuses the lazily populated ProjectFileIndex without error.
+        let r2 = ctx.check("docs/b.md", doc_b, "h2");
+        assert!(ctx.file_index.is_some());
+        assert_eq!(r2.missing_paths, 0);
+        assert_eq!(r2.unresolved_names, 1);
+        assert_eq!(
+            find(&r2, "draft-v2.md"),
+            Some(RealitySeverity::UnresolvedName)
+        );
+        assert_eq!(find(&r2, "real.rs"), None);
     }
 }

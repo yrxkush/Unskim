@@ -7,6 +7,7 @@ fn main() {
             .file("macos/pdf_helper.m")
             .file("macos/window_zoom.m")
             .flag("-fobjc-arc")
+            .flag("-mmacosx-version-min=11.0")
             .compile("md_macos_helpers");
         println!("cargo:rustc-link-lib=framework=WebKit");
         println!("cargo:rustc-link-lib=framework=Foundation");

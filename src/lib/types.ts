@@ -124,6 +124,7 @@ export interface ProvenanceRecord {
 
 export type RealitySeverity =
   | "missingPath"
+  | "unresolvedName"
   | "ambiguousPath"
   | "lineOutOfRange"
   | "outOfRoot"
@@ -143,6 +144,7 @@ export interface RealityReport {
   repoStamp: string;
   findings: RealityFinding[];
   missingPaths: number;
+  unresolvedNames?: number;
   ambiguousPaths?: number;
   lineErrors: number;
   unknownScripts: number;
