@@ -31,8 +31,13 @@ static NSMutableSet *gActivePdfRenderers = nil;
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
-    if (@available(macOS 11.0, *)) {
-        config.defaultWebpagePreferences.allowsContentJavaScript = NO;
+    // Guard with respondsToSelector so release linking under -nodefaultlibs never needs
+    // compiler-rt's ___isPlatformVersionAtLeast helper emitted by @available().
+    if ([config respondsToSelector:@selector(defaultWebpagePreferences)]) {
+        WKWebpagePreferences *prefs = config.defaultWebpagePreferences;
+        if ([prefs respondsToSelector:@selector(setAllowsContentJavaScript:)]) {
+            prefs.allowsContentJavaScript = NO;
+        }
     }
 
     // US Letter content box (8.5in x 11in at 72dpi, minus 0.5in margins visually handled by CSS).
@@ -72,7 +77,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     if (self.finished) {
         return;
     }
-    if (@available(macOS 11.0, *)) {
+    if ([webView respondsToSelector:@selector(createPDFWithConfiguration:completionHandler:)]) {
         WKPDFConfiguration *pdfConfig = [[WKPDFConfiguration alloc] init];
         [webView createPDFWithConfiguration:pdfConfig
                           completionHandler:^(NSData * _Nullable pdfData, NSError * _Nullable error) {
