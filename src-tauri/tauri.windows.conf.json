@@ -16,13 +16,20 @@
   },
   "bundle": {
     "targets": ["nsis"],
+    "licenseFile": "windows/LICENSE-windows.txt",
     "resources": {
       "../target/release/unskim.exe": "unskim.exe"
     },
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "displayLanguageSelector": false
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "sidebarImage": "icons/installer-sidebar.bmp",
+        "headerImage": "icons/installer-header.bmp",
+        "uninstallerHeaderImage": "icons/installer-header.bmp",
+        "startMenuFolder": "Unskim"
       },
       "webviewInstallMode": {
         "type": "downloadBootstrapper",

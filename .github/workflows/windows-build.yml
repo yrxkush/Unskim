@@ -6,6 +6,9 @@ on:
     branches: [main]
     tags: ["v*"]
 
+permissions:
+  contents: write
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -76,3 +79,41 @@ jobs:
             target/release/bundle/nsis/*-setup.exe
             target/release/unskim.exe
           if-no-files-found: error
+
+      - name: Publish direct .exe download to GitHub Releases
+        if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_FULL: ${{ github.ref }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          $exe = Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $exe) {
+            throw "Expected NSIS setup .exe installer in target/release/bundle/nsis"
+          }
+          $stableExe = Join-Path $exe.DirectoryName "Unskim-Setup.exe"
+          Copy-Item $exe.FullName $stableExe -Force
+          $shortSha = $env:COMMIT_SHA.Substring(0, 7)
+
+          if ($env:REF_TYPE -eq "tag") {
+            $tag = $env:REF_NAME
+            gh release view $tag --json tagName > $null 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              gh release create $tag $exe.FullName $stableExe --title "Unskim $tag" --generate-notes
+            } else {
+              gh release upload $tag $exe.FullName $stableExe --clobber
+            }
+          } elseif ($env:REF_FULL -eq "refs/heads/main") {
+            $tag = "latest-windows"
+            $notes = "Latest automated Windows setup installer built from ``main`` (``$shortSha``).`n`nDownload **Unskim-Setup.exe** directly below — no zip extraction or GitHub sign-in required. Run it to open the Unskim setup wizard (no admin rights needed; bundles ``unskim.exe``).`n`n> **Note:** Builds are currently unsigned, so Windows SmartScreen may show *Windows protected your PC* — click **More info** → **Run anyway**."
+            gh release view $tag --json tagName > $null 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              gh release create $tag $stableExe --prerelease --title "Unskim Latest (Windows)" --notes $notes --target $env:COMMIT_SHA
+            } else {
+              gh release edit $tag --notes $notes
+              gh release upload $tag $stableExe --clobber
+            }
+          }

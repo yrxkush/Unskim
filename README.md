@@ -55,18 +55,12 @@ Quick 2-minute walkthrough:
 
 ## Download
 
-Automated builds are published as GitHub Actions artifacts on every push to `main`:
-
-| Platform | Latest build (`v0.5.0`) | All builds | Artifact |
+| Platform | Direct Download (`v0.5.0`) | All Builds | Notes |
 |---|---|---|---|
-| **Windows** (`*-setup.exe` + `unskim.exe`) | [Download Windows `.exe`](https://github.com/yrxkush/Unskim/actions/runs/52474564837) | [Windows Build workflow](https://github.com/yrxkush/Unskim/actions/workflows/windows-build.yml) | `Unskim-Windows-Setup-exe` |
-| **macOS** (`.dmg` + `unskim`) | [Download macOS `.dmg`](https://github.com/yrxkush/Unskim/actions/runs/52474564835) | [macOS Build workflow](https://github.com/yrxkush/Unskim/actions/workflows/macos-build.yml) | `Unskim-macOS-Installer` |
+| **Windows** (`.exe` setup wizard + `unskim.exe`) | [Download `Unskim-Setup.exe`](https://github.com/yrxkush/Unskim/releases/download/latest-windows/Unskim-Setup.exe) | [Windows Releases & Runs](https://github.com/yrxkush/Unskim/releases/tag/latest-windows) | Direct `.exe` — no zip, no login |
+| **macOS** (`.dmg` + `unskim`) | [Download macOS `.dmg`](https://github.com/yrxkush/Unskim/actions/runs/52474564835) | [macOS Build workflow](https://github.com/yrxkush/Unskim/actions/workflows/macos-build.yml) | GitHub Actions artifact (`.zip`, sign-in required) |
 
-> **Note:** GitHub Actions artifacts require signing in to GitHub to download. Scroll to the **Artifacts** section at the bottom of the run page and unzip the downloaded file, or use the GitHub CLI:
-> ```bash
-> gh run download 52474564837 -n Unskim-Windows-Setup-exe -D ~/Downloads/unskim-win
-> gh run download 52474564835 -n Unskim-macOS-Installer -D ~/Downloads/unskim-mac
-> ```
+> **macOS CLI download:** `gh run download 52474564835 -n Unskim-macOS-Installer -D ~/Downloads/unskim-mac`
 
 ## Install (macOS)
 
@@ -82,11 +76,11 @@ Automated builds are published as GitHub Actions artifacts on every push to `mai
 
 ## Install (Windows)
 
-1. Download **`Unskim-Windows-Setup-exe`** from the [latest Windows build](https://github.com/yrxkush/Unskim/actions/runs/52474564837) and unzip it.
-2. Double-click the `*-setup.exe` installer (installs per-user with no admin rights required and automatically downloads WebView2 if missing).
+1. Download [**`Unskim-Setup.exe`**](https://github.com/yrxkush/Unskim/releases/download/latest-windows/Unskim-Setup.exe) directly (no zip file to extract, no GitHub sign-in required).
+2. Double-click **`Unskim-Setup.exe`** to open the Unskim setup wizard (accept the MIT license, pick install options, and launch — installs per-user with no admin rights required and automatically installs WebView2 if missing; `unskim.exe` is bundled automatically).
 3. Because the installer is currently unsigned, Windows SmartScreen may show **"Windows protected your PC"** — click **More info** → **Run anyway**.
 
-> **Current Windows status:** The app, NSIS installer, right-side window controls, and `unskim.exe` binary are built in CI. The Named Pipe IPC server (for live `unskim` review callbacks) and silent `CoreWebView2.PrintToPdf` export are not implemented yet (PDF export falls back to print / Save as PDF).
+> **Current Windows status:** The app, branded NSIS setup wizard, right-side window controls, and `unskim.exe` binary are built and published in CI. The Named Pipe IPC server (for live `unskim` review callbacks) and silent `CoreWebView2.PrintToPdf` export are not implemented yet (PDF export falls back to print / Save as PDF).
 
 ## Security & privacy
 

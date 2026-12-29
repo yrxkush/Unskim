@@ -30,6 +30,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "yrxKush",
+    "copyright": "Copyright © 2026 yrxKush",
+    "license": "MIT",
+    "category": "DeveloperTool",
+    "shortDescription": "Quiet desktop inbox for Markdown files written by coding agents.",
+    "longDescription": "Unskim watches your project folders and collects new or changed Markdown files into one local-first, keyboard-driven inbox with line and section diffs, split view, version history, offline reality checks, and anchored review comments. Zero network calls, accounts, or telemetry.",
     "fileAssociations": [
       {
         "ext": ["md", "markdown", "mdx"],
