@@ -48,6 +48,15 @@ export function isNativeMenuOpen(): boolean {
   return openMenuCount > 0;
 }
 
+/** Safety reset used by explicit sidebar toggle so a stalled OS menu can never lock UI chrome. */
+export function resetNativeMenuOpenState(): void {
+  if (openMenuCount === 0) return;
+  openMenuCount = 0;
+  for (const listener of menuOpenListeners) {
+    listener(false);
+  }
+}
+
 export function subscribeMenuOpen(listener: MenuOpenListener): () => void {
   menuOpenListeners.add(listener);
   return () => {

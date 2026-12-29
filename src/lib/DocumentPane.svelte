@@ -919,7 +919,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
-  class={["document-pane", { focused: isFocused, translucent }]}
+  class={["document-pane", { focused: isFocused, translucent, maximized: isMaximized }]}
   aria-label={displayName}
   data-pane-id={pane.paneId}
   bind:this={paneEl}
@@ -2800,6 +2800,13 @@
     max-width: var(--doc-max-width, 72ch);
     margin: 0 auto;
     min-width: 0;
+  }
+
+  .document-pane.maximized .doc-wrap,
+  .document-pane.maximized .doc-body {
+    max-width: none;
+    width: 100%;
+    margin: 0;
   }
 
   .plain-text {

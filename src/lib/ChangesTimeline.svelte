@@ -4,6 +4,7 @@
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import ExternalLink from "@lucide/svelte/icons/external-link";
+  import FileHoverCard, { type HoverCardData } from "$lib/FileHoverCard.svelte";
   import { formatDisplayFileName } from "$lib/fileLabels";
   import type { TimelineEntry, TimelineVersion } from "$lib/types";
 
@@ -30,6 +31,41 @@
     onMarkReviewed,
     onMarkAllReviewed,
   }: Props = $props();
+
+  let hoverCard = $state<HoverCardData | null>(null);
+  let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearHoverCard(): void {
+    if (hoverTimer !== null) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+    hoverCard = null;
+  }
+
+  function scheduleHoverCard(entry: TimelineEntry, target: EventTarget | null): void {
+    if (!(target instanceof HTMLElement)) return;
+    if (hoverTimer !== null) clearTimeout(hoverTimer);
+    const rect = target.getBoundingClientRect();
+    hoverTimer = setTimeout(() => {
+      hoverTimer = null;
+      hoverCard = {
+        fileName: entry.fileName,
+        relPath: entry.relPath,
+        projectName: entry.projectName,
+        status: entry.status,
+        modifiedAt: entry.modifiedAt,
+        diffAdded: entry.diffAdded,
+        diffRemoved: entry.diffRemoved,
+        preview: `${entry.changeCount} ${entry.changeCount === 1 ? "change" : "changes"} recorded`,
+        anchorRect: rect,
+      };
+    }, 220);
+  }
+
+  onMount(() => {
+    return () => clearHoverCard();
+  });
 
   const DAY_HEIGHT = 28;
   const FILE_HEIGHT_WIDE = 40;
@@ -333,8 +369,14 @@
       aria-label="Changes timeline"
       tabindex="0"
       bind:this={containerEl}
-      onscroll={(e) => (scrollTop = (e.currentTarget as HTMLElement).scrollTop)}
-      onkeydown={handleKeydown}
+      onscroll={(e) => {
+        clearHoverCard();
+        scrollTop = (e.currentTarget as HTMLElement).scrollTop;
+      }}
+      onkeydown={(e) => {
+        if (e.key === "Escape") clearHoverCard();
+        handleKeydown(e);
+      }}
     >
       <div class="timeline-spacer" style:height={`${offsets.total}px`}>
         {#each flatItems.slice(visibleRange.start, visibleRange.end) as item, relIdx (item.key)}
@@ -357,8 +399,12 @@
               style:top={`${offsets.list[visibleRange.start + relIdx]}px`}
               style:height={`${item.height}px`}
               role="option"
+              tabindex="-1"
               aria-selected={cursorKey === item.key || selectedFileId === item.entry.fileId}
               data-file-id={item.entry.fileId}
+              onpointerenter={(e) => scheduleHoverCard(item.entry, e.currentTarget)}
+              onpointerleave={clearHoverCard}
+              onpointerdown={clearHoverCard}
             >
               <svg class="tl-svg" width="24" height={item.height} aria-hidden="true">
                 {#if !item.isFirst}
@@ -507,6 +553,8 @@
     </div>
   {/if}
 </div>
+
+<FileHoverCard data={hoverCard} />
 
 <style>
   .timeline-root {

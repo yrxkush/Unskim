@@ -19,6 +19,8 @@ export interface AutoHideSidebarController {
   getState: () => DrawerState;
   configure: (enabled: boolean, pinned: boolean) => void;
   toggle: () => void;
+  forceOpen: () => void;
+  reconcile: () => void;
   hideNow: () => void;
   reset: () => void;
   enterEdge: () => void;
@@ -36,8 +38,8 @@ export interface AutoHideSidebarController {
 const DEFAULT_HIDE_DELAY_MS = 300;
 const DEFAULT_OPEN_ANIM_MS = 200;
 const DEFAULT_CLOSE_ANIM_MS = 200;
-const DEFAULT_EDGE_WIDTH_PX = 12;
-const EDGE_WAKE_DWELL_MS = 45;
+const DEFAULT_EDGE_WIDTH_PX = 16;
+const EDGE_WAKE_DWELL_MS = 20;
 
 export function isDrawerOverlayShown(state: DrawerState): boolean {
   return state === "opening" || state === "open";
@@ -334,7 +336,31 @@ export function createAutoHideSidebar(
       if (state === "opening" || state === "open") {
         forceClose();
       } else {
-        hold("manual");
+        this.forceOpen();
+      }
+    },
+
+    forceOpen(): void {
+      if (destroyed || !enabled || state === "pinned") return;
+      // Explicit user action overrides any stale hover/menu/suspension hold so the drawer always appears.
+      holds.clear();
+      clearAllTimers();
+      lastPointer = null;
+      holds.add("manual");
+      state = "open";
+      syncPointerTracking();
+      opts.onStateChange("open");
+    },
+
+    reconcile(): void {
+      if (destroyed || !enabled || state === "pinned") return;
+      holds.delete("edge");
+      holds.delete("drawer");
+      holds.delete("menu");
+      clearEdgeWakeTimer();
+      syncPointerTracking();
+      if (!hasAnyHold() && (state === "opening" || state === "open")) {
+        maybeScheduleHide();
       }
     },
 

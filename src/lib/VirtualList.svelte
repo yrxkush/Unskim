@@ -9,6 +9,7 @@
     isNestedSpecialFile,
     splitRelPathParts,
   } from "$lib/fileLabels";
+  import FileHoverCard, { type HoverCardData } from "$lib/FileHoverCard.svelte";
   import type { FileRow, RowDensity } from "$lib/types";
 
   const VIRTUAL_THRESHOLD = 200;
@@ -252,10 +253,52 @@
     return `${Math.floor(diff / 86400)}d`;
   }
 
+  let hoverCard = $state<HoverCardData | null>(null);
+  let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearHoverCard(): void {
+    if (hoverTimer !== null) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+    hoverCard = null;
+  }
+
+  function scheduleHoverCard(item: FileRow, target: EventTarget | null): void {
+    if (!(target instanceof HTMLElement)) return;
+    if (hoverTimer !== null) clearTimeout(hoverTimer);
+    const rect = target.getBoundingClientRect();
+    hoverTimer = setTimeout(() => {
+      hoverTimer = null;
+      hoverCard = {
+        fileName: item.fileName,
+        relPath: item.relPath,
+        projectName: item.projectName,
+        status: item.status,
+        modifiedAt: item.modifiedAt,
+        size: item.size,
+        diffAdded: item.diffAdded,
+        diffRemoved: item.diffRemoved,
+        triageLevel: effectiveTriage(item),
+        triageReason: item.triageReason,
+        tags: item.tags,
+        agent: item.provenance?.agent ?? null,
+        branch: item.provenance?.gitBranch ?? null,
+        preview: item.previewText ?? null,
+        anchorRect: rect,
+      };
+    }, 220);
+  }
+
   function handleScroll(event: Event): void {
+    clearHoverCard();
     const target = event.currentTarget as HTMLDivElement;
     scrollTop = target.scrollTop;
   }
+
+  $effect(() => {
+    return () => clearHoverCard();
+  });
 
   function isRowSelected(item: FileRow, idx: number): boolean {
     if (selectedIds !== undefined) {
@@ -339,7 +382,13 @@
             },
           ]}
           style:height={`${rowHeight}px`}
-          oncontextmenu={(e) => handleRowContextMenu(row.item, row.sourceIndex, e)}
+          oncontextmenu={(e) => {
+            clearHoverCard();
+            handleRowContextMenu(row.item, row.sourceIndex, e);
+          }}
+          onpointerenter={(e) => scheduleHoverCard(row.item, e.currentTarget)}
+          onpointerleave={clearHoverCard}
+          onpointerdown={clearHoverCard}
         >
           {#if row.stackHead && row.stackKey}
             <button
@@ -457,6 +506,8 @@
     </div>
   </div>
 </div>
+
+<FileHoverCard data={hoverCard} />
 
 <style>
   .file-list-viewport {

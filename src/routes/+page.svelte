@@ -57,6 +57,7 @@
   import { isDarkTheme, isThemePref, type ThemePref } from "$lib/themes";
   import {
     isNativeMenuOpen,
+    resetNativeMenuOpenState,
     showFileListMenu,
     showPaneNavigatorMenu,
     showPaneToolbarMenu,
@@ -734,6 +735,86 @@
       document.addEventListener("mouseup", handleDragRegionDoubleClick, true);
       unlisteners.push(() => {
         document.removeEventListener("mouseup", handleDragRegionDoubleClick, true);
+      });
+
+      // Trackpad pinch-to-zoom for document text (macOS WKWebView & Chromium/WebView2).
+      // Two-finger pinch emits `wheel` with `ctrlKey: true` (and/or WebKit gesture events).
+      let pinchAccum = 0;
+      let pinchResetTimer: ReturnType<typeof setTimeout> | null = null;
+      let wheelPinchActiveAt = 0;
+      let gestureStartSize = fontSize;
+
+      const focusHoveredPaneForPinch = (target: EventTarget | null) => {
+        if (sameTextSize || !(target instanceof Element)) return;
+        const paneEl = target.closest<HTMLElement>("[data-pane-id]");
+        const id = paneEl?.dataset.paneId;
+        if (id && id !== focusedPaneId) {
+          focusedPaneId = id;
+        }
+      };
+
+      const isPinchTargetValid = (target: EventTarget | null): boolean => {
+        if (!(target instanceof Element)) return false;
+        if (settingsOpen || guideOpen || paletteOpen || taskViewOpen || compareOpen) {
+          return false;
+        }
+        return Boolean(target.closest(".col-reader, .document-pane"));
+      };
+
+      const handlePinchWheel = (event: WheelEvent) => {
+        if (!event.ctrlKey || !isPinchTargetValid(event.target)) return;
+        event.preventDefault();
+        wheelPinchActiveAt = performance.now();
+        focusHoveredPaneForPinch(event.target);
+
+        pinchAccum += -event.deltaY;
+        if (pinchResetTimer !== null) clearTimeout(pinchResetTimer);
+        pinchResetTimer = setTimeout(() => {
+          pinchAccum = 0;
+          pinchResetTimer = null;
+        }, 160);
+
+        const stepPx = 18;
+        if (Math.abs(pinchAccum) >= stepPx) {
+          const steps = Math.trunc(pinchAccum / stepPx);
+          pinchAccum -= steps * stepPx;
+          const base = displayedFontSize;
+          setFontSize(base + steps);
+        }
+      };
+
+      const handleGestureStart = (event: Event) => {
+        if (!isPinchTargetValid(event.target)) return;
+        event.preventDefault();
+        focusHoveredPaneForPinch(event.target);
+        gestureStartSize = displayedFontSize;
+      };
+
+      const handleGestureChange = (event: Event) => {
+        if (!isPinchTargetValid(event.target)) return;
+        event.preventDefault();
+        if (performance.now() - wheelPinchActiveAt < 250) return;
+        const scale = (event as Event & { scale?: number }).scale;
+        if (typeof scale === "number" && Number.isFinite(scale) && scale > 0) {
+          setFontSize(Math.round(gestureStartSize * scale));
+        }
+      };
+
+      document.addEventListener("wheel", handlePinchWheel, {
+        passive: false,
+        capture: true,
+      });
+      document.addEventListener("gesturestart", handleGestureStart, {
+        passive: false,
+      });
+      document.addEventListener("gesturechange", handleGestureChange, {
+        passive: false,
+      });
+      unlisteners.push(() => {
+        if (pinchResetTimer !== null) clearTimeout(pinchResetTimer);
+        document.removeEventListener("wheel", handlePinchWheel, true);
+        document.removeEventListener("gesturestart", handleGestureStart);
+        document.removeEventListener("gesturechange", handleGestureChange);
       });
 
       const listeners = await Promise.all([
@@ -1844,12 +1925,21 @@
   }
 
   function toggleSidebarOrDrawer(): void {
+    // Explicit user toggle always exits focus mode and clears any stalled OS menu flag.
+    if (focusMode) {
+      focusMode = false;
+    }
+    resetNativeMenuOpenState();
     if (autoHideSidebar) {
       if (drawerPinned) {
         setDrawerPinned(false);
         autoHideCtrl?.hideNow();
+      } else if (drawerOverlayShown) {
+        autoHideCtrl?.hideNow();
+      } else if (autoHideCtrl) {
+        autoHideCtrl.forceOpen();
       } else {
-        autoHideCtrl?.toggle();
+        drawerState = "open";
       }
     } else if (sidebarStyle === "classic") {
       sidebarOpen = !sidebarOpen;
@@ -2636,16 +2726,19 @@
       }
     }
     schedulePersistOpenPanes();
+    autoHideCtrl?.reconcile();
   }
 
   function togglePaneMaximize(paneId: string): void {
     if (maximizedPaneId === paneId) {
       maximizedPaneId = null;
+      autoHideCtrl?.reconcile();
       return;
     }
     minimizedPaneIds = minimizedPaneIds.filter((id) => id !== paneId);
     maximizedPaneId = paneId;
     focusedPaneId = paneId;
+    autoHideCtrl?.reconcile();
   }
 
   function handleReorderPanes(ids: string[]): void {
@@ -6854,8 +6947,8 @@
     top: 0;
     left: 0;
     bottom: 0;
-    width: 12px;
-    z-index: 44;
+    width: 16px;
+    z-index: 55;
   }
 
   .col-drawer {
@@ -6878,7 +6971,7 @@
     top: 0;
     left: 0;
     bottom: 0;
-    z-index: 45;
+    z-index: 58;
     transform: translateX(-100%);
     opacity: 0;
     pointer-events: none;
@@ -6905,7 +6998,7 @@
     top: 0;
     left: 0;
     bottom: 0;
-    z-index: 45;
+    z-index: 58;
     display: flex;
     background: var(--sidebar);
     border-right: 1px solid var(--line);
