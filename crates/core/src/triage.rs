@@ -132,7 +132,8 @@ impl ReviewState {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct TriageResult {
     pub level: TriageLevel,
     pub reason: Option<String>,

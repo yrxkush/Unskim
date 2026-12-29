@@ -1,6 +1,9 @@
 mod compare;
 mod context_menu;
 mod import_queue;
+mod ipc_server;
+mod pdf_export;
+mod platform;
 mod window_blur;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,18 +23,22 @@ use import_queue::{
     spawn_import_worker,
 };
 use md_core::history::{HistoryStatus, HistoryStore, VersionMeta, VersionSource};
+use md_core::ipc_proto::ReviewDecision;
 use md_core::links::{ExternalUrlInfo, validate_external_url, validate_external_url_info};
 use md_core::writer::{EditableSource, LineEnding, load_editable_source, reconstruct_bytes};
 use md_core::{
     AppSettings, CommentRow, CommentStatus, DEFAULT_DEBOUNCE, Database, DocumentDiff, FileId,
     FileRegistry, FileRow, MAX_RENDER_BYTES, ProjectFsEvent, ProjectSummary, ProjectWatcher,
-    ProvenanceRecord, RealityReport, ReloadResult, RenderedDocument, SearchHit, SingleFileWatcher,
-    SymbolIndex, TriageLevel, blake3_hex, check_document_reality, check_folder_conflict,
-    classify_document, collect_scan_entries, compute_diff, compute_directory_stacks,
-    compute_repo_stamp, diff_stats, find_quote_anchor, folder_display_name,
-    format_comments_for_agent, infer_provenance_for_file, is_markdown_path,
-    open_contained_regular_file, read_file_bytes_contained, render_document_bytes,
-    scan_single_file,
+    ProvenanceRecord, RealityReport, ReloadResult, RenderedDocument, SearchHit, SectionDiffReport,
+    SingleFileWatcher, SymbolIndex, TriageLevel, apply_hunk_revert, blake3_hex,
+    check_document_reality, check_folder_conflict, classify_document, collect_scan_entries,
+    compute_diff, compute_directory_stacks, compute_repo_stamp, compute_section_diff, diff_stats,
+    find_quote_anchor, folder_display_name, format_comments_for_agent, infer_provenance_for_file,
+    is_markdown_path, open_contained_regular_file, read_file_bytes_contained,
+    render_document_bytes, scan_single_file,
+};
+use platform::{
+    HostPlatform, PlatformAppearance, PlatformIpcTransport, PlatformPdfExporter, PlatformReveal,
 };
 use serde::{Deserialize, Serialize};
 use tauri::menu::{
@@ -115,6 +122,9 @@ struct AppState {
     symbol_indexes: SymbolIndexCache,
     /// Per-file generation counter so stale Reality Check jobs discard outdated results.
     reality_gen: Arc<Mutex<HashMap<i64, u64>>>,
+    /// Authenticated local Unix domain socket IPC server (`unskim` CLI companion).
+    #[cfg(unix)]
+    ipc_server: Mutex<Option<Arc<ipc_server::IpcServerState>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1102,7 +1112,7 @@ fn set_app_icon_theme(app: AppHandle, dark: bool) -> Result<(), String> {
 
 #[tauri::command]
 fn get_appearance_capabilities() -> window_blur::AppearanceCapabilities {
-    window_blur::get_capabilities()
+    HostPlatform.capabilities()
 }
 
 #[tauri::command]
@@ -1732,6 +1742,437 @@ async fn export_document_html(
 }
 
 #[tauri::command]
+async fn export_document_pdf(
+    app: AppHandle,
+    indexed_file_id: Option<i64>,
+    session_file_id: Option<u64>,
+) -> Result<bool, String> {
+    let (title, raw_bytes) = tauri::async_runtime::spawn_blocking({
+        let app = app.clone();
+        move || {
+            let state = app.state::<AppState>();
+            if let Some(fid) = indexed_file_id {
+                let target = {
+                    let db = state
+                        .db
+                        .lock()
+                        .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+                    db.get_file_target(fid)
+                        .map_err(|err| format!("Could not look up file: {err}"))?
+                        .ok_or_else(|| "File is no longer indexed.".to_string())?
+                };
+                let (_, bytes) = md_core::read_file_bytes_contained(
+                    &target.canonical_path,
+                    Some(&target.project_root),
+                    false,
+                    md_core::MAX_RENDER_BYTES as u64,
+                )
+                .map_err(|err| format!("Could not read file: {err}"))?
+                .ok_or_else(|| "File is missing or unreadable.".to_string())?;
+                let name = target
+                    .canonical_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".to_string());
+                Ok::<_, String>((name, bytes))
+            } else if let Some(sid) = session_file_id {
+                let path = state
+                    .registry
+                    .lock()
+                    .map_err(|_| "Internal lock failed.".to_string())?
+                    .canonical_path(FileId(sid))
+                    .map(|p| p.to_path_buf())
+                    .ok_or_else(|| "File is no longer open.".to_string())?;
+                let bytes =
+                    std::fs::read(&path).map_err(|err| format!("Could not read file: {err}"))?;
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".to_string());
+                Ok((name, bytes))
+            } else {
+                Err("No open document to export.".to_string())
+            }
+        }
+    })
+    .await
+    .map_err(|err| format!("PDF export failed: {err}"))??;
+
+    let default_name = format!("{title}.pdf");
+    let app_for_dialog = app.clone();
+    let dest = tauri::async_runtime::spawn_blocking(move || {
+        app_for_dialog
+            .dialog()
+            .file()
+            .set_file_name(&default_name)
+            .add_filter("PDF", &["pdf"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|err| format!("Save dialog failed: {err}"))?;
+
+    let Some(file_path) = dest else {
+        return Ok(false);
+    };
+    let out_path = file_path
+        .into_path()
+        .map_err(|_| "Selected export path is not writable.".to_string())?;
+    let markdown = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let html = build_standalone_export_html(&title, &markdown);
+    let pdf_bytes =
+        tauri::async_runtime::spawn_blocking(move || HostPlatform.render_html_to_pdf(&html))
+            .await
+            .map_err(|err| format!("PDF render failed: {err}"))??;
+    std::fs::write(&out_path, pdf_bytes)
+        .map_err(|err| format!("Could not write PDF export: {err}"))?;
+    Ok(true)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+enum RevertHunkResponse {
+    Reverted {
+        new_hash: String,
+        byte_len: u64,
+        backup_stored: bool,
+    },
+    Conflict {
+        disk_hash: String,
+        disk_content: Option<String>,
+    },
+    NeedsConfirmNoBackup,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CliStatusInfo {
+    running: bool,
+    transport: &'static str,
+    socket_path: String,
+    active_reviews: usize,
+    cli_installed: bool,
+    install_path: String,
+    bundled_cli_found: bool,
+}
+
+#[tauri::command]
+async fn get_section_diff(
+    app: AppHandle,
+    file_id: i64,
+    include_line_diffs: Option<bool>,
+) -> Result<Option<SectionDiffReport>, String> {
+    let with_lines = include_line_diffs.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+        };
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let Some(current_bytes) =
+            read_contained_bytes_for_diff(&target.canonical_path, &target.project_root)
+        else {
+            return Ok(None);
+        };
+        let baseline = state
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| db.get_snapshot(file_id).ok().flatten())
+            .or_else(|| {
+                state
+                    .session_baselines
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(file_id))
+            });
+        let Some(old_bytes) = baseline else {
+            return Ok(None);
+        };
+        Ok(compute_section_diff(&old_bytes, &current_bytes, with_lines))
+    })
+    .await
+    .map_err(|err| format!("Could not compute section diff: {err}"))?
+}
+
+#[tauri::command]
+async fn revert_diff_hunk(
+    app: AppHandle,
+    file_id: i64,
+    hunk_index: usize,
+    expected_hash: String,
+    confirm_no_backup: Option<bool>,
+) -> Result<RevertHunkResponse, String> {
+    let allow_no_backup = confirm_no_backup.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            db.get_file_target(file_id)
+                .map_err(|err| format!("Could not look up file: {err}"))?
+                .ok_or_else(|| "File is no longer indexed.".to_string())?
+        };
+        let current_bytes = read_file_bytes_contained(
+            &target.canonical_path,
+            Some(&target.project_root),
+            true,
+            MAX_RENDER_BYTES as u64,
+        )
+        .map_err(|err| format!("Could not read file: {err}"))?
+        .map(|(_, b)| b)
+        .ok_or_else(|| "File is missing or unreadable.".to_string())?;
+
+        let disk_hash = blake3_hex(&current_bytes);
+        if disk_hash != expected_hash {
+            return Ok(RevertHunkResponse::Conflict {
+                disk_hash,
+                disk_content: String::from_utf8(current_bytes).ok(),
+            });
+        }
+
+        let reviewed_bytes = state
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| db.get_snapshot(file_id).ok().flatten())
+            .or_else(|| {
+                state
+                    .session_baselines
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(file_id))
+            })
+            .ok_or_else(|| "No reviewed snapshot found to revert against.".to_string())?;
+
+        let backup_ready = state
+            .history
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref()?.is_enabled().ok())
+            .unwrap_or(false);
+        if !backup_ready && !allow_no_backup {
+            return Ok(RevertHunkResponse::NeedsConfirmNoBackup);
+        }
+
+        let reverted_bytes = apply_hunk_revert(&current_bytes, &reviewed_bytes, hunk_index)
+            .map_err(|err| format!("Cannot revert hunk: {err}"))?;
+
+        let (resp, updated_baseline) = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| "Database lock failed. Restart the app.".to_string())?;
+            let mut hist_guard = state
+                .history
+                .lock()
+                .map_err(|_| "History lock failed. Restart the app.".to_string())?;
+            let mut self_writes = state
+                .last_app_written_hash
+                .lock()
+                .map_err(|_| "Internal lock failed. Restart the app.".to_string())?;
+            write_and_sync_file(
+                &db,
+                hist_guard.as_mut(),
+                &mut self_writes,
+                file_id,
+                target.project_id,
+                &target.project_root,
+                &target.canonical_path,
+                &reverted_bytes,
+                Some(&expected_hash),
+                false,
+            )
+            .map_err(|err| format!("Could not save reverted hunk: {err}"))?
+        };
+
+        if let Some(bytes) = updated_baseline
+            && let Ok(mut baselines) = state.session_baselines.lock()
+        {
+            baselines.insert(file_id, bytes);
+        }
+
+        // If reverting made the file match the reviewed snapshot byte-for-byte, clear changed state.
+        if matches!(resp, SaveFileResponse::Saved { .. })
+            && reverted_bytes == reviewed_bytes
+            && let Ok(db) = state.db.lock()
+        {
+            let _ = db.mark_read_with_snapshot(file_id, Some(&reverted_bytes));
+        }
+
+        let _ = app.emit("inbox-updated", ());
+        sync_dock_badge(&app);
+
+        match resp {
+            SaveFileResponse::Saved {
+                new_hash,
+                byte_len,
+                backup_stored,
+            } => Ok(RevertHunkResponse::Reverted {
+                new_hash,
+                byte_len,
+                backup_stored,
+            }),
+            SaveFileResponse::Conflict {
+                disk_hash,
+                disk_content,
+            } => Ok(RevertHunkResponse::Conflict {
+                disk_hash,
+                disk_content,
+            }),
+        }
+    })
+    .await
+    .map_err(|err| format!("Could not revert hunk: {err}"))?
+}
+
+#[tauri::command]
+async fn get_active_review(
+    app: AppHandle,
+    file_id: i64,
+) -> Result<Option<ipc_server::ActiveReviewInfo>, String> {
+    #[cfg(unix)]
+    {
+        let state = app.state::<AppState>();
+        let ipc_opt = state.ipc_server.lock().ok().and_then(|g| g.clone());
+        Ok(ipc_opt.and_then(|ipc| ipc.reviews.lock().ok()?.active_for_file(file_id)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (app, file_id);
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn submit_review_decision(
+    app: AppHandle,
+    file_id: i64,
+    decision: ReviewDecision,
+    note: Option<String>,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let ipc_opt = app
+            .state::<AppState>()
+            .ipc_server
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let ipc = ipc_opt.ok_or_else(|| "IPC server is not running.".to_string())?;
+        ipc_server::submit_decision(&app, &ipc, file_id, decision, note)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (app, file_id, decision, note);
+        Err("CLI review IPC is currently supported on macOS only.".to_string())
+    }
+}
+
+fn find_bundled_cli_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let beside = dir.join("unskim");
+    if beside.is_file() {
+        return Some(beside);
+    }
+    None
+}
+
+fn default_cli_install_path() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| "HOME environment variable is not set.".to_string())?;
+    Ok(PathBuf::from(home)
+        .join(".local")
+        .join("bin")
+        .join("unskim"))
+}
+
+#[tauri::command]
+async fn get_cli_status(app: AppHandle) -> Result<CliStatusInfo, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Could not resolve app data dir: {err}"))?;
+    let default_socket_path = HostPlatform.socket_path(&data_dir);
+    let install_path_buf =
+        default_cli_install_path().unwrap_or_else(|_| PathBuf::from("~/.local/bin/unskim"));
+    let cli_installed = std::fs::symlink_metadata(&install_path_buf).is_ok();
+    let bundled_cli_found = find_bundled_cli_binary().is_some();
+
+    #[cfg(unix)]
+    let (running, active_reviews, socket_path) = app
+        .state::<AppState>()
+        .ipc_server
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|ipc| {
+            (
+                true,
+                ipc.reviews.lock().map(|r| r.active_count()).unwrap_or(0),
+                ipc.socket_path.to_string_lossy().into_owned(),
+            )
+        })
+        .unwrap_or_else(|| (false, 0, default_socket_path.to_string_lossy().into_owned()));
+    #[cfg(not(unix))]
+    let (running, active_reviews, socket_path) =
+        (false, 0, default_socket_path.to_string_lossy().into_owned());
+
+    Ok(CliStatusInfo {
+        running,
+        transport: HostPlatform.transport_name(),
+        socket_path,
+        active_reviews,
+        cli_installed,
+        install_path: install_path_buf.to_string_lossy().into_owned(),
+        bundled_cli_found,
+    })
+}
+
+#[tauri::command]
+async fn install_cli_symlink() -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        let target_bin = find_bundled_cli_binary().ok_or_else(|| {
+            "Bundled `unskim` CLI binary was not found inside the app bundle. Build the CLI first."
+                .to_string()
+        })?;
+        let dest = default_cli_install_path()?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("Could not create ~/.local/bin: {err}"))?;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+            if meta.file_type().is_symlink() {
+                std::fs::remove_file(&dest)
+                    .map_err(|err| format!("Could not replace existing symlink: {err}"))?;
+            } else {
+                return Err(format!(
+                    "{} already exists and is not a symlink. Remove or rename it first.",
+                    dest.display()
+                ));
+            }
+        }
+        std::os::unix::fs::symlink(&target_bin, &dest)
+            .map_err(|err| format!("Could not create symlink at {}: {err}", dest.display()))?;
+        Ok(dest.to_string_lossy().into_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        Err("CLI symlink install is currently supported on macOS only.".to_string())
+    }
+}
+
+#[tauri::command]
 async fn print_document(app: AppHandle) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     let app_for_main = app.clone();
@@ -2345,20 +2786,7 @@ async fn reveal_in_finder(
             return Err("Select a file or folder to reveal in Finder.".to_string());
         };
 
-        #[cfg(target_os = "macos")]
-        {
-            Command::new("/usr/bin/open")
-                .arg("-R")
-                .arg(&reveal_target)
-                .spawn()
-                .map(|_| ())
-                .map_err(|err| format!("Could not open Finder: {err}"))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = reveal_target;
-            Err("Reveal in Finder is supported on macOS only.".to_string())
-        }
+        HostPlatform.reveal_path(&reveal_target)
     })
     .await
     .map_err(|err| format!("Could not reveal in Finder: {err}"))?
@@ -3981,6 +4409,19 @@ pub fn run() {
                 }
             }
 
+            let ipc_server_state = {
+                #[cfg(unix)]
+                {
+                    match ipc_server::start(app.handle().clone(), data_dir.clone()) {
+                        Ok(s) => Some(s),
+                        Err(err) => {
+                            eprintln!("IPC server disabled: {err}");
+                            None
+                        }
+                    }
+                }
+            };
+
             app.manage(context_menu::ContextMenuState::default());
             app.manage(AppState {
                 single_watcher: Mutex::new(None),
@@ -4001,6 +4442,8 @@ pub fn run() {
                 session_baselines: Mutex::new(BaselineCache::default()),
                 symbol_indexes: Arc::new(Mutex::new(HashMap::new())),
                 reality_gen: Arc::new(Mutex::new(HashMap::new())),
+                #[cfg(unix)]
+                ipc_server: Mutex::new(ipc_server_state),
             });
 
             restore_window_size(app.handle());
@@ -4125,6 +4568,13 @@ pub fn run() {
             get_file_provenance,
             check_file_reality,
             export_document_html,
+            export_document_pdf,
+            get_section_diff,
+            revert_diff_hunk,
+            get_active_review,
+            submit_review_decision,
+            get_cli_status,
+            install_cli_symlink,
             print_document,
             resolve_relative_link,
             mark_pane_visible_read,

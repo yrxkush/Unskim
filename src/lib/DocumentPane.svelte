@@ -23,12 +23,14 @@
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import X from "@lucide/svelte/icons/x";
   import EditorPane from "$lib/EditorPane.svelte";
+  import ReviewActionBar from "$lib/ReviewActionBar.svelte";
   import { formatDisplayFileName } from "$lib/fileLabels";
   import type {
     CommentRow,
     DocumentDiff,
     DocumentPaneState,
     LineWidth,
+    SectionChangeKind,
     SplitDiffRow,
   } from "$lib/types";
 
@@ -60,6 +62,13 @@
     onRefreshReality?: (paneId: string) => void;
     onJumpToSourceLine?: (paneId: string, line: number) => void;
     onJumpLineConsumed?: (paneId: string) => void;
+    onSetDiffViewMode?: (paneId: string, mode: "lines" | "split" | "sections") => void;
+    onRevertHunk?: (paneId: string, hunkIndex: number, confirmNoBackup: boolean) => void;
+    onSubmitReview?: (
+      paneId: string,
+      decision: "approved" | "changes_requested" | "dismissed",
+      note: string | null,
+    ) => void;
     onDragPointerDown?: (event: PointerEvent) => void;
     onDragPointerMove?: (event: PointerEvent) => void;
     onDragPointerUp?: (event: PointerEvent) => void;
@@ -137,6 +146,9 @@
     onRefreshReality,
     onJumpToSourceLine,
     onJumpLineConsumed,
+    onSetDiffViewMode,
+    onRevertHunk,
+    onSubmitReview,
     onDragPointerDown,
     onDragPointerMove,
     onDragPointerUp,
@@ -196,6 +208,8 @@
   let isIntersecting = $state(false);
   let showFullPlainText = $state(false);
   let provExpanded = $state(false);
+  let pendingRevertHunkIdx = $state<number | null>(null);
+  let expandedSectionIds = $state<Set<number>>(new Set());
 
   let lastPlainDocKey = "";
   let lastRestoredIdentity = "";
@@ -295,10 +309,40 @@
       ? "0 words"
       : `${wordCount.toLocaleString()} ${wordCount === 1 ? "word" : "words"} · ${Math.max(1, Math.ceil(wordCount / 220))} min read`,
   );
+  let activeDiffMode = $derived(
+    pane.diffViewMode ?? (paneWidth >= SPLIT_DIFF_BREAKPOINT ? "split" : "lines"),
+  );
   let useSplitDiff = $derived(
-    paneWidth >= SPLIT_DIFF_BREAKPOINT &&
+    activeDiffMode === "split" &&
+      paneWidth >= SPLIT_DIFF_BREAKPOINT &&
       (pane.diff?.splitRows?.length ?? 0) > 0,
   );
+  function toggleSectionExpanded(id: number): void {
+    const next = new Set(expandedSectionIds);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    expandedSectionIds = next;
+  }
+  function sectionKindLabel(kind: SectionChangeKind, oldIdx: number | null, newIdx: number | null, similarity: number): string {
+    switch (kind) {
+      case "moved":
+        return `Moved #${oldIdx ?? "?"} → #${newIdx ?? "?"}`;
+      case "movedAndEdited":
+        return `Moved #${oldIdx ?? "?"} → #${newIdx ?? "?"} · Edited`;
+      case "renamed":
+        return `Renamed (${Math.round(similarity * 100)}%)`;
+      case "rewritten":
+        return `Rewritten (${Math.round(similarity * 100)}%)`;
+      case "edited":
+        return "Edited";
+      case "added":
+        return "Added";
+      case "removed":
+        return "Removed";
+      default:
+        return "Unchanged";
+    }
+  }
   let plainTextTruncated = $derived(
     pane.document !== null &&
       pane.document.mode === "plainText" &&
@@ -746,15 +790,44 @@
   function handleBodyContextMenu(event: MouseEvent): void {
     onBodyContextMenu?.(pane.paneId, event);
   }
+  function handlePaneKeydown(event: KeyboardEvent): void {
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+    if (
+      event.key === "R" &&
+      event.shiftKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      pane.showDiff &&
+      activeDiffMode !== "sections" &&
+      pane.indexedFileId !== null &&
+      pane.diff &&
+      pane.diff.hunkCount > 0 &&
+      onRevertHunk
+    ) {
+      event.preventDefault();
+      pendingRevertHunkIdx = pane.activeHunk;
+    }
+  }
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
   class={["document-pane", { focused: isFocused, translucent }]}
   aria-label={displayName}
   data-pane-id={pane.paneId}
   bind:this={paneEl}
   onpointerdown={() => onFocus?.(pane.paneId)}
+  onkeydown={handlePaneKeydown}
 >
   <header
     class={["pane-toolbar", { focused: isFocused }]}
@@ -949,6 +1022,20 @@
     </div>
   </header>
 
+  {#if pane.activeReview && onSubmitReview}
+    {#key pane.activeReview.requestId}
+      <ReviewActionBar
+        agent={pane.activeReview.agent}
+        promptSummary={pane.activeReview.promptSummary}
+        {openCommentCount}
+        submitting={Boolean(pane.reviewSubmitting)}
+        onApprove={(note) => onSubmitReview(pane.paneId, "approved", note)}
+        onSendBack={(note) => onSubmitReview(pane.paneId, "changes_requested", note)}
+        onDismiss={() => onSubmitReview(pane.paneId, "dismissed", null)}
+      />
+    {/key}
+  {/if}
+
   {#if showProvenanceBar && latestProv}
     <div class="prov-bar">
       <button
@@ -1112,27 +1199,75 @@
           </span>
 
           <div class="diff-nav">
-            <span class="diff-hunk-label">
-              {pane.activeHunk + 1} / {pane.diff.hunkCount}
-            </span>
-            <button
-              type="button"
-              class="icon-btn"
-              aria-label="Previous change"
-              data-tooltip
-              onclick={() => onJumpHunk?.(pane.paneId, -1)}
-            >
-              <ChevronUp size={16} strokeWidth={1.75} />
-            </button>
-            <button
-              type="button"
-              class="icon-btn"
-              aria-label="Next change"
-              data-tooltip
-              onclick={() => onJumpHunk?.(pane.paneId, 1)}
-            >
-              <ChevronDown size={16} strokeWidth={1.75} />
-            </button>
+            <div class="diff-mode-group" role="tablist" aria-label="Diff view mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeDiffMode === "lines"}
+                class={["diff-mode-btn", { active: activeDiffMode === "lines" }]}
+                onclick={() => onSetDiffViewMode?.(pane.paneId, "lines")}
+              >
+                Lines
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeDiffMode === "split"}
+                class={["diff-mode-btn", { active: activeDiffMode === "split" }]}
+                onclick={() => onSetDiffViewMode?.(pane.paneId, "split")}
+              >
+                Split
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeDiffMode === "sections"}
+                class={["diff-mode-btn", { active: activeDiffMode === "sections" }]}
+                onclick={() => {
+                  pendingRevertHunkIdx = null;
+                  onSetDiffViewMode?.(pane.paneId, "sections");
+                }}
+              >
+                Sections
+              </button>
+            </div>
+
+            {#if activeDiffMode !== "sections"}
+              <span class="diff-hunk-label">
+                {pane.activeHunk + 1} / {pane.diff.hunkCount}
+              </span>
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label="Previous change"
+                data-tooltip
+                onclick={() => onJumpHunk?.(pane.paneId, -1)}
+              >
+                <ChevronUp size={16} strokeWidth={1.75} />
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label="Next change"
+                data-tooltip
+                onclick={() => onJumpHunk?.(pane.paneId, 1)}
+              >
+                <ChevronDown size={16} strokeWidth={1.75} />
+              </button>
+              {#if pane.indexedFileId !== null && pane.diff.hunkCount > 0 && onRevertHunk}
+                <button
+                  type="button"
+                  class="btn"
+                  disabled={Boolean(pane.revertingHunk)}
+                  title="Revert active change hunk (⇧R)"
+                  onclick={() => {
+                    pendingRevertHunkIdx = pane.activeHunk;
+                  }}
+                >
+                  Revert hunk
+                </button>
+              {/if}
+            {/if}
             {#if pane.indexedFileId !== null}
               <button
                 type="button"
@@ -1152,13 +1287,126 @@
           </div>
         </div>
 
+        {#if pendingRevertHunkIdx !== null && onRevertHunk}
+          <div class="banner" role="alertdialog" aria-label="Confirm revert hunk">
+            <span>
+              Revert change {pendingRevertHunkIdx + 1} of {pane.diff.hunkCount} back to last reviewed?
+              {#if !historyBackupAvailable}
+                History is off — there is no backup copy of the current file.
+              {/if}
+            </span>
+            <div class="banner-actions">
+              <button
+                type="button"
+                class="btn"
+                onclick={() => (pendingRevertHunkIdx = null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                class="btn"
+                disabled={Boolean(pane.revertingHunk)}
+                onclick={() => {
+                  const idx = pendingRevertHunkIdx!;
+                  pendingRevertHunkIdx = null;
+                  onRevertHunk(pane.paneId, idx, !historyBackupAvailable);
+                }}
+              >
+                Confirm revert
+              </button>
+            </div>
+          </div>
+        {/if}
+
         {#if pane.diff.notice}
           <div class="banner" role="status">
             <span>{pane.diff.notice}</span>
           </div>
         {/if}
 
-        {#if useSplitDiff}
+        {#if activeDiffMode === "sections"}
+          <div class="section-diff-list" role="region" aria-label="Section-level changes">
+            {#if pane.sectionDiffLoading}
+              <p class="muted-text">Analyzing document sections…</p>
+            {:else if !pane.sectionDiff}
+              <p class="muted-text">No section comparison available.</p>
+            {:else if pane.sectionDiff.fellBackToLineDiff}
+              <div class="banner" role="status">
+                <span>Too many sections to summarize ({pane.sectionDiff.fallbackReason}). Showing line diff instead.</span>
+                <button
+                  type="button"
+                  class="btn"
+                  onclick={() => onSetDiffViewMode?.(pane.paneId, "lines")}
+                >
+                  Lines view
+                </button>
+              </div>
+            {:else}
+              <div class="section-diff-summary">
+                {#if pane.sectionDiff.movedCount > 0}<span>{pane.sectionDiff.movedCount} moved</span>{/if}
+                {#if pane.sectionDiff.editedCount > 0}<span>{pane.sectionDiff.editedCount} edited</span>{/if}
+                {#if pane.sectionDiff.addedCount > 0}<span>{pane.sectionDiff.addedCount} added</span>{/if}
+                {#if pane.sectionDiff.removedCount > 0}<span>{pane.sectionDiff.removedCount} removed</span>{/if}
+                <span>{pane.sectionDiff.unchangedCount} unchanged</span>
+              </div>
+              {#each pane.sectionDiff.sections as sec (sec.id)}
+                <div class={["section-card", `sec-${sec.kind}`]}>
+                  <button
+                    type="button"
+                    class="section-card-head"
+                    aria-expanded={expandedSectionIds.has(sec.id)}
+                    onclick={() => toggleSectionExpanded(sec.id)}
+                  >
+                    <span class="section-card-title">
+                      {#if expandedSectionIds.has(sec.id)}
+                        <ChevronDown size={14} strokeWidth={1.75} />
+                      {:else}
+                        <ChevronRight size={14} strokeWidth={1.75} />
+                      {/if}
+                      <span class="section-heading-text">{sec.heading}</span>
+                      {#if sec.oldHeading && sec.oldHeading !== sec.heading}
+                        <span class="section-old-heading">← {sec.oldHeading}</span>
+                      {/if}
+                    </span>
+                    <span class="section-card-meta">
+                      {#if sec.addedLines > 0}<span class="diff-stat-add">+{sec.addedLines}</span>{/if}
+                      {#if sec.removedLines > 0}<span class="diff-stat-del">-{sec.removedLines}</span>{/if}
+                      <span class="section-badge">
+                        {sectionKindLabel(sec.kind, sec.oldIndex, sec.newIndex, sec.similarity)}
+                      </span>
+                    </span>
+                  </button>
+                  {#if expandedSectionIds.has(sec.id)}
+                    <div class="section-card-body">
+                      {#if sec.lineDiff && sec.lineDiff.lines.length > 0}
+                        {#each sec.lineDiff.lines as line, li (li)}
+                          <div
+                            class={[
+                              "diff-line",
+                              {
+                                "diff-add": line.kind === "insert",
+                                "diff-del": line.kind === "delete",
+                              },
+                            ]}
+                          >
+                            <span class="diff-lineno">{line.kind === "delete" ? (line.oldLine ?? "") : (line.newLine ?? "")}</span>
+                            <span class="diff-sign" aria-hidden="true">{line.kind === "insert" ? "+" : line.kind === "delete" ? "-" : " "}</span>
+                            <span class="diff-text">{line.text}</span>
+                          </div>
+                        {/each}
+                      {:else}
+                        <p class="section-unchanged-copy">
+                          {sec.kind === "moved" ? "Moved intact with identical content." : "No line-level changes in this section."}
+                        </p>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            {/if}
+          </div>
+        {:else if useSplitDiff}
           <div class="diff-split" role="region" aria-label="Side-by-side changes">
             <div class="diff-split-head">
               <div class="diff-split-col-label">Last reviewed</div>
@@ -2473,6 +2721,152 @@
     font-family: var(--mono-font);
     white-space: nowrap;
     flex-shrink: 0;
+  }
+
+  .diff-mode-group {
+    display: inline-flex;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .diff-mode-btn {
+    appearance: none;
+    border: 0;
+    border-right: 1px solid var(--line);
+    background: var(--reader);
+    color: var(--muted);
+    font-family: var(--ui-font);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 4px 8px;
+    cursor: pointer;
+  }
+
+  .diff-mode-btn:last-child {
+    border-right: 0;
+  }
+
+  .diff-mode-btn.active {
+    background: var(--selected);
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .section-diff-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .section-diff-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-family: var(--ui-font);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    padding: 0 2px;
+  }
+
+  .section-card {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--reader);
+    overflow: hidden;
+  }
+
+  .section-card.sec-added {
+    border-left: 3px solid #2f855a;
+  }
+
+  .section-card.sec-removed {
+    border-left: 3px solid #d94646;
+  }
+
+  .section-card.sec-moved,
+  .section-card.sec-movedAndEdited {
+    border-left: 3px solid var(--accent);
+  }
+
+  .section-card.sec-edited,
+  .section-card.sec-renamed,
+  .section-card.sec-rewritten {
+    border-left: 3px solid #e67e22;
+  }
+
+  .section-card-head {
+    appearance: none;
+    width: 100%;
+    border: 0;
+    background: var(--list);
+    color: var(--text);
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    font-family: var(--ui-font);
+    font-size: 12.5px;
+    text-align: left;
+  }
+
+  .section-card-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .section-heading-text {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .section-old-heading {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .section-card-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    font-family: var(--mono-font);
+    font-size: 11px;
+  }
+
+  .section-badge {
+    font-family: var(--ui-font);
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .section-card-body {
+    border-top: 1px solid var(--line);
+    font-family: var(--mono-font);
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+
+  .section-unchanged-copy {
+    margin: 0;
+    padding: 8px 12px;
+    font-family: var(--ui-font);
+    font-size: 12px;
+    color: var(--muted);
   }
 
   .diff-split,

@@ -33,6 +33,7 @@
   import X from "@lucide/svelte/icons/x";
   import { isWindowsPlatform, resolveUiAppIcon } from "$lib/appIcon";
   import type {
+    CliStatusInfo,
     DocFont,
     HistoryStatus,
     LineWidth,
@@ -49,6 +50,7 @@
     | "editor"
     | "folders"
     | "history"
+    | "cli"
     | "shortcuts"
     | "advanced";
 
@@ -104,6 +106,11 @@
     historyStatus: HistoryStatus;
     historyBusy: boolean;
     perfOverlayOpen: boolean;
+    cliStatus?: CliStatusInfo | null;
+    cliBusy?: boolean;
+    cliNotice?: string | null;
+    onInstallCli?: () => void;
+    onRefreshCliStatus?: () => void;
     onClose: () => void;
     onSetSidebarStyle: (v: SidebarStyle) => void;
     onSetAutoHideSidebar: (v: boolean) => void;
@@ -160,9 +167,28 @@
     { id: "editor", label: "Editor", group: 0 },
     { id: "folders", label: "Folders", group: 1 },
     { id: "history", label: "History", group: 1 },
+    { id: "cli", label: "Agent & CLI", group: 2 },
     { id: "shortcuts", label: "Shortcuts", group: 2 },
     { id: "advanced", label: "Advanced", group: 2 },
   ];
+
+  const CLAUDE_HOOK_SNIPPET = `{
+  "hooks": {
+    "PostToolUse": [{
+      "matcher": "Edit|Write",
+      "hooks": [{ "type": "command", "command": "unskim hook claude-post-tool --best-effort" }]
+    }],
+    "Stop": [{
+      "hooks": [{ "type": "command", "command": "unskim hook claude-stop --wait --format markdown", "timeout": 1800 }]
+    }]
+  }
+}`;
+  const CODEX_HOOK_SNIPPET = `notify = ["unskim", "hook", "codex-notify", "--best-effort"]`;
+  const CURSOR_HOOK_SNIPPET = `unskim hook cursor --best-effort`;
+
+  function copySnippet(text: string): void {
+    void navigator.clipboard?.writeText(text).catch(() => {});
+  }
 
   const SHORTCUTS: Array<{ keys: string; desc: string }> = [
     { keys: "⌘T  /  ⌘\\", desc: "Show or hide sidebar / drawer" },
@@ -182,6 +208,8 @@
     { keys: "⇧⌘D", desc: "Toggle performance overlay" },
     { keys: "⇧⌘C", desc: "Toggle Reality Check panel" },
     { keys: "⌥ Double-click", desc: "Edit at clicked source line" },
+    { keys: "⇧R", desc: "Revert focused diff hunk" },
+    { keys: "⇧⌘A / ⇧⌘S", desc: "Approve or send back CLI review" },
     { keys: "p / a / t / ⇧D", desc: "Pin, archive, tags, toggle decision" },
     { keys: "j / k  ·  Enter", desc: "Move selection and open" },
     { keys: "Esc", desc: "Leave focus mode, Task view, or modal" },
@@ -275,6 +303,8 @@
                 <Folder size={15} strokeWidth={1.75} />
               {:else if cat.id === "history"}
                 <History size={15} strokeWidth={1.75} />
+              {:else if cat.id === "cli"}
+                <Terminal size={15} strokeWidth={1.75} />
               {:else if cat.id === "shortcuts"}
                 <Keyboard size={15} strokeWidth={1.75} />
               {:else}
@@ -1108,6 +1138,100 @@
             </div>
           </div>
 
+        {:else if activeCategory === "cli"}
+          <div class="group-block">
+            <div class="group-label-row">
+              <span class="group-label">Local IPC &amp; CLI</span>
+              <button
+                type="button"
+                class="btn-small"
+                disabled={props.cliBusy}
+                onclick={() => props.onRefreshCliStatus?.()}
+              >
+                Refresh
+              </button>
+            </div>
+            <div class="settings-card">
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-blue"><Terminal size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">
+                      {props.cliStatus?.running ? "IPC socket active" : "IPC socket offline"}
+                    </span>
+                    <span class="row-desc">
+                      {props.cliStatus
+                        ? `${props.cliStatus.transport} · ${props.cliStatus.activeReviews} waiting review(s) · zero network ports`
+                        : "Local authenticated Unix socket (0700/0600, 256-bit token)."}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-purple"><Terminal size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Install <code>unskim</code> command</span>
+                    <span class="row-desc">
+                      {#if props.cliStatus?.cliInstalled}
+                        Installed at {props.cliStatus.installPath}
+                      {:else if props.cliStatus?.bundledCliFound}
+                        Creates symlink at {props.cliStatus.installPath} (never edits shell rc files).
+                      {:else}
+                        Build <code>unskim</code> inside the app bundle to enable one-click install.
+                      {/if}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="btn-small btn-accent"
+                  disabled={props.cliBusy || !props.cliStatus?.bundledCliFound}
+                  onclick={() => props.onInstallCli?.()}
+                >
+                  {props.cliStatus?.cliInstalled ? "Re-link" : "Install…"}
+                </button>
+              </div>
+            </div>
+            {#if props.cliNotice}
+              <p class="row-desc" role="status">{props.cliNotice}</p>
+            {/if}
+          </div>
+
+          <div class="group-block">
+            <div class="group-label">Agent Hook Recipes</div>
+            <div class="settings-card">
+              <div class="cli-snippet-block">
+                <div class="cli-snippet-head">
+                  <span class="row-title">Claude Code (<code>~/.claude/settings.json</code>)</span>
+                  <button type="button" class="btn-small" onclick={() => copySnippet(CLAUDE_HOOK_SNIPPET)}>
+                    Copy
+                  </button>
+                </div>
+                <pre class="cli-snippet-pre">{CLAUDE_HOOK_SNIPPET}</pre>
+              </div>
+              <div class="cli-snippet-block">
+                <div class="cli-snippet-head">
+                  <span class="row-title">Codex CLI (<code>~/.codex/config.toml</code>)</span>
+                  <button type="button" class="btn-small" onclick={() => copySnippet(CODEX_HOOK_SNIPPET)}>
+                    Copy
+                  </button>
+                </div>
+                <pre class="cli-snippet-pre">{CODEX_HOOK_SNIPPET}</pre>
+              </div>
+              <div class="cli-snippet-block">
+                <div class="cli-snippet-head">
+                  <span class="row-title">Cursor (<code>~/.cursor/hooks.json</code>)</span>
+                  <button type="button" class="btn-small" onclick={() => copySnippet(CURSOR_HOOK_SNIPPET)}>
+                    Copy
+                  </button>
+                </div>
+                <pre class="cli-snippet-pre">{CURSOR_HOOK_SNIPPET}</pre>
+              </div>
+            </div>
+          </div>
+
         {:else if activeCategory === "shortcuts"}
           <div class="group-block">
             <div class="group-label">Keyboard Shortcuts</div>
@@ -1693,6 +1817,40 @@
   .shortcut-row {
     min-height: 36px;
     padding: 6px 14px;
+  }
+
+  .cli-snippet-block {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .cli-snippet-block:last-child {
+    border-bottom: 0;
+  }
+
+  .cli-snippet-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .cli-snippet-pre {
+    margin: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--reader);
+    color: var(--text);
+    font-family: var(--mono-font);
+    font-size: 11px;
+    line-height: 1.45;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   .kbd-badge {

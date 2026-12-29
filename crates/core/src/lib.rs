@@ -5,11 +5,13 @@ pub mod error;
 pub mod history;
 pub mod images;
 pub mod indexer;
+pub mod ipc_proto;
 pub mod links;
 pub mod provenance;
 pub mod reality;
 pub mod registry;
 pub mod render;
+pub mod section_diff;
 pub mod stack;
 pub mod triage;
 pub mod watcher;
@@ -23,7 +25,9 @@ pub use db::{
     FileStatus, IndexedFileTarget, MAX_FONT_SIZE, MAX_SIDEBAR_WIDTH, MIN_FONT_SIZE,
     MIN_SIDEBAR_WIDTH, ProjectRecord, ProjectSummary, ScanStats, SearchHit,
 };
-pub use diff::{DiffLine, DiffLineKind, DocumentDiff, compute_diff, diff_stats};
+pub use diff::{
+    DiffLine, DiffLineKind, DocumentDiff, HunkPatch, apply_hunk_revert, compute_diff, diff_stats,
+};
 pub use error::CoreError;
 pub use indexer::{
     FolderSkipReason, IGNORED_DIRS, check_folder_conflict, collect_scan_entries,
@@ -48,6 +52,10 @@ pub use render::{
     Heading, LocalImageRef, MAX_PLAIN_TEXT_BYTES, MAX_RENDER_BYTES, RenderMode, RenderedDocument,
     RenderedMarkdown, render_document_bytes, render_markdown, sanitize_html,
     toggle_markdown_task_checkbox,
+};
+pub use section_diff::{
+    SectionChangeKind, SectionDiffItem, SectionDiffReport, compute_section_diff,
+    compute_section_line_diff,
 };
 pub use stack::{compute_directory_stacks, compute_stack_key, compute_stack_rank};
 pub use triage::{ReviewState, TriageLevel, TriageResult, classify_document, normalize_tag};

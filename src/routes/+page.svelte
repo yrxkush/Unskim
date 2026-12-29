@@ -62,7 +62,9 @@
   } from "$lib/contextMenus";
   import type {
     AppearanceCapabilities,
+    ActiveReviewInfo,
     AppSettings,
+    CliStatusInfo,
     CommentRow,
     ComparePayload,
     DemoState,
@@ -90,9 +92,11 @@
     ReloadResult,
     RenderedDocument,
     RestoreResult,
+    RevertHunkResponse,
     RowDensity,
     SaveFileResponse,
     SearchHit,
+    SectionDiffReport,
     SidebarStyle,
     SortMode,
     TimelineEntry,
@@ -263,6 +267,9 @@
   let activeTagFilter = $state<string | null>(null);
   let allTags = $state<string[]>([]);
   let tagsModalFile = $state<{ fileId: number; fileName: string; tags: string[] } | null>(null);
+  let cliStatus = $state<CliStatusInfo | null>(null);
+  let cliBusy = $state(false);
+  let cliNotice = $state<string | null>(null);
   let surface = $state<SurfaceMode>("solid");
   let translucentArea = $state<TranslucentArea>("sidebars");
   let blurRadius = $state(DEFAULT_BLUR_RADIUS);
@@ -736,6 +743,30 @@
         }),
         listen<number>("window-corner-radius", (event) => {
           applyCornerRadius(event.payload);
+        }),
+        listen<{ fileId: number; beside: boolean; review: ActiveReviewInfo | null }>(
+          "review-requested",
+          async (event) => {
+            const { fileId, beside, review } = event.payload;
+            await openFileInPane(fileId, beside ? "beside" : "replace");
+            if (review) {
+              const found = panes.find((p) => p.indexedFileId === fileId);
+              if (found) {
+                updatePane(found.paneId, { activeReview: review });
+              }
+            }
+            void refreshCliStatus();
+          },
+        ),
+        listen<{ fileId: number }>("review-cleared", (event) => {
+          const found = panes.find((p) => p.indexedFileId === event.payload.fileId);
+          if (found) {
+            updatePane(found.paneId, { activeReview: null, reviewSubmitting: false });
+          }
+          void refreshCliStatus();
+        }),
+        listen<{ sessionFileId: number }>("cli-open-session", (event) => {
+          void openBySessionFileId(event.payload.sessionFileId);
         }),
       ]);
 
@@ -1609,6 +1640,118 @@
     }
     updatePane(paneId, { pendingJumpLine: line });
     await togglePaneEdit(paneId);
+  }
+
+  async function refreshCliStatus(): Promise<void> {
+    try {
+      cliStatus = await invoke<CliStatusInfo>("get_cli_status");
+    } catch {
+      cliStatus = null;
+    }
+  }
+
+  async function handleInstallCli(): Promise<void> {
+    cliBusy = true;
+    cliNotice = null;
+    try {
+      const installed = await invoke<string>("install_cli_symlink");
+      cliNotice = `Installed symlink at ${installed}. Add ~/.local/bin to your PATH if needed.`;
+      await refreshCliStatus();
+    } catch (err) {
+      cliNotice = String(err);
+    } finally {
+      cliBusy = false;
+    }
+  }
+
+  async function handleSetDiffViewMode(
+    paneId: string,
+    mode: "lines" | "split" | "sections",
+  ): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane) return;
+    updatePane(paneId, { diffViewMode: mode });
+    if (
+      mode === "sections" &&
+      pane.indexedFileId !== null &&
+      !pane.sectionDiff &&
+      !pane.sectionDiffLoading
+    ) {
+      updatePane(paneId, { sectionDiffLoading: true });
+      try {
+        const report = await invoke<SectionDiffReport | null>("get_section_diff", {
+          fileId: pane.indexedFileId,
+          includeLineDiffs: true,
+        });
+        updatePane(paneId, { sectionDiff: report, sectionDiffLoading: false });
+      } catch {
+        updatePane(paneId, { sectionDiffLoading: false });
+      }
+    }
+  }
+
+  async function handleRevertDiffHunk(
+    paneId: string,
+    hunkIndex: number,
+    confirmNoBackup: boolean,
+  ): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) return;
+    if (!pane.diskHash) {
+      await reloadPaneDocument(paneId, true);
+      updatePane(paneId, { errorMsg: "File changed on disk. Reloaded without reverting." });
+      return;
+    }
+    updatePane(paneId, { revertingHunk: true });
+    try {
+      const resp = await invoke<RevertHunkResponse>("revert_diff_hunk", {
+        fileId: pane.indexedFileId,
+        hunkIndex,
+        expectedHash: pane.diskHash,
+        confirmNoBackup,
+      });
+      if (resp.status === "conflict") {
+        await reloadPaneDocument(paneId, true);
+        updatePane(paneId, { errorMsg: "File changed on disk before revert. Reloaded." });
+      } else if (resp.status === "needsConfirmNoBackup") {
+        updatePane(paneId, { errorMsg: "History is off — confirm revert without backup first." });
+      } else {
+        updatePane(paneId, { diskHash: resp.newHash, sectionDiff: null });
+        await reloadPaneDocument(paneId, true);
+        paneNotice = "Reverted change hunk.";
+      }
+    } catch (err) {
+      updatePane(paneId, { errorMsg: String(err) });
+    } finally {
+      updatePane(paneId, { revertingHunk: false });
+    }
+  }
+
+  async function handleSubmitReviewDecision(
+    paneId: string,
+    decision: "approved" | "changes_requested" | "dismissed",
+    note: string | null,
+  ): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || pane.indexedFileId === null) return;
+    updatePane(paneId, { reviewSubmitting: true });
+    try {
+      await invoke("submit_review_decision", {
+        fileId: pane.indexedFileId,
+        decision,
+        note,
+      });
+      updatePane(paneId, { activeReview: null, reviewSubmitting: false });
+      paneNotice =
+        decision === "approved"
+          ? "Review approved."
+          : decision === "changes_requested"
+            ? "Sent feedback back to agent."
+            : "Review dismissed.";
+      void refreshCliStatus();
+    } catch (err) {
+      updatePane(paneId, { errorMsg: String(err), reviewSubmitting: false });
+    }
   }
 
   function toggleSidebarOrDrawer(): void {
@@ -3520,6 +3663,7 @@
     settingsOpen = true;
     confirmDeleteAllHistory = false;
     void refreshHistoryStatus();
+    void refreshCliStatus();
   }
 
   async function runTryDemo(): Promise<void> {
@@ -4079,12 +4223,28 @@
     }
   }
 
+  async function handleExportPdf(paneId: string): Promise<void> {
+    const pane = panes.find((p) => p.paneId === paneId);
+    if (!pane || (!pane.indexedFileId && !pane.sessionFileId)) return;
+    try {
+      const saved = await invoke<boolean>("export_document_pdf", {
+        indexedFileId: pane.indexedFileId,
+        sessionFileId: pane.sessionFileId,
+      });
+      if (saved) {
+        paneNotice = `Exported ${pane.fileName} as PDF.`;
+      }
+    } catch (err) {
+      globalError = String(err);
+    }
+  }
+
   function handlePaneShareMenu(paneId: string, event: MouseEvent): void {
     const pane = panes.find((p) => p.paneId === paneId);
     void showShareMenu(event, {
       canExport: Boolean(pane?.document),
       onExportHtml: () => void handleExportHtml(paneId),
-      onExportPdf: () => void handlePrintDocument(paneId),
+      onExportPdf: () => void handleExportPdf(paneId),
       onPrint: () => void handlePrintDocument(paneId),
       onCopyRichText: () => void handleCopyRichText(paneId),
     });
@@ -4416,6 +4576,20 @@
           handleToggleReality(focusedPane.paneId);
         }
         return;
+      }
+      if (key.toLowerCase() === "a" && event.shiftKey && !event.altKey) {
+        if (focusedPane?.activeReview) {
+          event.preventDefault();
+          void handleSubmitReviewDecision(focusedPane.paneId, "approved", null);
+          return;
+        }
+      }
+      if (key.toLowerCase() === "s" && event.shiftKey && !event.altKey) {
+        if (focusedPane?.activeReview) {
+          event.preventDefault();
+          void handleSubmitReviewDecision(focusedPane.paneId, "changes_requested", null);
+          return;
+        }
       }
       if (key.toLowerCase() === "f" && event.shiftKey && !event.altKey) {
         event.preventDefault();
@@ -4886,6 +5060,11 @@
     onRefreshReality={(id) => void runRealityCheckForPane(id, true)}
     onJumpToSourceLine={(id, line) => void handleJumpToSourceLine(id, line)}
     onJumpLineConsumed={(id) => updatePane(id, { pendingJumpLine: null })}
+    onSetDiffViewMode={(id, mode) => void handleSetDiffViewMode(id, mode)}
+    onRevertHunk={(id, idx, confirmNoBackup) =>
+      void handleRevertDiffHunk(id, idx, confirmNoBackup)}
+    onSubmitReview={(id, decision, note) =>
+      void handleSubmitReviewDecision(id, decision, note)}
     onDragPointerDown={ctx.startDragReorder}
     onDragPointerMove={ctx.moveDragReorder}
     onDragPointerUp={ctx.endDragReorder}
@@ -5871,6 +6050,11 @@
     {historyStatus}
     {historyBusy}
     {perfOverlayOpen}
+    {cliStatus}
+    {cliBusy}
+    {cliNotice}
+    onInstallCli={() => void handleInstallCli()}
+    onRefreshCliStatus={() => void refreshCliStatus()}
     onClose={() => (settingsOpen = false)}
     onSetSidebarStyle={setSidebarStyle}
     onSetAutoHideSidebar={setAutoHideSidebar}

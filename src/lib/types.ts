@@ -206,14 +206,87 @@ export interface SplitDiffRow {
   hunkIndex: number | null;
 }
 
+export interface HunkPatch {
+  hunkIndex: number;
+  oldStart: number;
+  oldLen: number;
+  newStart: number;
+  newLen: number;
+  oldLines: string[];
+  addedLines: number;
+  removedLines: number;
+}
+
 export interface DocumentDiff {
   lines: DiffLine[];
   splitRows: SplitDiffRow[];
+  hunks?: HunkPatch[];
   addedLines: number;
   removedLines: number;
   hunkCount: number;
   whitespaceOnly?: boolean;
   notice?: string | null;
+}
+
+export type SectionChangeKind =
+  | "unchanged"
+  | "moved"
+  | "edited"
+  | "movedAndEdited"
+  | "renamed"
+  | "rewritten"
+  | "added"
+  | "removed";
+
+export interface SectionDiffItem {
+  id: number;
+  kind: SectionChangeKind;
+  heading: string;
+  oldHeading: string | null;
+  level: number;
+  oldIndex: number | null;
+  newIndex: number | null;
+  oldLineStart: number | null;
+  newLineStart: number | null;
+  similarity: number;
+  addedLines: number;
+  removedLines: number;
+  oldText: string;
+  newText: string;
+  lineDiff: DocumentDiff | null;
+}
+
+export interface SectionDiffReport {
+  sections: SectionDiffItem[];
+  fellBackToLineDiff: boolean;
+  fallbackReason: string | null;
+  movedCount: number;
+  editedCount: number;
+  addedCount: number;
+  removedCount: number;
+  unchangedCount: number;
+}
+
+export type RevertHunkResponse =
+  | { status: "reverted"; newHash: string; byteLen: number; backupStored: boolean }
+  | { status: "conflict"; diskHash: string; diskContent: string | null }
+  | { status: "needsConfirmNoBackup" };
+
+export interface ActiveReviewInfo {
+  requestId: string;
+  fileId: number;
+  agent: string | null;
+  promptSummary: string | null;
+}
+
+export interface CliStatusInfo {
+  running: boolean;
+  transport: string;
+  socketPath: string;
+  activeReviews: number;
+  cliInstalled: boolean;
+  installPath: string;
+  bundledCliFound: boolean;
 }
 
 export interface IndexedOpenResult {
@@ -461,4 +534,10 @@ export interface DocumentPaneState {
   realityLoading?: boolean;
   showReality?: boolean;
   pendingJumpLine?: number | null;
+  diffViewMode?: "lines" | "split" | "sections";
+  sectionDiff?: SectionDiffReport | null;
+  sectionDiffLoading?: boolean;
+  activeReview?: ActiveReviewInfo | null;
+  reviewSubmitting?: boolean;
+  revertingHunk?: boolean;
 }
