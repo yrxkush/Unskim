@@ -12,6 +12,7 @@
   import Folder from "@lucide/svelte/icons/folder";
   import Gauge from "@lucide/svelte/icons/gauge";
   import History from "@lucide/svelte/icons/history";
+  import Info from "@lucide/svelte/icons/info";
   import Keyboard from "@lucide/svelte/icons/keyboard";
   import Layers from "@lucide/svelte/icons/layers";
   import LayoutList from "@lucide/svelte/icons/layout-list";
@@ -19,6 +20,7 @@
   import Minus from "@lucide/svelte/icons/minus";
   import Palette from "@lucide/svelte/icons/palette";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
+  import Pin from "@lucide/svelte/icons/pin";
   import Plus from "@lucide/svelte/icons/plus";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Settings from "@lucide/svelte/icons/settings";
@@ -61,7 +63,8 @@
     | "history"
     | "cli"
     | "shortcuts"
-    | "advanced";
+    | "advanced"
+    | "about";
 
   type SurfaceMode = "solid" | "translucent";
   type TranslucentArea = "full" | "sidebars" | "document";
@@ -69,6 +72,7 @@
   interface Props {
     sidebarStyle: SidebarStyle;
     autoHideSidebar: boolean;
+    drawerPinned: boolean;
     showPaneNavigator: boolean;
     defaultView: "inbox" | "all";
     restoreOpenPanes?: boolean;
@@ -131,6 +135,7 @@
     onClose: () => void;
     onSetSidebarStyle: (v: SidebarStyle) => void;
     onSetAutoHideSidebar: (v: boolean) => void;
+    onSetDrawerPinned: (v: boolean) => void;
     onSetShowPaneNavigator: (v: boolean) => void;
     onSetDefaultView: (v: "inbox" | "all") => void;
     onSetRestoreOpenPanes?: (v: boolean) => void;
@@ -196,7 +201,11 @@
     { id: "cli", label: "Agent & CLI", group: 2 },
     { id: "shortcuts", label: "Shortcuts", group: 2 },
     { id: "advanced", label: "Advanced", group: 2 },
+    { id: "about", label: "About", group: 2 },
   ];
+
+  const APP_VERSION =
+    typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.5.0";
 
   const CLAUDE_HOOK_SNIPPET = `{
   "hooks": {
@@ -333,6 +342,8 @@
                 <Terminal size={15} strokeWidth={1.75} />
               {:else if cat.id === "shortcuts"}
                 <Keyboard size={15} strokeWidth={1.75} />
+              {:else if cat.id === "about"}
+                <Info size={15} strokeWidth={1.75} />
               {:else}
                 <Wrench size={15} strokeWidth={1.75} />
               {/if}
@@ -416,7 +427,7 @@
                   <span class="tile tile-indigo"><SlidersHorizontal size={14} strokeWidth={1.9} /></span>
                   <div class="row-text">
                     <span class="row-title">Auto-hide sidebar</span>
-                    <span class="row-desc">Slide out on left edge hover or ⌘T / ⌘\.</span>
+                    <span class="row-desc">Slide out on left edge hover or {formatShortcut("T")} / {formatShortcut("\\")}.</span>
                   </div>
                 </div>
                 <button
@@ -426,6 +437,31 @@
                   aria-label="Auto-hide sidebar"
                   class={["switch", { on: props.autoHideSidebar }]}
                   onclick={() => props.onSetAutoHideSidebar(!props.autoHideSidebar)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class={["card-row", { muted: !props.autoHideSidebar }]}>
+                <div class="row-left">
+                  <span class="tile tile-purple"><Pin size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Pin sidebar open</span>
+                    <span class="row-desc">
+                      {props.autoHideSidebar
+                        ? "Keep the auto-hide drawer docked beside panes instead of overlaying."
+                        : "Enable Auto-hide sidebar to pin or float the drawer."}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.autoHideSidebar && props.drawerPinned}
+                  aria-label="Pin sidebar open"
+                  disabled={!props.autoHideSidebar}
+                  class={["switch", { on: props.autoHideSidebar && props.drawerPinned }]}
+                  onclick={() => props.onSetDrawerPinned(!props.drawerPinned)}
                 >
                   <span class="switch-thumb"></span>
                 </button>
@@ -1444,7 +1480,7 @@
             </div>
           </div>
 
-        {:else}
+        {:else if activeCategory === "advanced"}
           <div class="group-block">
             <div class="group-label">Motion &amp; Refresh Rate</div>
             <div class="settings-card">
@@ -1562,6 +1598,110 @@
                 <button type="button" class="btn-small btn-danger" onclick={props.onResetAllUiPrefs}>
                   Reset prefs
                 </button>
+              </div>
+            </div>
+          </div>
+
+        {:else if activeCategory === "about"}
+          <div class="group-block">
+            <div class="settings-card about-hero-card">
+              <img
+                class="about-logo"
+                src={resolveUiAppIcon(isWindowsPlatform(), props.isDark)}
+                alt="Unskim"
+                width="48"
+                height="48"
+              />
+              <div class="about-hero-text">
+                <div class="about-title-row">
+                  <span class="about-app-name">Unskim</span>
+                  <span class="about-version-badge">v{APP_VERSION}</span>
+                </div>
+                <p class="about-tagline">
+                  Local-first desktop inbox for Markdown files written by coding agents.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div class="group-block">
+            <div class="group-label">Developer &amp; License</div>
+            <div class="settings-card">
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-blue"><Sparkles size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Developer</span>
+                    <span class="row-desc">Created and maintained independently.</span>
+                  </div>
+                </div>
+                <span class="about-meta-value">yrxKush</span>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-green"><FileText size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">License</span>
+                    <span class="row-desc">Copyright (c) 2026 yrxkush. Free and open-source software.</span>
+                  </div>
+                </div>
+                <span class="about-meta-value">MIT License</span>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-gray"><Gauge size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Platform</span>
+                    <span class="row-desc">Offline desktop build with zero network calls or telemetry.</span>
+                  </div>
+                </div>
+                <span class="about-meta-value">{IS_WINDOWS ? "Windows" : "macOS"}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="group-block">
+            <div class="group-label">Built &amp; Maintained</div>
+            <div class="settings-card">
+              <div class="about-prose-block">
+                <p>
+                  Built with Tauri 2, a Rust core (<code>md-core</code> and the
+                  <code>unskim</code> CLI), Svelte 5, and TypeScript. Every Markdown document
+                  is treated as untrusted input, rendered locally, and never modified unless
+                  you explicitly press Save or confirm Restore.
+                </p>
+                <p>
+                  Maintained with semantic versioning (<code>MAJOR.MINOR.PATCH</code>).
+                  macOS (<code>.dmg</code>) and Windows (<code>-setup.exe</code>) installers
+                  are built automatically via GitHub Actions on every update.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div class="group-block">
+            <div class="group-label">Support &amp; Feedback</div>
+            <div class="settings-card">
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-orange"><TriangleAlert size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Report bugs &amp; glitches</span>
+                    <span class="row-desc">
+                      Placeholder link — support website URL will be added here later.
+                    </span>
+                  </div>
+                </div>
+                <a
+                  href="#support-placeholder"
+                  class="about-placeholder-link"
+                  aria-disabled="true"
+                  onclick={(e) => e.preventDefault()}
+                >
+                  support.example.com/unskim
+                </a>
               </div>
             </div>
           </div>
@@ -2198,5 +2338,104 @@
     background: var(--reader);
     color: var(--muted);
     white-space: nowrap;
+  }
+
+  .about-hero-card {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 16px 18px;
+  }
+
+  .about-logo {
+    width: 48px;
+    height: 48px;
+    border-radius: 10px;
+    flex-shrink: 0;
+    display: block;
+  }
+
+  .about-hero-text {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .about-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .about-app-name {
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .about-version-badge {
+    font-family: var(--mono-font);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--reader);
+    color: var(--muted);
+  }
+
+  .about-tagline {
+    margin: 0;
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.45;
+  }
+
+  .about-meta-value {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text);
+    white-space: nowrap;
+  }
+
+  .about-prose-block {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--text);
+  }
+
+  .about-prose-block p {
+    margin: 0;
+  }
+
+  .about-prose-block code {
+    font-family: var(--mono-font);
+    font-size: 11.5px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--reader);
+    border: 1px solid var(--line);
+    white-space: nowrap;
+  }
+
+  .about-placeholder-link {
+    font-size: 12px;
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    white-space: nowrap;
+    cursor: default;
+    opacity: 0.85;
+  }
+
+  .about-placeholder-link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 4px;
   }
 </style>

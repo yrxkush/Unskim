@@ -40,7 +40,7 @@
     type DrawerState,
   } from "$lib/autoHideSidebar";
   import { isWindowsPlatform, resolveUiAppIcon } from "$lib/appIcon";
-  import { IS_WINDOWS } from "$lib/platform";
+  import { IS_WINDOWS, formatShortcut } from "$lib/platform";
   import WindowControls from "$lib/WindowControls.svelte";
   import { formatDisplayFileName } from "$lib/fileLabels";
   import { extractPlainLines, paneFolderLabel } from "$lib/previewText";
@@ -304,21 +304,27 @@
   );
   let surfaceControlsDisabled = $derived(effectiveSurface === "solid");
   let sidebarOverlayActive = $derived(autoHideSidebar && !drawerPinned);
+  let drawerDockedVisible = $derived(
+    autoHideSidebar ? drawerPinned : sidebarStyle === "combined" && sidebarOpen,
+  );
   let sidebarDockedVisible = $derived(
-    sidebarStyle === "classic" && !sidebarOverlayActive && sidebarOpen,
+    !autoHideSidebar && sidebarStyle === "classic" && sidebarOpen,
   );
   let listDockedVisible = $derived(
-    sidebarStyle === "classic" && !sidebarOverlayActive,
-  );
-  let drawerDockedVisible = $derived(
-    sidebarStyle === "combined" && !sidebarOverlayActive,
+    !autoHideSidebar && sidebarStyle === "classic",
   );
   let drawerOverlayShown = $derived(
     sidebarOverlayActive && isDrawerOverlayShown(drawerState),
   );
   let drawerTranslucent = $derived(sidebarTranslucent || listTranslucent);
-  let sidebarHiddenControls = $derived(sidebarOverlayActive);
-  let readerNeedsTrafficInset = $derived(!IS_WINDOWS && sidebarOverlayActive);
+  let sidebarHiddenControls = $derived(
+    !sidebarDockedVisible && !drawerDockedVisible,
+  );
+  let readerHasSidebarToggle = $derived(
+    sidebarOverlayActive ||
+      (!sidebarDockedVisible && !listDockedVisible && !drawerDockedVisible),
+  );
+  let readerNeedsTrafficInset = $derived(!IS_WINDOWS && readerHasSidebarToggle);
 
   // Modals / overlays
   let settingsOpen = $state(false);
@@ -588,10 +594,22 @@
     void invoke("set_app_icon_theme", { dark }).catch(() => {});
   });
 
+  function isAutoHideSuspended(): boolean {
+    return (
+      compareOpen ||
+      settingsOpen ||
+      guideOpen ||
+      paletteOpen ||
+      taskViewOpen ||
+      focusMode
+    );
+  }
+
   $effect(() => {
     const enabled = autoHideSidebar;
-    const pinned = drawerPinned;
-    autoHideCtrl?.configure(enabled, pinned);
+    const pinned = autoHideSidebar && drawerPinned;
+    const suspended = isAutoHideSuspended();
+    autoHideCtrl?.sync({ enabled, pinned, suspended });
   });
 
   $effect(() => {
@@ -610,28 +628,17 @@
     autoHideCtrl = createAutoHideSidebar({
       delayMs: 300,
       isMenuOpen: isNativeMenuOpen,
-      isSuspended: () =>
-        compareOpen ||
-        settingsOpen ||
-        guideOpen ||
-        paletteOpen ||
-        taskViewOpen ||
-        focusMode,
-      isPointInDrawer: (clientX, clientY) => {
-        if (!sidebarEl) return false;
-        const rect = sidebarEl.getBoundingClientRect();
-        return (
-          clientX >= rect.left &&
-          clientX <= rect.right &&
-          clientY >= rect.top &&
-          clientY <= rect.bottom
-        );
-      },
+      isSuspended: isAutoHideSuspended,
+      getDrawerEl: () => sidebarEl,
       onStateChange: (next) => {
         drawerState = next;
       },
     });
-    autoHideCtrl.configure(autoHideSidebar, drawerPinned);
+    autoHideCtrl.sync({
+      enabled: autoHideSidebar,
+      pinned: autoHideSidebar && drawerPinned,
+      suspended: isAutoHideSuspended(),
+    });
 
     const onWindowBlur = () => {
       autoHideCtrl?.windowBlur();
@@ -657,15 +664,17 @@
 
     const syncViewport = () => {
       const nowNarrow = window.innerWidth < NARROW_BREAKPOINT;
-      if (nowNarrow && !isNarrow) {
-        sidebarOpen = false;
-      } else if (!nowNarrow && isNarrow) {
-        sidebarOpen = true;
+      if (!autoHideSidebar) {
+        if (nowNarrow && !isNarrow) {
+          sidebarOpen = false;
+        } else if (!nowNarrow && isNarrow) {
+          sidebarOpen = true;
+        }
       }
       isNarrow = nowNarrow;
     };
     isNarrow = window.innerWidth < NARROW_BREAKPOINT;
-    if (isNarrow) sidebarOpen = false;
+    if (isNarrow && !autoHideSidebar) sidebarOpen = false;
     window.addEventListener("resize", syncViewport);
 
     const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
@@ -949,12 +958,20 @@
     sameTextSize = s.sameTextSize !== false;
     editorCommand = s.editorCommand;
     autoHideSidebar = s.autoHideSidebar;
+    if (!autoHideSidebar) {
+      drawerPinned = false;
+    }
     sidebarStyle = s.sidebarStyle === "combined" ? "combined" : "classic";
     rowDensity = s.rowDensity === "compact" ? "compact" : "comfortable";
     showPaneNavigator = s.showPaneNavigator !== false;
     sortBy = s.sortBy === "name" ? "name" : "date";
     docFont = s.docFont === "sans" ? "sans" : "serif";
     lineWidth = s.lineWidth === 60 || s.lineWidth === 84 ? s.lineWidth : 72;
+    autoHideCtrl?.sync({
+      enabled: autoHideSidebar,
+      pinned: autoHideSidebar && drawerPinned,
+      suspended: isAutoHideSuspended(),
+    });
   }
 
   function currentSettingsPayload(): AppSettings {
@@ -1289,8 +1306,10 @@
 
   function setSidebarStyle(next: SidebarStyle): void {
     sidebarStyle = next;
-    if (next === "classic") {
+    if (!autoHideSidebar) {
       sidebarOpen = true;
+    } else {
+      autoHideCtrl?.reconcile();
     }
     void persistCoreSettings();
   }
@@ -1301,12 +1320,20 @@
   }
 
   function setAutoHideSidebar(next: boolean): void {
-    // Turning auto-hide off must never switch the chosen sidebar style.
+    // Keep auto-hide, pin state, focus mode, and docked visibility in one consistent state.
+    if (focusMode) focusMode = false;
+    resetNativeMenuOpenState();
     autoHideSidebar = next;
-    if (!next) {
-      drawerPinned = false;
-      sidebarOpen = true;
-      saveUiPrefs();
+    drawerPinned = false;
+    sidebarOpen = !next;
+    saveUiPrefs();
+    autoHideCtrl?.sync({
+      enabled: next,
+      pinned: false,
+      suspended: isAutoHideSuspended(),
+    });
+    if (next) {
+      autoHideCtrl?.hideNow(true);
     }
     void persistCoreSettings();
   }
@@ -1321,9 +1348,16 @@
   }
 
   function setDrawerPinned(next: boolean): void {
-    drawerPinned = next;
+    const pinned = autoHideSidebar && next;
+    if (focusMode && pinned) focusMode = false;
+    resetNativeMenuOpenState();
+    drawerPinned = pinned;
     saveUiPrefs();
-    autoHideCtrl?.configure(autoHideSidebar, next);
+    autoHideCtrl?.sync({
+      enabled: autoHideSidebar,
+      pinned,
+      suspended: isAutoHideSuspended(),
+    });
   }
 
   function setShowPaneNavigator(next: boolean): void {
@@ -1925,26 +1959,35 @@
   }
 
   function toggleSidebarOrDrawer(): void {
-    // Explicit user toggle always exits focus mode and clears any stalled OS menu flag.
+    // Single authoritative toggle for all buttons, shortcuts, and menu states.
     if (focusMode) {
       focusMode = false;
     }
     resetNativeMenuOpenState();
     if (autoHideSidebar) {
       if (drawerPinned) {
-        setDrawerPinned(false);
-        autoHideCtrl?.hideNow();
+        drawerPinned = false;
+        saveUiPrefs();
+        autoHideCtrl?.sync({
+          enabled: true,
+          pinned: false,
+          suspended: false,
+        });
+        autoHideCtrl?.hideNow(true);
       } else if (drawerOverlayShown) {
-        autoHideCtrl?.hideNow();
+        autoHideCtrl?.hideNow(false);
       } else if (autoHideCtrl) {
+        autoHideCtrl.sync({
+          enabled: true,
+          pinned: false,
+          suspended: false,
+        });
         autoHideCtrl.forceOpen();
       } else {
         drawerState = "open";
       }
-    } else if (sidebarStyle === "classic") {
-      sidebarOpen = !sidebarOpen;
     } else {
-      setAutoHideSidebar(true);
+      sidebarOpen = !sidebarOpen;
     }
   }
 
@@ -3989,8 +4032,10 @@
     void showSidebarMenu(event, {
       sidebarStyle,
       autoHideSidebar,
+      drawerPinned,
       onSelectSidebarStyle: (style) => setSidebarStyle(style),
       onToggleAutoHide: (next) => setAutoHideSidebar(next),
+      onTogglePinned: (next) => setDrawerPinned(next),
       onAddFolder: () => void addFolder(),
       onImportProjectsFromFolder: () => void importProjectsFromFolder(),
       onMarkAllRead: () => void markAllRead(),
@@ -4996,11 +5041,9 @@
       type="button"
       class="icon-btn"
       data-sidebar-toggle
-      onclick={() => {
-        if (autoHideSidebar) setAutoHideSidebar(false);
-        else sidebarOpen = false;
-      }}
-      aria-label={autoHideSidebar ? "Pin sidebar" : "Toggle sidebar"}
+      onclick={toggleSidebarOrDrawer}
+      aria-label="Toggle sidebar"
+      title={`Toggle sidebar (${formatShortcut("T")} / ${formatShortcut("\\")})`}
       data-tooltip
     >
       <PanelLeft size={16} strokeWidth={1.75} />
@@ -5085,6 +5128,7 @@
           onclick={() => setDrawerPinned(!drawerPinned)}
           aria-label={drawerPinned ? "Unpin drawer" : "Pin drawer"}
           aria-pressed={drawerPinned}
+          title={drawerPinned ? "Unpin drawer" : "Pin drawer open"}
           data-tooltip
         >
           {#if drawerPinned}
@@ -5094,6 +5138,17 @@
           {/if}
         </button>
       {/if}
+      <button
+        type="button"
+        class="icon-btn"
+        data-sidebar-toggle
+        onclick={toggleSidebarOrDrawer}
+        aria-label="Toggle sidebar"
+        title={`Toggle sidebar (${formatShortcut("T")} / ${formatShortcut("\\")})`}
+        data-tooltip
+      >
+        <PanelLeft size={16} strokeWidth={1.75} />
+      </button>
     </div>
   </div>
 
@@ -5372,11 +5427,9 @@
           type="button"
           class="icon-btn"
           data-sidebar-toggle
-          onclick={() => {
-            if (autoHideSidebar) setDrawerPinned(!drawerPinned);
-            else sidebarOpen = true;
-          }}
+          onclick={toggleSidebarOrDrawer}
           aria-label="Toggle sidebar"
+          title={`Toggle sidebar (${formatShortcut("T")} / ${formatShortcut("\\")})`}
           data-tooltip
         >
           <PanelLeft size={16} strokeWidth={1.75} />
@@ -5714,7 +5767,7 @@
       data-tauri-drag-region
     >
       <div class="reader-title-group" data-tauri-drag-region>
-        {#if sidebarOverlayActive}
+        {#if readerHasSidebarToggle}
           <button
             type="button"
             class={["icon-btn", { active: drawerOverlayShown }]}
@@ -5722,7 +5775,7 @@
             onclick={toggleSidebarOrDrawer}
             aria-label="Toggle sidebar"
             aria-pressed={drawerOverlayShown}
-            title="Toggle sidebar (⌘T / ⌘\)"
+            title={`Toggle sidebar (${formatShortcut("T")} / ${formatShortcut("\\")})`}
             data-tooltip
           >
             <PanelLeft size={16} strokeWidth={1.75} />
@@ -6223,6 +6276,7 @@
   <SettingsModal
     {sidebarStyle}
     {autoHideSidebar}
+    {drawerPinned}
     {showPaneNavigator}
     {defaultView}
     restoreOpenPanes={restoreOpenPanesPref}
@@ -6285,6 +6339,7 @@
     onClose={() => (settingsOpen = false)}
     onSetSidebarStyle={setSidebarStyle}
     onSetAutoHideSidebar={setAutoHideSidebar}
+    onSetDrawerPinned={setDrawerPinned}
     onSetShowPaneNavigator={setShowPaneNavigator}
     onSetDefaultView={setDefaultView}
     onSetRestoreOpenPanes={(v) => {

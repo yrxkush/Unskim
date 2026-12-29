@@ -1,9 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   macos:
@@ -24,6 +23,16 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Verify app version consistency
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          CARGO_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)
+          if [ "$PKG_VER" != "$TAURI_VER" ] || [ "$PKG_VER" != "$CARGO_VER" ]; then
+            echo "::error::Version mismatch across package.json ($PKG_VER), tauri.conf.json ($TAURI_VER), and src-tauri/Cargo.toml ($CARGO_VER)."
+            exit 1
+          fi
 
       - name: Check formatting
         run: cargo fmt --all --check

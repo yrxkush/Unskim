@@ -4,6 +4,12 @@ export type DrawerState = "hidden" | "opening" | "open" | "closing" | "pinned";
 
 type HoldReason = "edge" | "drawer" | "focus" | "manual" | "menu";
 
+export interface AutoHideSidebarSyncState {
+  enabled: boolean;
+  pinned: boolean;
+  suspended: boolean;
+}
+
 export interface AutoHideSidebarOptions {
   delayMs?: number;
   openAnimMs?: number;
@@ -11,17 +17,17 @@ export interface AutoHideSidebarOptions {
   edgeWidthPx?: number;
   isMenuOpen: () => boolean;
   isSuspended?: () => boolean;
-  isPointInDrawer?: (clientX: number, clientY: number) => boolean;
+  getDrawerEl?: () => HTMLElement | null;
   onStateChange: (state: DrawerState) => void;
 }
 
 export interface AutoHideSidebarController {
   getState: () => DrawerState;
-  configure: (enabled: boolean, pinned: boolean) => void;
+  sync: (next: AutoHideSidebarSyncState) => void;
   toggle: () => void;
   forceOpen: () => void;
   reconcile: () => void;
-  hideNow: () => void;
+  hideNow: (immediate?: boolean) => void;
   reset: () => void;
   enterEdge: () => void;
   leaveEdge: () => void;
@@ -45,6 +51,17 @@ export function isDrawerOverlayShown(state: DrawerState): boolean {
   return state === "opening" || state === "open";
 }
 
+/**
+ * Single deterministic state controller for the auto-hide sidebar/drawer overlay.
+ *
+ * Invariants:
+ * - `!enabled` -> always `"hidden"`, no holds, no timers, no window pointer listeners.
+ * - `enabled && pinned` -> always `"pinned"`, no holds, no timers, no window pointer listeners.
+ * - `enabled && !pinned && suspended` -> transient holds are cleared and state resets to `"hidden"`
+ *   so closing Settings / Compare / Task View / Focus Mode always starts fresh.
+ * - `forceOpen()` / `toggle()` bypasses hover, menu, and suspension holds so explicit user action
+ *   always wins immediately.
+ */
 export function createAutoHideSidebar(
   opts: AutoHideSidebarOptions,
 ): AutoHideSidebarController {
@@ -54,10 +71,13 @@ export function createAutoHideSidebar(
   const edgeWidthPx = opts.edgeWidthPx ?? DEFAULT_EDGE_WIDTH_PX;
 
   let enabled = false;
+  let pinned = false;
+  let suspendedFlag = false;
   let state: DrawerState = "hidden";
   let destroyed = false;
-  let lastPointer: { x: number; y: number } | null = null;
   let trackingPointer = false;
+  let lastPointer: { x: number; y: number } | null = null;
+  let pointerEnteredDrawer = false;
   const holds = new Set<HoldReason>();
 
   let hideDelayTimer: ReturnType<typeof setTimeout> | null = null;
@@ -91,24 +111,41 @@ export function createAutoHideSidebar(
     clearEdgeWakeTimer();
   }
 
+  function isOverlayMode(): boolean {
+    return !destroyed && enabled && !pinned;
+  }
+
+  function isSuspendedNow(): boolean {
+    return suspendedFlag || (opts.isSuspended?.() ?? false);
+  }
+
+  function isPointInDrawer(clientX: number, clientY: number): boolean {
+    const el = opts.getDrawerEl?.();
+    if (!el || !el.isConnected) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    return (
+      clientX >= rect.left &&
+      clientX <= rect.right &&
+      clientY >= rect.top &&
+      clientY <= rect.bottom
+    );
+  }
+
   function hasAnyHold(): boolean {
     return holds.size > 0 || opts.isMenuOpen();
   }
 
-  function isSuspendedNow(): boolean {
-    return opts.isSuspended?.() ?? false;
-  }
-
   function onTrackedPointerMove(event: PointerEvent): void {
     lastPointer = { x: event.clientX, y: event.clientY };
-    if (opts.isMenuOpen()) return;
+    if (!isOverlayMode() || opts.isMenuOpen()) return;
     if (isSuspendedNow()) {
       clearEdgeWakeTimer();
       return;
     }
+
     if (state === "hidden" || state === "closing") {
-      // Fallback window-level wake-up so missed pointerenter after History/Compare or macOS edge resize never leaves auto-hide stuck.
-      if (event.clientX <= edgeWidthPx && event.clientX >= 0) {
+      if (event.clientX >= 0 && event.clientX <= edgeWidthPx) {
         if (state === "closing") {
           clearEdgeWakeTimer();
           hold("edge");
@@ -116,12 +153,11 @@ export function createAutoHideSidebar(
           edgeWakeTimer = setTimeout(() => {
             edgeWakeTimer = null;
             if (
-              !destroyed &&
-              enabled &&
-              state !== "pinned" &&
+              isOverlayMode() &&
               !opts.isMenuOpen() &&
               !isSuspendedNow() &&
               lastPointer !== null &&
+              lastPointer.x >= 0 &&
               lastPointer.x <= edgeWidthPx
             ) {
               hold("edge");
@@ -133,10 +169,13 @@ export function createAutoHideSidebar(
       }
       return;
     }
+
     if (state !== "opening" && state !== "open") return;
-    if (!opts.isPointInDrawer) return;
-    const insideDrawer = opts.isPointInDrawer(event.clientX, event.clientY);
-    const insideEdge = event.clientX <= edgeWidthPx;
+    const insideDrawer = isPointInDrawer(event.clientX, event.clientY);
+    const insideEdge = event.clientX >= 0 && event.clientX <= edgeWidthPx;
+    if (insideDrawer) {
+      pointerEnteredDrawer = true;
+    }
     if (!insideDrawer && holds.has("drawer")) {
       holds.delete("drawer");
       maybeScheduleHide();
@@ -149,11 +188,10 @@ export function createAutoHideSidebar(
 
   function onTrackedPointerUp(event: PointerEvent): void {
     lastPointer = { x: event.clientX, y: event.clientY };
-    if (state !== "opening" && state !== "open") return;
+    if (!isOverlayMode() || (state !== "opening" && state !== "open")) return;
     if (opts.isMenuOpen()) return;
-    if (!opts.isPointInDrawer) return;
-    const insideDrawer = opts.isPointInDrawer(event.clientX, event.clientY);
-    const insideEdge = event.clientX <= edgeWidthPx;
+    const insideDrawer = isPointInDrawer(event.clientX, event.clientY);
+    const insideEdge = event.clientX >= 0 && event.clientX <= edgeWidthPx;
     if (!insideDrawer && !insideEdge) {
       holds.delete("drawer");
       holds.delete("edge");
@@ -162,7 +200,7 @@ export function createAutoHideSidebar(
   }
 
   function syncPointerTracking(): void {
-    const shouldTrack = !destroyed && enabled && state !== "pinned";
+    const shouldTrack = isOverlayMode();
     if (typeof window === "undefined") return;
     if (shouldTrack && !trackingPointer) {
       trackingPointer = true;
@@ -183,50 +221,51 @@ export function createAutoHideSidebar(
     }
   }
 
-  function setState(next: DrawerState): void {
-    if (destroyed || state === next) return;
+  function commit(next: DrawerState, forceNotify = false): void {
+    if (destroyed) return;
+    const changed = state !== next;
     state = next;
     syncPointerTracking();
-    opts.onStateChange(next);
+    if (changed || forceNotify) {
+      opts.onStateChange(next);
+    }
   }
 
   function startOpening(): void {
-    if (destroyed || !enabled || state === "pinned") return;
+    if (!isOverlayMode()) return;
     clearAllTimers();
     if (state === "open") return;
-    setState("opening");
+    commit("opening");
     transitionTimer = setTimeout(() => {
       transitionTimer = null;
-      if (!destroyed && enabled && state === "opening") {
-        setState("open");
+      if (isOverlayMode() && state === "opening") {
+        commit("open");
       }
     }, openAnimMs);
   }
 
-  function startClosing(): void {
-    if (destroyed || !enabled || state === "pinned" || state === "hidden") {
+  function startClosing(immediate = false): void {
+    if (!isOverlayMode()) {
       clearAllTimers();
       return;
     }
     clearAllTimers();
+    if (immediate || state === "hidden") {
+      commit("hidden");
+      return;
+    }
     if (state === "closing") return;
-    setState("closing");
+    commit("closing");
     transitionTimer = setTimeout(() => {
       transitionTimer = null;
-      if (!destroyed && state === "closing") {
-        setState("hidden");
+      if (isOverlayMode() && state === "closing") {
+        commit("hidden");
       }
     }, closeAnimMs);
   }
 
   function maybeScheduleHide(): void {
-    if (
-      destroyed ||
-      !enabled ||
-      state === "pinned" ||
-      state === "hidden" ||
-      state === "closing"
-    ) {
+    if (!isOverlayMode() || state === "hidden" || state === "closing") {
       clearHideDelay();
       return;
     }
@@ -237,47 +276,41 @@ export function createAutoHideSidebar(
     clearHideDelay();
     hideDelayTimer = setTimeout(() => {
       hideDelayTimer = null;
-      if (!destroyed && enabled && !hasAnyHold()) {
-        startClosing();
+      if (isOverlayMode() && !hasAnyHold()) {
+        startClosing(false);
       }
     }, delayMs);
   }
 
-  function forceClose(): void {
-    if (destroyed || !enabled || state === "pinned") return;
-    holds.delete("edge");
-    holds.delete("drawer");
-    holds.delete("focus");
-    holds.delete("manual");
-    if (opts.isMenuOpen()) {
-      clearHideDelay();
-      return;
-    }
-    startClosing();
+  function forceClose(immediate = false): void {
+    holds.clear();
+    pointerEnteredDrawer = false;
+    clearEdgeWakeTimer();
+    if (!isOverlayMode()) return;
+    startClosing(immediate);
   }
 
   function hold(reason: HoldReason): void {
-    if (destroyed || !enabled || state === "pinned") return;
+    if (!isOverlayMode()) return;
     holds.add(reason);
     startOpening();
   }
 
   function release(reason: HoldReason): void {
     holds.delete(reason);
-    if (destroyed || !enabled || state === "pinned") return;
+    if (!isOverlayMode()) return;
     maybeScheduleHide();
   }
 
   function reconcileAfterMenuClose(): void {
     holds.delete("menu");
-    if (destroyed || !enabled || state === "pinned") return;
-    // Modal native menus can swallow pointerleave; verify pointer bounds before staying open.
-    if (opts.isPointInDrawer && lastPointer) {
-      const insideDrawer = opts.isPointInDrawer(lastPointer.x, lastPointer.y);
-      const insideEdge = lastPointer.x <= edgeWidthPx;
+    if (!isOverlayMode()) return;
+    if (lastPointer) {
+      const insideDrawer = isPointInDrawer(lastPointer.x, lastPointer.y);
+      const insideEdge = lastPointer.x >= 0 && lastPointer.x <= edgeWidthPx;
       if (!insideDrawer) holds.delete("drawer");
       if (!insideEdge) holds.delete("edge");
-    } else if (opts.isPointInDrawer && !lastPointer) {
+    } else {
       holds.delete("drawer");
       holds.delete("edge");
     }
@@ -285,7 +318,7 @@ export function createAutoHideSidebar(
   }
 
   const unsubscribeMenu = subscribeMenuOpen((open) => {
-    if (destroyed || !enabled || state === "pinned") return;
+    if (!isOverlayMode()) return;
     if (open) {
       holds.add("menu");
       clearHideDelay();
@@ -299,64 +332,78 @@ export function createAutoHideSidebar(
       return state;
     },
 
-    configure(nextEnabled: boolean, nextPinned: boolean): void {
+    sync(next: AutoHideSidebarSyncState): void {
       if (destroyed) return;
-      const wasEnabled = enabled;
-      enabled = nextEnabled;
+      const wasOverlay = enabled && !pinned;
+      enabled = next.enabled;
+      pinned = next.enabled && next.pinned;
+      suspendedFlag = next.suspended;
+
       if (!enabled) {
         holds.clear();
-        clearAllTimers();
+        pointerEnteredDrawer = false;
         lastPointer = null;
-        setState("hidden");
-        syncPointerTracking();
+        clearAllTimers();
+        commit("hidden");
         return;
       }
-      if (nextPinned) {
+
+      if (pinned) {
         holds.clear();
+        pointerEnteredDrawer = false;
+        lastPointer = null;
         clearAllTimers();
-        setState("pinned");
-        syncPointerTracking();
+        commit("pinned");
         return;
       }
-      if (state === "pinned") {
-        // Unpinning always starts clean so stale focus/hover never locks the drawer open.
+
+      // Transitioning from docked/pinned/disabled into overlay always starts cleanly hidden.
+      if (!wasOverlay || state === "pinned") {
         holds.clear();
+        pointerEnteredDrawer = false;
+        lastPointer = null;
         clearAllTimers();
-        startClosing();
-      } else if (!wasEnabled) {
-        holds.clear();
-        clearAllTimers();
-        setState("hidden");
+        commit("hidden");
+        return;
       }
+
+      // Entering a modal/focus/compare/task view clears transient overlay holds cleanly.
+      if (suspendedFlag) {
+        holds.clear();
+        pointerEnteredDrawer = false;
+        clearAllTimers();
+        commit("hidden");
+        return;
+      }
+
       syncPointerTracking();
     },
 
     toggle(): void {
-      if (destroyed || !enabled || state === "pinned") return;
+      if (!isOverlayMode()) return;
       if (state === "opening" || state === "open") {
-        forceClose();
+        forceClose(false);
       } else {
         this.forceOpen();
       }
     },
 
     forceOpen(): void {
-      if (destroyed || !enabled || state === "pinned") return;
-      // Explicit user action overrides any stale hover/menu/suspension hold so the drawer always appears.
+      if (!isOverlayMode()) return;
       holds.clear();
       clearAllTimers();
       lastPointer = null;
+      pointerEnteredDrawer = false;
       holds.add("manual");
-      state = "open";
-      syncPointerTracking();
-      opts.onStateChange("open");
+      commit("open", true);
     },
 
     reconcile(): void {
-      if (destroyed || !enabled || state === "pinned") return;
+      if (!isOverlayMode()) return;
       holds.delete("edge");
       holds.delete("drawer");
       holds.delete("menu");
+      pointerEnteredDrawer = false;
       clearEdgeWakeTimer();
       syncPointerTracking();
       if (!hasAnyHold() && (state === "opening" || state === "open")) {
@@ -364,27 +411,27 @@ export function createAutoHideSidebar(
       }
     },
 
-    hideNow(): void {
-      forceClose();
+    hideNow(immediate = false): void {
+      forceClose(immediate);
     },
 
     reset(): void {
       if (destroyed) return;
       holds.clear();
-      clearAllTimers();
+      pointerEnteredDrawer = false;
       lastPointer = null;
+      clearAllTimers();
       if (!enabled) {
-        setState("hidden");
-        return;
+        commit("hidden");
+      } else if (pinned) {
+        commit("pinned");
+      } else {
+        commit("hidden");
       }
-      if (state !== "pinned") {
-        setState("hidden");
-      }
-      syncPointerTracking();
     },
 
     enterEdge(): void {
-      if (isSuspendedNow()) return;
+      if (isSuspendedNow() || opts.isMenuOpen()) return;
       hold("edge");
     },
 
@@ -393,15 +440,21 @@ export function createAutoHideSidebar(
     },
 
     enterDrawer(): void {
+      pointerEnteredDrawer = true;
       hold("drawer");
     },
 
     leaveDrawer(): void {
-      holds.delete("manual");
+      // Only dismiss a manually-opened drawer once the pointer has actually entered and exited it.
+      if (pointerEnteredDrawer) {
+        holds.delete("manual");
+        pointerEnteredDrawer = false;
+      }
       release("drawer");
     },
 
     setKeyboardFocus(focused: boolean): void {
+      if (!isOverlayMode() || isSuspendedNow()) return;
       if (focused) hold("focus");
       else release("focus");
     },
@@ -412,18 +465,22 @@ export function createAutoHideSidebar(
 
     pointerDownOutside(): void {
       if (state === "opening" || state === "open") {
-        forceClose();
+        forceClose(false);
       }
     },
 
     pointerLeaveWindow(): void {
       lastPointer = null;
-      forceClose();
+      if (state === "opening" || state === "open") {
+        forceClose(false);
+      }
     },
 
     windowBlur(): void {
       lastPointer = null;
-      forceClose();
+      if (state === "opening" || state === "open") {
+        forceClose(false);
+      }
     },
 
     destroy(): void {

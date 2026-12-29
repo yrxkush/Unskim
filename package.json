@@ -1,6 +1,6 @@
 {
   "name": "app",
-  "version": "0.1.0",
+  "version": "0.5.0",
   "description": "Unskim — macOS desktop inbox for Markdown files written by coding agents",
   "type": "module",
   "scripts": {

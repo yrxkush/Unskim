@@ -260,8 +260,10 @@ function buildTextEditItems(
 export interface SidebarMenuOptions {
   sidebarStyle: SidebarStyle;
   autoHideSidebar: boolean;
+  drawerPinned: boolean;
   onSelectSidebarStyle: (style: SidebarStyle) => void;
   onToggleAutoHide: (next: boolean) => void;
+  onTogglePinned: (next: boolean) => void;
   onAddFolder: () => void;
   onImportProjectsFromFolder?: () => void;
   onMarkAllRead: () => void;
@@ -289,6 +291,12 @@ export async function showSidebarMenu(
       text: "Auto-hide sidebar",
       checked: opts.autoHideSidebar,
       action: () => opts.onToggleAutoHide(!opts.autoHideSidebar),
+    }),
+    f.checkItem({
+      text: "Pin sidebar open",
+      enabled: opts.autoHideSidebar,
+      checked: opts.autoHideSidebar && opts.drawerPinned,
+      action: () => opts.onTogglePinned(!opts.drawerPinned),
     }),
     f.separator(),
     f.item({

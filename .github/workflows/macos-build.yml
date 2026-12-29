@@ -1,0 +1,101 @@
+name: macOS Build (.dmg & .app)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Verify app version consistency
+        id: version
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          CARGO_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)
+          echo "package.json=$PKG_VER tauri.conf.json=$TAURI_VER src-tauri/Cargo.toml=$CARGO_VER"
+          if [ "$PKG_VER" != "$TAURI_VER" ] || [ "$PKG_VER" != "$CARGO_VER" ]; then
+            echo "::error::Version mismatch across package.json ($PKG_VER), tauri.conf.json ($TAURI_VER), and src-tauri/Cargo.toml ($CARGO_VER)."
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "v$PKG_VER" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match app version v${PKG_VER}."
+            exit 1
+          fi
+          echo "value=$PKG_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust tests
+        run: cargo test --workspace
+
+      - name: Svelte type and template check
+        run: npm run check
+
+      - name: Check forbidden rounded-pill radii
+        run: '! grep -rnE "999+px|rounded-full" src'
+
+      - name: Build macOS CLI (unskim)
+        run: cargo build --release -p md-cli
+
+      - name: Build macOS app bundle
+        run: npm run tauri build -- --bundles app
+
+      - name: Embed CLI, sign app, and package DMG
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.value }}"
+          APP_PATH="target/release/bundle/macos/Unskim.app"
+          cp target/release/unskim "$APP_PATH/Contents/MacOS/unskim"
+          chmod 755 "$APP_PATH/Contents/MacOS/unskim"
+          codesign --force --sign - "$APP_PATH/Contents/MacOS/unskim"
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+
+          STAGE_DIR=$(mktemp -d)
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+          cp -R "$APP_PATH" "$STAGE_DIR/Unskim.app"
+          ln -s /Applications "$STAGE_DIR/Applications"
+
+          mkdir -p target/release/bundle/dmg
+          DMG_PATH="target/release/bundle/dmg/Unskim_${VERSION}_$(uname -m).dmg"
+          hdiutil create -volname "Unskim" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
+          ls -lh "$DMG_PATH" target/release/unskim
+
+      - name: Upload macOS Installer (.dmg) and CLI
+        uses: actions/upload-artifact@v4
+        with:
+          name: Unskim-macOS-Installer
+          path: |
+            target/release/bundle/dmg/*.dmg
+            target/release/unskim
+          if-no-files-found: error
