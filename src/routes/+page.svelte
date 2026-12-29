@@ -667,6 +667,12 @@
     const onDocumentPointerDown = (event: PointerEvent) => {
       if (fileDragState.active) return;
       const target = event.target as HTMLElement | null;
+      if (event.button === 0 && !target?.closest?.(".file-row")) {
+        if (selectedFileIds.length > 0) {
+          selectedFileIds = [];
+          selectionAnchorIndex = null;
+        }
+      }
       if (target && sidebarEl?.contains(target)) return;
       if (target?.closest?.("[data-sidebar-toggle]")) return;
       autoHideCtrl?.pointerDownOutside();
