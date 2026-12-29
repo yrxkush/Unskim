@@ -514,6 +514,9 @@
     const vp = viewportEl;
     if (!vp) return;
     clearHoverCard();
+    if (typeof window !== "undefined") {
+      window.getSelection()?.removeAllRanges();
+    }
     g.mode = "sweep";
     sweepActive = true;
     if (g.startItem) {
@@ -545,6 +548,9 @@
       }
 
       g.mode = "drag";
+      if (typeof window !== "undefined") {
+        window.getSelection()?.removeAllRanges();
+      }
       const overReader = isPointOverReader(event.clientX, event.clientY);
       dragGhost = {
         x: event.clientX,
@@ -558,6 +564,7 @@
     }
 
     if (g.mode === "drag") {
+      event.preventDefault();
       const overReader = isPointOverReader(event.clientX, event.clientY);
       dragGhost = {
         x: event.clientX,
@@ -571,6 +578,7 @@
     }
 
     if (g.mode === "sweep") {
+      event.preventDefault();
       updateSweepHitTest(g, event.clientX, event.clientY);
     }
   }
@@ -788,6 +796,7 @@
   bind:this={viewportEl}
   onscroll={handleScroll}
   onpointerdown={beginViewportPointerDown}
+  onselectstart={(e) => e.preventDefault()}
 >
   <div
     class="file-list-inner"
@@ -980,10 +989,12 @@
     min-height: 0;
     overflow-y: auto;
     padding: 8px;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
   }
 
-  .file-list-viewport.is-sweeping,
-  .file-list-viewport.is-dragging {
+  .file-list-viewport :global(*) {
     user-select: none;
     -webkit-user-select: none;
   }
