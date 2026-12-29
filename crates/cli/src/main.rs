@@ -12,8 +12,8 @@ use md_core::ipc_proto::{
     InboxParams, IpcProvenance, OpenParams, ReviewResultPayload, format_review_markdown,
 };
 use md_core::{
-    SymbolIndex, TriageLevel, blake3_hex, check_document_reality, classify_document,
-    is_markdown_path,
+    IGNORED_DIRS, RealityReport, RealitySeverity, SymbolIndex, TriageLevel, blake3_hex,
+    check_document_reality, classify_document, is_markdown_path,
 };
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -60,12 +60,15 @@ fn run(args: &[String]) -> Result<i32, client::ClientError> {
     let rest = &args[1..];
     match cmd {
         "open" => cmd_open_or_review(rest, false),
+        "open-dir" => cmd_open_dir(rest),
         "review" => cmd_open_or_review(rest, true),
         "inbox" => cmd_inbox(rest),
         "check" => cmd_check(rest),
+        "check-dir" => cmd_check_dir(rest),
         "hook" => cmd_hook(rest),
         "status" => cmd_status(),
         "doctor" => cmd_doctor(),
+        "debug" => cmd_debug(),
         "version" | "--version" | "-V" => {
             println!(
                 "unskim {} (protocol {})",
@@ -92,13 +95,17 @@ fn print_usage() {
                         [--branch <name>] [--session <id>] [--prompt <text>]
                         [--prompt-stdin] [--triage decision|fyi]
                         [--timeout <sec>] [--format json|markdown] [--no-launch]
+  unskim open-dir <dir> [--max <N>] [--agent <name>] [--session <id>]
+                        [--prompt <text>] [--no-launch]
   unskim review <file.md> [same flags as open --wait]
   unskim inbox [--filter all|decision|fyi|pinned|archived|awaiting]
-  unskim check <file.md> [--root <dir>] [--strict] [--symbols]
+  unskim check <file.md> [--root <dir>] [--strict] [--symbols] [--format json|text]
+  unskim check-dir <dir> [--root <dir>] [--strict] [--symbols] [--format json|text]
   unskim hook <claude-post-tool|claude-stop|codex-notify|cursor>
               [--wait] [--best-effort] [--format json|markdown] [--timeout <sec>]
   unskim status
   unskim doctor
+  unskim debug
   unskim version"
     );
 }
@@ -322,6 +329,7 @@ fn cmd_check(args: &[String]) -> Result<i32, client::ClientError> {
     let mut root_arg: Option<String> = None;
     let mut strict = false;
     let mut with_symbols = false;
+    let mut format = "json".to_string();
 
     let mut i = 0;
     while i < args.len() {
@@ -333,6 +341,17 @@ fn cmd_check(args: &[String]) -> Result<i32, client::ClientError> {
             "--strict" => strict = true,
             "--symbols" => with_symbols = true,
             "--no-symbols" => with_symbols = false,
+            "--format" => {
+                i += 1;
+                let raw = require_arg(args, i, "--format")?;
+                if raw != "json" && raw != "text" {
+                    return Err(client::ClientError::new(
+                        EXIT_ERROR,
+                        "Expected --format json|text.",
+                    ));
+                }
+                format = raw;
+            }
             other if other.starts_with('-') => {
                 return Err(client::ClientError::new(
                     EXIT_ERROR,
@@ -381,19 +400,381 @@ fn cmd_check(args: &[String]) -> Result<i32, client::ClientError> {
     let report = check_document_reality(&root, &rel_path, &md, &hash, sym_idx.as_ref());
     let triage = classify_document(&rel_path, &md, None);
 
-    let out = serde_json::json!({
-        "file": canon_file.to_string_lossy(),
-        "relativePath": rel_path,
-        "triage": triage,
-        "reality": report,
-    });
-    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    if format == "text" {
+        print_check_text(&rel_path, &triage, &report);
+    } else {
+        let out = serde_json::json!({
+            "file": canon_file.to_string_lossy(),
+            "relativePath": rel_path,
+            "triage": triage,
+            "reality": report,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    }
 
     if strict && (report.missing_paths > 0 || report.unknown_scripts > 0) {
         Ok(EXIT_CHANGES_REQUESTED)
     } else {
         Ok(EXIT_OK)
     }
+}
+
+fn severity_tag(sev: RealitySeverity) -> &'static str {
+    match sev {
+        RealitySeverity::OutOfRoot => "OUT_OF_ROOT",
+        RealitySeverity::MissingPath => "MISSING",
+        RealitySeverity::AmbiguousPath => "AMBIGUOUS",
+        RealitySeverity::LineOutOfRange => "LINE",
+        RealitySeverity::UnknownScript => "SCRIPT",
+        RealitySeverity::UnknownSymbol => "SYMBOL",
+    }
+}
+
+fn print_check_text(rel_path: &str, triage: &md_core::TriageResult, report: &RealityReport) {
+    let warnings = report.missing_paths + report.unknown_scripts;
+    println!(
+        "{rel_path}  [warnings={warnings} missing={} ambiguous={} line={} script={} symbol={} triage={:?}]",
+        report.missing_paths,
+        report.ambiguous_paths,
+        report.line_errors,
+        report.unknown_scripts,
+        report.unknown_symbols,
+        triage.level,
+    );
+    if let Some(reason) = &triage.reason {
+        println!("  triage: {reason}");
+    }
+    for f in &report.findings {
+        let sugg = f
+            .suggestion
+            .as_deref()
+            .map(|s| format!(" (did you mean `{s}`?)"))
+            .unwrap_or_default();
+        println!(
+            "  L{:<4} {:<11} `{}` — {}{sugg}",
+            f.line,
+            severity_tag(f.severity),
+            f.token,
+            f.message
+        );
+    }
+}
+
+fn collect_markdown_files_in_dir(dir: &Path, out: &mut Vec<PathBuf>, max_seen: usize) {
+    if out.len() >= max_seen {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for path in children {
+        if out.len() >= max_seen {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let skip = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| IGNORED_DIRS.contains(&n) || n == ".svelte-kit");
+            if !skip {
+                collect_markdown_files_in_dir(&path, out, max_seen);
+            }
+        } else if meta.is_file() && is_markdown_path(&path) {
+            out.push(path);
+        }
+    }
+}
+
+fn cmd_open_dir(args: &[String]) -> Result<i32, client::ClientError> {
+    let mut dir_arg: Option<String> = None;
+    let mut max_open: usize = 8;
+    let mut allow_launch = true;
+    let mut prov = IpcProvenance::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--max" => {
+                i += 1;
+                let raw = require_arg(args, i, "--max")?;
+                max_open = raw.parse::<usize>().unwrap_or(8).clamp(1, 8);
+            }
+            "--no-launch" => allow_launch = false,
+            "--agent" => {
+                i += 1;
+                prov.agent = Some(require_arg(args, i, "--agent")?);
+            }
+            "--session" => {
+                i += 1;
+                prov.session_id = Some(require_arg(args, i, "--session")?);
+            }
+            "--prompt" => {
+                i += 1;
+                prov.prompt_summary = Some(require_arg(args, i, "--prompt")?);
+            }
+            other if other.starts_with('-') => {
+                return Err(client::ClientError::new(
+                    EXIT_ERROR,
+                    format!("Unknown flag '{other}'."),
+                ));
+            }
+            pos => {
+                if dir_arg.is_none() {
+                    dir_arg = Some(pos.to_string());
+                } else {
+                    return Err(client::ClientError::new(
+                        EXIT_ERROR,
+                        format!("Unexpected argument '{pos}'."),
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let raw_dir =
+        dir_arg.ok_or_else(|| client::ClientError::new(EXIT_ERROR, "Missing directory path."))?;
+    let canon_dir = fs::canonicalize(&raw_dir).map_err(|err| {
+        client::ClientError::new(EXIT_ERROR, format!("Cannot access '{raw_dir}': {err}"))
+    })?;
+    if !canon_dir.is_dir() {
+        return Err(client::ClientError::new(
+            EXIT_ERROR,
+            format!("'{raw_dir}' is not a directory."),
+        ));
+    }
+
+    let mut files = Vec::new();
+    collect_markdown_files_in_dir(&canon_dir, &mut files, 500);
+    if files.is_empty() {
+        println!("No Markdown files found in {}", canon_dir.display());
+        return Ok(EXIT_OK);
+    }
+
+    let has_prov =
+        prov.agent.is_some() || prov.session_id.is_some() || prov.prompt_summary.is_some();
+    let paths = client::IpcPaths::default_macos()
+        .map_err(|msg| client::ClientError::new(EXIT_ERROR, msg))?;
+
+    let mut opened = 0usize;
+    let total = files.len();
+    for (idx, file) in files.iter().take(max_open).enumerate() {
+        let params = OpenParams {
+            path: file.to_string_lossy().into_owned(),
+            beside: idx > 0,
+            wait: false,
+            provenance: has_prov.then(|| prov.sanitized()),
+            triage_hint: None,
+        };
+        let params_val = serde_json::to_value(&params)
+            .map_err(|err| client::ClientError::new(EXIT_ERROR, err.to_string()))?;
+        client::send_request_once(&paths, "open", params_val, allow_launch && idx == 0)?;
+        opened += 1;
+        println!("opened: {}", file.display());
+    }
+    if total > opened {
+        println!("note: {total} Markdown files found; opened first {opened} (pane cap = 8).");
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_check_dir(args: &[String]) -> Result<i32, client::ClientError> {
+    let mut dir_arg: Option<String> = None;
+    let mut root_arg: Option<String> = None;
+    let mut strict = false;
+    let mut with_symbols = false;
+    let mut format = "text".to_string();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                i += 1;
+                root_arg = Some(require_arg(args, i, "--root")?);
+            }
+            "--strict" => strict = true,
+            "--symbols" => with_symbols = true,
+            "--format" => {
+                i += 1;
+                let raw = require_arg(args, i, "--format")?;
+                if raw != "json" && raw != "text" {
+                    return Err(client::ClientError::new(
+                        EXIT_ERROR,
+                        "Expected --format json|text.",
+                    ));
+                }
+                format = raw;
+            }
+            other if other.starts_with('-') => {
+                return Err(client::ClientError::new(
+                    EXIT_ERROR,
+                    format!("Unknown flag '{other}'."),
+                ));
+            }
+            pos => {
+                if dir_arg.is_none() {
+                    dir_arg = Some(pos.to_string());
+                } else {
+                    return Err(client::ClientError::new(
+                        EXIT_ERROR,
+                        format!("Unexpected argument '{pos}'."),
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let raw_dir =
+        dir_arg.ok_or_else(|| client::ClientError::new(EXIT_ERROR, "Missing directory path."))?;
+    let canon_dir = fs::canonicalize(&raw_dir).map_err(|err| {
+        client::ClientError::new(EXIT_ERROR, format!("Cannot access '{raw_dir}': {err}"))
+    })?;
+    if !canon_dir.is_dir() {
+        return Err(client::ClientError::new(
+            EXIT_ERROR,
+            format!("'{raw_dir}' is not a directory."),
+        ));
+    }
+    let root = match root_arg {
+        Some(r) => fs::canonicalize(&r).map_err(|err| {
+            client::ClientError::new(EXIT_ERROR, format!("Cannot access root '{r}': {err}"))
+        })?,
+        None => find_nearest_repo_root(&canon_dir.join("README.md"))
+            .unwrap_or_else(|| canon_dir.clone()),
+    };
+
+    let mut files = Vec::new();
+    collect_markdown_files_in_dir(&canon_dir, &mut files, 500);
+    let sym_idx = with_symbols.then(|| SymbolIndex::build(&root));
+
+    let mut total_warnings = 0usize;
+    let mut total_ambiguous = 0usize;
+    let mut total_symbols = 0usize;
+    let mut json_rows = Vec::new();
+
+    for file in &files {
+        let Ok(bytes) = fs::read(file) else {
+            continue;
+        };
+        let hash = blake3_hex(&bytes);
+        let md = String::from_utf8_lossy(&bytes);
+        let rel_path = file
+            .strip_prefix(&root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| file.to_string_lossy().into_owned());
+        let report = check_document_reality(&root, &rel_path, &md, &hash, sym_idx.as_ref());
+        let triage = classify_document(&rel_path, &md, None);
+        total_warnings += report.missing_paths + report.unknown_scripts;
+        total_ambiguous += report.ambiguous_paths;
+        total_symbols += report.unknown_symbols;
+
+        if format == "text" {
+            if !report.findings.is_empty() || triage.level == TriageLevel::Decision {
+                print_check_text(&rel_path, &triage, &report);
+            }
+        } else {
+            json_rows.push(serde_json::json!({
+                "relativePath": rel_path,
+                "triage": triage,
+                "reality": report,
+            }));
+        }
+    }
+
+    if format == "text" {
+        println!(
+            "summary: files={} warnings={} ambiguous={} symbols={}",
+            files.len(),
+            total_warnings,
+            total_ambiguous,
+            total_symbols
+        );
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "directory": canon_dir.to_string_lossy(),
+                "root": root.to_string_lossy(),
+                "fileCount": files.len(),
+                "totalWarnings": total_warnings,
+                "totalAmbiguous": total_ambiguous,
+                "totalSymbols": total_symbols,
+                "files": json_rows,
+            }))
+            .unwrap_or_default()
+        );
+    }
+
+    if strict && total_warnings > 0 {
+        Ok(EXIT_CHANGES_REQUESTED)
+    } else {
+        Ok(EXIT_OK)
+    }
+}
+
+fn cmd_debug() -> Result<i32, client::ClientError> {
+    let rc = cmd_doctor()?;
+    if let Some(home) = std::env::var_os("HOME") {
+        let symlink_path = PathBuf::from(home)
+            .join(".local")
+            .join("bin")
+            .join("unskim");
+        match fs::symlink_metadata(&symlink_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&symlink_path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "unreadable".to_string());
+                println!("symlink : {} -> {target}", symlink_path.display());
+            }
+            Ok(_) => println!(
+                "symlink : {} (regular file, not symlink)",
+                symlink_path.display()
+            ),
+            Err(_) => println!("symlink : not installed at {}", symlink_path.display()),
+        }
+    }
+    let paths = client::IpcPaths::default_macos()
+        .map_err(|msg| client::ClientError::new(EXIT_ERROR, msg))?;
+    if let Ok(evt) = client::send_request_once(&paths, "status", serde_json::json!({}), false)
+        && let Some(payload) = evt.payload
+    {
+        println!("status  : {payload}");
+    }
+    if let Ok(evt) = client::send_request_once(
+        &paths,
+        "inbox",
+        serde_json::json!({ "filter": "all" }),
+        false,
+    ) && let Some(payload) = evt.payload
+    {
+        let u = payload
+            .get("unreadCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let c = payload
+            .get("changedCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let d = payload
+            .get("decisionCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let a = payload
+            .get("awaitingCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        println!("inbox   : unread={u} changed={c} decision={d} awaiting={a}");
+    }
+    Ok(rc)
 }
 
 fn find_nearest_repo_root(file: &Path) -> Option<PathBuf> {

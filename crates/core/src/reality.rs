@@ -704,6 +704,10 @@ impl<'a> DocumentChecker<'a> {
         }
 
         if let Some((path_part, line_cite)) = parse_backtick_path_token(trimmed) {
+            // Bare package names matching a manifest dependency (e.g. `highlight.js`) are not files.
+            if !path_part.contains('/') && self.manifests.is_ignored_dep(path_part) {
+                return;
+            }
             let root_resolved = resolve_contained_path(
                 &self.canonical_root,
                 &self.raw_root,
@@ -2020,6 +2024,14 @@ fn parse_backtick_path_token(raw: &str) -> Option<(&str, Option<LineCitation>)> 
     if path_part.is_empty() || path_part == "." || path_part == "./" || path_part == ".." {
         return None;
     }
+    // Ignore pure dot-traversal patterns like `../` or `../../` with no target path component.
+    if !path_part
+        .trim_end_matches('/')
+        .split('/')
+        .any(|seg| !seg.is_empty() && seg != "." && seg != "..")
+    {
+        return None;
+    }
     if should_ignore_path_value(path_part) {
         return None;
     }
@@ -2973,5 +2985,30 @@ Real unknown: `ghost_helper()`.
             report_on.findings[0].severity,
             RealitySeverity::UnknownSymbol
         );
+    }
+
+    #[test]
+    fn ignores_bare_package_dependencies_and_pure_dot_traversal_patterns() {
+        let dir = TempDir::new().unwrap();
+        write_file(
+            dir.path(),
+            "package.json",
+            r#"{"dependencies":{"highlight.js":"^11.0.0"}}"#,
+        );
+        let md = "\
+Package mention: `highlight.js`.
+Abstract traversal docs: `../`, `../../`, `../../../`.
+Real escape attack: `../../etc/passwd`.
+Real missing path: `src/nope.ts`.
+";
+        let report = check_document_reality(dir.path(), "README.md", md, "noise-hash", None);
+        let tokens: HashSet<&str> = report.findings.iter().map(|f| f.token.as_str()).collect();
+        assert!(!tokens.contains("highlight.js"));
+        assert!(!tokens.contains("../"));
+        assert!(!tokens.contains("../../"));
+        assert!(!tokens.contains("../../../"));
+        assert!(tokens.contains("../../etc/passwd"));
+        assert!(tokens.contains("src/nope.ts"));
+        assert_eq!(report.missing_paths, 2);
     }
 }

@@ -75,11 +75,11 @@ mod macos {
         fn CFRelease(cf: *const c_void);
     }
 
-    fn read_mac_icon_appearance_theme() -> Option<String> {
+    fn read_cf_pref_string(key_cstr: &std::ffi::CStr) -> Option<String> {
         unsafe {
             let key = CFStringCreateWithCString(
                 std::ptr::null(),
-                c"AppleIconAppearanceTheme".as_ptr(),
+                key_cstr.as_ptr(),
                 CF_STRING_ENCODING_UTF8,
             );
             if key.is_null() {
@@ -111,6 +111,18 @@ mod macos {
             CFRelease(value);
             result
         }
+    }
+
+    fn read_mac_icon_appearance_theme() -> Option<String> {
+        read_cf_pref_string(c"AppleIconAppearanceTheme")
+    }
+
+    fn read_mac_double_click_action() -> Option<String> {
+        read_cf_pref_string(c"AppleActionOnDoubleClick")
+    }
+
+    unsafe extern "C" {
+        fn md_toggle_window_zoom(ns_window_ptr: *mut c_void);
     }
 
     const RTLD_LAZY: c_int = 0x1;
@@ -161,6 +173,7 @@ mod macos {
     struct WindowBlurState {
         last_radius: c_int,
         was_fullscreen: bool,
+        last_emitted_corner_radius: Option<i64>,
     }
 
     struct ActiveReclip {
@@ -678,19 +691,20 @@ mod macos {
             .unwrap_or(0.0)
     }
 
-    pub fn handle_window_resized(window: &WebviewWindow) -> f64 {
+    pub fn handle_window_resized(window: &WebviewWindow) -> Option<f64> {
         let Ok(ns_win) = window.ns_window() else {
-            return 0.0;
+            return None;
         };
         let fullscreen = is_window_fullscreen(ns_win);
-        let (left_fullscreen, active_radius) = blur_state()
+        let (state_changed, left_fullscreen, active_radius) = blur_state()
             .lock()
             .map(|mut s| {
+                let changed = s.was_fullscreen != fullscreen;
                 let left = s.was_fullscreen && !fullscreen;
                 s.was_fullscreen = fullscreen;
-                (left, s.last_radius)
+                (changed, left, s.last_radius)
             })
-            .unwrap_or((false, 0));
+            .unwrap_or((false, false, 0));
 
         if left_fullscreen
             && active_radius > 0
@@ -706,7 +720,45 @@ mod macos {
                 start_corner_reclip(ns_win);
             }
         }
-        window_corner_radius(ns_win)
+
+        // Only query and emit corner radius when fullscreen state flips or on first read,
+        // preventing 60fps IPC floods during smooth window resize/zoom animations.
+        let need_emit = state_changed
+            || blur_state()
+                .lock()
+                .map(|s| s.last_emitted_corner_radius.is_none())
+                .unwrap_or(false);
+        if !need_emit {
+            return None;
+        }
+        let radius = window_corner_radius(ns_win);
+        let rounded = radius.round() as i64;
+        let should_emit = blur_state()
+            .lock()
+            .map(|mut s| {
+                let prev = s.last_emitted_corner_radius;
+                s.last_emitted_corner_radius = Some(rounded);
+                prev != Some(rounded)
+            })
+            .unwrap_or(true);
+        should_emit.then_some(radius)
+    }
+
+    pub fn toggle_window_zoom(window: &WebviewWindow) {
+        let action = read_mac_double_click_action();
+        match action.as_deref() {
+            Some("None") => return,
+            Some("Minimize") => {
+                let _ = window.minimize();
+                return;
+            }
+            _ => {}
+        }
+        if let Ok(ns_win) = window.ns_window() {
+            unsafe {
+                md_toggle_window_zoom(ns_win);
+            }
+        }
     }
 
     pub fn apply(
@@ -877,8 +929,16 @@ mod macos {
         0.0
     }
 
-    pub fn handle_window_resized(_window: &WebviewWindow) -> f64 {
-        0.0
+    pub fn handle_window_resized(_window: &WebviewWindow) -> Option<f64> {
+        None
+    }
+
+    pub fn toggle_window_zoom(window: &WebviewWindow) {
+        if window.is_maximized().unwrap_or(false) {
+            let _ = window.unmaximize();
+        } else {
+            let _ = window.maximize();
+        }
     }
 
     pub fn set_app_icon_theme(app_theme_is_dark: bool) {
@@ -907,8 +967,12 @@ pub fn current_corner_radius(window: &WebviewWindow) -> f64 {
     macos::current_corner_radius(window)
 }
 
-pub fn handle_window_resized(window: &WebviewWindow) -> f64 {
+pub fn handle_window_resized(window: &WebviewWindow) -> Option<f64> {
     macos::handle_window_resized(window)
+}
+
+pub fn toggle_window_zoom(window: &WebviewWindow) {
+    macos::toggle_window_zoom(window)
 }
 
 pub fn apply_window_blur(

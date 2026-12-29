@@ -1116,6 +1116,11 @@ fn get_appearance_capabilities() -> window_blur::AppearanceCapabilities {
 }
 
 #[tauri::command]
+fn toggle_window_zoom(window: tauri::WebviewWindow) {
+    window_blur::toggle_window_zoom(&window);
+}
+
+#[tauri::command]
 async fn set_window_appearance(
     app: AppHandle,
     translucent: bool,
@@ -4494,8 +4499,9 @@ pub fn run() {
                     window_blur::sync_app_icon_on_focus();
                 }
                 WindowEvent::Resized(_) => {
-                    if let Some(w) = app.get_webview_window("main") {
-                        let radius = window_blur::handle_window_resized(&w);
+                    if let Some(w) = app.get_webview_window("main")
+                        && let Some(radius) = window_blur::handle_window_resized(&w)
+                    {
                         let _ = app.emit("window-corner-radius", radius);
                     }
                 }
@@ -4539,6 +4545,7 @@ pub fn run() {
             try_demo,
             remove_demo,
             get_appearance_capabilities,
+            toggle_window_zoom,
             set_window_appearance,
             set_app_icon_theme,
             is_dev_mode,

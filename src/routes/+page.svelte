@@ -705,6 +705,26 @@
 
       await refreshLists();
 
+      // Intercept titlebar double-click before Tauri's default synchronous zoom
+      // so macOS animates smoothly from all four sides without jumping top-left.
+      const handleDragRegionDoubleClick = (event: MouseEvent) => {
+        if (event.button !== 0 || event.detail !== 2) return;
+        const target = event.target as HTMLElement | null;
+        if (!target) return;
+        if (target.closest("button, a, input, select, textarea, [role='button'], [role='tab']")) {
+          return;
+        }
+        const dragEl = target.closest<HTMLElement>("[data-tauri-drag-region]");
+        if (!dragEl) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        void invoke("toggle_window_zoom").catch(() => {});
+      };
+      document.addEventListener("mouseup", handleDragRegionDoubleClick, true);
+      unlisteners.push(() => {
+        document.removeEventListener("mouseup", handleDragRegionDoubleClick, true);
+      });
+
       const listeners = await Promise.all([
         listen<FileEventPayload>("file-opened", (event) => {
           void openBySessionFileId(event.payload.fileId);
@@ -1811,9 +1831,12 @@
     }
   }
 
+  let lastCornerRadius = -1;
   function applyCornerRadius(radius: number): void {
     if (typeof document === "undefined") return;
     const safe = Number.isFinite(radius) ? Math.max(0, Math.round(radius)) : 0;
+    if (safe === lastCornerRadius) return;
+    lastCornerRadius = safe;
     document.documentElement.style.setProperty(
       "--window-corner-radius",
       `${safe}px`,
