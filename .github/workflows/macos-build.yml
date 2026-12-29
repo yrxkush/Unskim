@@ -71,9 +71,10 @@ jobs:
         run: npm run tauri build -- --bundles app
 
       - name: Embed CLI, sign app, and package DMG
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.version.outputs.value }}"
           APP_PATH="target/release/bundle/macos/Unskim.app"
           cp target/release/unskim "$APP_PATH/Contents/MacOS/unskim"
           chmod 755 "$APP_PATH/Contents/MacOS/unskim"

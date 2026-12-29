@@ -3564,25 +3564,45 @@ async fn open_in_editor(
         };
 
         #[cfg(target_os = "windows")]
-        let status = {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let status: std::io::Result<()> = {
+            let path_str = path.to_string_lossy();
+            let clean_path = md_core::strip_windows_verbatim_prefix(&path_str);
+            if clean_path.contains(['\0', '\r', '\n']) {
+                return Err("File path contains invalid control characters.".to_string());
+            }
             match editor.as_str() {
-                "code" | "cursor" | "zed" | "subl" => Command::new("cmd")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args(["/C", editor.as_str(), "--"])
-                    .arg(&path)
-                    .spawn(),
-                _ => Command::new("cmd")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args(["/C", "start", ""])
-                    .arg(&path)
-                    .spawn(),
+                "code" | "cursor" | "zed" | "subl" => {
+                    // Avoid `cmd /C` completely so NTFS filenames with `&`, `|`, `^`, or `%`
+                    // can never be interpreted by cmd.exe.
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    let exe_name = format!("{}.exe", editor.as_str());
+                    let cmd_name = format!("{}.cmd", editor.as_str());
+                    Command::new(&exe_name)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .arg("--")
+                        .arg(&clean_path)
+                        .spawn()
+                        .or_else(|_| {
+                            Command::new(&cmd_name)
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .arg("--")
+                                .arg(&clean_path)
+                                .spawn()
+                        })
+                        .map(|_| ())
+                }
+                _ => {
+                    use tauri_plugin_opener::OpenerExt;
+                    app.opener()
+                        .open_path(clean_path, None::<&str>)
+                        .map_err(|err| std::io::Error::other(err.to_string()))
+                }
             }
         };
 
         #[cfg(not(target_os = "windows"))]
-        let status = match editor.as_str() {
+        let status: std::io::Result<()> = match editor.as_str() {
             "code" => Command::new("code").arg("--").arg(&path).spawn(),
             "cursor" => Command::new("cursor").arg("--").arg(&path).spawn(),
             "zed" => Command::new("zed").arg("--").arg(&path).spawn(),
@@ -3597,9 +3617,10 @@ async fn open_in_editor(
                     Command::new("open").arg("-t").arg(&path).spawn()
                 }
             }
-        };
+        }
+        .map(|_| ());
 
-        status.map(|_| ()).map_err(|err| {
+        status.map_err(|err| {
             format!("Could not launch editor ({editor}): {err}. Try another editor in Settings.")
         })
     })
