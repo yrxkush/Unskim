@@ -21,7 +21,7 @@ pub const MIN_SIDEBAR_WIDTH: u32 = 200;
 pub const MAX_SIDEBAR_WIDTH: u32 = 420;
 pub const DEFAULT_FONT_SIZE: u32 = 17;
 pub const MIN_FONT_SIZE: u32 = 13;
-pub const MAX_FONT_SIZE: u32 = 24;
+pub const MAX_FONT_SIZE: u32 = 50;
 
 pub const ALLOWED_EDITORS: &[&str] = &["default", "code", "cursor", "zed", "subl"];
 pub const DEFAULT_SIDEBAR_STYLE: &str = "classic";

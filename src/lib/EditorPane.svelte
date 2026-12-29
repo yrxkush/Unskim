@@ -151,7 +151,7 @@
   }
 
   function fontSizeTheme(size: number) {
-    const clamped = Math.min(24, Math.max(13, Math.round(size)));
+    const clamped = Math.min(50, Math.max(13, Math.round(size)));
     const gutterSize = Math.max(11, Math.round(clamped * 0.78));
     return EditorView.theme({
       "&": {

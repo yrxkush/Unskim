@@ -422,6 +422,9 @@ mod tests {
         })
         .unwrap();
         watcher.watch_file(&target).unwrap();
+        // Let macOS FSEvents finish emitting any initial setup event for `target` before writing `other`.
+        thread::sleep(Duration::from_millis(250));
+        while rx.try_recv().is_ok() {}
 
         fs::write(&other, "# Changed other").unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(450)).is_err());

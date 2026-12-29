@@ -32,7 +32,7 @@
   import ToolbarToggle from "$lib/ToolbarToggle.svelte";
   import TiledStrip, { type TiledHeaderContext } from "$lib/TiledStrip.svelte";
   import Tooltip from "$lib/Tooltip.svelte";
-  import VirtualList from "$lib/VirtualList.svelte";
+  import VirtualList, { type FileDragState } from "$lib/VirtualList.svelte";
   import {
     createAutoHideSidebar,
     isDrawerOverlayShown,
@@ -120,7 +120,7 @@
   const DEFAULT_BG_OPACITY = 80;
 
   const MIN_FONT_SIZE = 13;
-  const MAX_FONT_SIZE = 24;
+  const MAX_FONT_SIZE = 50;
   const DEFAULT_FONT_SIZE = 17;
   const MIN_SIDEBAR_WIDTH = 160;
   const MAX_SIDEBAR_WIDTH = 280;
@@ -160,6 +160,24 @@
   let selectedIndex = $state(0);
   let selectedFileIds = $state<number[]>([]);
   let selectionAnchorIndex = $state<number | null>(null);
+  let fileDragState = $state<FileDragState>({
+    active: false,
+    count: 0,
+    overReader: false,
+  });
+
+  function handleDropOpenFiles(fileIds: number[]): void {
+    const unique = Array.from(new Set(fileIds));
+    if (unique.length === 0) return;
+    if (autoHideSidebar && !drawerPinned) {
+      autoHideCtrl?.hideNow(true);
+    }
+    if (unique.length === 1) {
+      void openFileInPane(unique[0], panes.length === 0 ? "replace" : "beside");
+    } else {
+      void openMultipleInSplit(unique);
+    }
+  }
 
   // Multi-file pane state (max 15)
   let panes = $state<DocumentPaneState[]>([]);
@@ -647,6 +665,7 @@
       autoHideCtrl?.pointerLeaveWindow();
     };
     const onDocumentPointerDown = (event: PointerEvent) => {
+      if (fileDragState.active) return;
       const target = event.target as HTMLElement | null;
       if (target && sidebarEl?.contains(target)) return;
       if (target?.closest?.("[data-sidebar-toggle]")) return;
@@ -5288,6 +5307,8 @@
         onOpenDiff={(fileId) =>
           void openFileInPane(fileId, "replace", undefined, true)}
         onRowContextMenu={handleFileListContextMenu}
+        onDropOpenFiles={handleDropOpenFiles}
+        onDragStateChange={(st) => (fileDragState = st)}
       />
     {/if}
   </section>
@@ -5546,6 +5567,8 @@
           onOpenDiff={(fileId) =>
             void openFileInPane(fileId, "replace", undefined, true)}
           onRowContextMenu={handleFileListContextMenu}
+          onDropOpenFiles={handleDropOpenFiles}
+          onDragStateChange={(st) => (fileDragState = st)}
         />
       {/if}
     {/if}
@@ -5586,7 +5609,9 @@
         inert={!drawerOverlayShown}
         bind:this={sidebarEl}
         onpointerenter={() => autoHideCtrl?.enterDrawer()}
-        onpointerleave={() => autoHideCtrl?.leaveDrawer()}
+        onpointerleave={() => {
+          if (!fileDragState.active) autoHideCtrl?.leaveDrawer();
+        }}
         onpointerdown={() => autoHideCtrl?.clearKeyboardFocus()}
         onfocusin={(e) => {
           if (matchesFocusVisible(e.target)) {
@@ -5632,7 +5657,9 @@
         inert={!drawerOverlayShown}
         bind:this={sidebarEl}
         onpointerenter={() => autoHideCtrl?.enterDrawer()}
-        onpointerleave={() => autoHideCtrl?.leaveDrawer()}
+        onpointerleave={() => {
+          if (!fileDragState.active) autoHideCtrl?.leaveDrawer();
+        }}
         onpointerdown={() => autoHideCtrl?.clearKeyboardFocus()}
         onfocusin={(e) => {
           if (matchesFocusVisible(e.target)) {
@@ -5817,16 +5844,18 @@
               onToggle={(next) => setSameTextSize(next)}
             />
           </div>
-          <span class="pane-count-label" data-tauri-drag-region>
-            {panes.length} open
-          </span>
-          <button
-            type="button"
-            class="toolbar-btn"
-            onclick={requestCloseAllPanes}
-          >
-            Close all
-          </button>
+          <div class="toolbar-session-pill" role="group" aria-label="Open panes">
+            <span class="pane-count-pill" data-tauri-drag-region>
+              {panes.length} open
+            </span>
+            <button
+              type="button"
+              class="toolbar-btn session-close-btn"
+              onclick={requestCloseAllPanes}
+            >
+              Close all
+            </button>
+          </div>
         {:else if focusedPane}
           <span class="reader-filename" data-tauri-drag-region>
             {formatDisplayFileName(
@@ -6057,6 +6086,15 @@
           onReorder={handleReorderPanes}
           onContextMenu={handlePaneNavigatorContextMenu}
         />
+      </div>
+    {/if}
+    {#if fileDragState.active && fileDragState.overReader}
+      <div class="reader-drop-overlay" aria-hidden="true">
+        <span class="reader-drop-pill">
+          {fileDragState.count > 1
+            ? `Drop to open ${fileDragState.count} files in split`
+            : "Drop to open"}
+        </span>
       </div>
     {/if}
   </main>
@@ -7487,11 +7525,70 @@
     user-select: none;
   }
 
-  .pane-count-label {
-    font-size: 13px;
+  .toolbar-session-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px;
+    margin-left: 4px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--line) 90%, var(--muted) 25%);
+    background: color-mix(in srgb, var(--selected) 48%, var(--sidebar));
+    flex-shrink: 0;
+  }
+
+  .pane-count-pill {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    background: var(--reader);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
     line-height: 1;
-    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     white-space: nowrap;
+  }
+
+  .toolbar-btn.session-close-btn {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 4px;
+    background: var(--list);
+    font-size: 12px;
+  }
+
+  .toolbar-btn.session-close-btn:hover {
+    background: var(--selected);
+  }
+
+  .reader-drop-overlay {
+    position: absolute;
+    inset: 60px 10px 10px 10px;
+    z-index: 60;
+    pointer-events: none;
+    border-radius: 8px;
+    border: 2px dashed var(--accent);
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding-top: 20px;
+  }
+
+  .reader-drop-pill {
+    padding: 8px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--accent);
+    background: var(--sidebar);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.25);
   }
 
   .toolbar-btn {

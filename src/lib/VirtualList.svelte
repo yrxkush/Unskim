@@ -2,6 +2,8 @@
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import FileDiff from "@lucide/svelte/icons/file-diff";
+  import Files from "@lucide/svelte/icons/files";
+  import FileText from "@lucide/svelte/icons/file-text";
   import Pin from "@lucide/svelte/icons/pin";
   import {
     formatDisplayFileName,
@@ -16,6 +18,10 @@
   const COMFORTABLE_ROW_HEIGHT = 66;
   const COMPACT_ROW_HEIGHT = 32;
   const OVERSCAN = 8;
+  const HOLD_SELECT_DELAY_MS = 220;
+  const DRAG_THRESHOLD_PX = 6;
+  const AUTOSCROLL_EDGE_PX = 36;
+  const AUTOSCROLL_STEP_PX = 10;
 
   interface FlattenedRow {
     item: FileRow;
@@ -24,6 +30,12 @@
     stackCount: number;
     stackChild: boolean;
     stackKey: string | null;
+  }
+
+  export interface FileDragState {
+    active: boolean;
+    count: number;
+    overReader: boolean;
   }
 
   interface Props {
@@ -40,6 +52,8 @@
     onOpenDiff?: (fileId: number, index: number) => void;
     onSelectionChange?: (ids: number[], anchorIndex: number) => void;
     onRowContextMenu?: (item: FileRow, index: number, event: MouseEvent) => void;
+    onDropOpenFiles?: (fileIds: number[]) => void;
+    onDragStateChange?: (state: FileDragState) => void;
   }
 
   let {
@@ -56,6 +70,8 @@
     onOpenDiff,
     onSelectionChange,
     onRowContextMenu,
+    onDropOpenFiles,
+    onDragStateChange,
   }: Props = $props();
 
   let expandedStacks = $state<Set<string>>(new Set());
@@ -199,7 +215,7 @@
   $effect(() => {
     const idx = selectedIndex;
     const el = viewportEl;
-    if (!el || idx < 0 || idx >= items.length) return;
+    if (!el || idx < 0 || idx >= items.length || sweepActive) return;
     const flatPos = flattened.findIndex((f) => f.sourceIndex === idx);
     if (flatPos < 0) return;
     const top = flatPos * rowHeight;
@@ -253,6 +269,7 @@
     return `${Math.floor(diff / 86400)}d`;
   }
 
+  // Hover card
   let hoverCard = $state<HoverCardData | null>(null);
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -265,11 +282,13 @@
   }
 
   function scheduleHoverCard(item: FileRow, target: EventTarget | null): void {
+    if (gesture !== null || sweepActive || dragGhost !== null) return;
     if (!(target instanceof HTMLElement)) return;
     if (hoverTimer !== null) clearTimeout(hoverTimer);
     const rect = target.getBoundingClientRect();
     hoverTimer = setTimeout(() => {
       hoverTimer = null;
+      if (gesture !== null || sweepActive || dragGhost !== null) return;
       hoverCard = {
         fileName: item.fileName,
         relPath: item.relPath,
@@ -290,6 +309,414 @@
     }, 220);
   }
 
+  // Pointer-based direct drag-to-open & hold-to-sweep blue multi-select
+  interface GestureState {
+    pointerId: number;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    startItem: FileRow | null;
+    startIndex: number;
+    mode: "pending" | "drag" | "sweep";
+    dragIds: number[];
+    dragLabel: string;
+    sweepIds: Set<number>;
+    sweepAnchorContentY: number;
+    lastSweptItem: FileRow | null;
+    lastSweptIndex: number;
+  }
+
+  let gesture: GestureState | null = null;
+  let holdTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoScrollRaf: number | null = null;
+  let suppressClickUntil = 0;
+  let windowListenersAttached = false;
+
+  let sweepActive = $state(false);
+  let sweepIdSet = $state<Set<number>>(new Set());
+  let sweepBox = $state<{ left: number; top: number; width: number; height: number } | null>(null);
+  let dragGhost = $state<{ x: number; y: number; label: string; count: number; overReader: boolean } | null>(null);
+
+  function isPointOverReader(clientX: number, clientY: number): boolean {
+    const reader = document.querySelector<HTMLElement>(".col-reader");
+    if (!reader) return false;
+    const rect = reader.getBoundingClientRect();
+    return (
+      clientX >= rect.left &&
+      clientX <= rect.right &&
+      clientY >= rect.top &&
+      clientY <= rect.bottom
+    );
+  }
+
+  function makeDragLabel(ids: number[]): string {
+    if (ids.length === 1) {
+      const row = items.find((it) => it.id === ids[0]);
+      return row ? displayTitle(row) : "1 file";
+    }
+    return `${ids.length} files`;
+  }
+
+  function orderedIdsFromSet(idSet: Set<number>): number[] {
+    const out: number[] = [];
+    for (const it of items) {
+      if (idSet.has(it.id)) out.push(it.id);
+    }
+    return out;
+  }
+
+  function updateSweepHitTest(g: GestureState, clientX: number, clientY: number): void {
+    const vp = viewportEl;
+    if (!vp) return;
+    const vpRect = vp.getBoundingClientRect();
+    const anchorViewY = vpRect.top + (g.sweepAnchorContentY - vp.scrollTop);
+    const clampedCurrY = Math.max(vpRect.top, Math.min(vpRect.bottom, clientY));
+    const minY = Math.min(anchorViewY, clampedCurrY);
+    const maxY = Math.max(anchorViewY, clampedCurrY);
+
+    const left = vpRect.left + 6;
+    const width = Math.max(0, vpRect.width - 12);
+    sweepBox = {
+      left,
+      top: minY,
+      width,
+      height: Math.max(6, maxY - minY),
+    };
+
+    const next = new Set<number>(g.sweepIds);
+    // Recompute range cleanly from rows intersecting the blue marker band.
+    next.clear();
+    if (g.startItem) {
+      next.add(g.startItem.id);
+      g.lastSweptItem = g.startItem;
+      g.lastSweptIndex = g.startIndex;
+    }
+
+    const rowEls = vp.querySelectorAll<HTMLElement>(".file-row[data-file-id]");
+    for (const el of rowEls) {
+      const r = el.getBoundingClientRect();
+      if (r.bottom >= minY && r.top <= maxY) {
+        const fid = Number(el.dataset.fileId);
+        if (!Number.isFinite(fid)) continue;
+        next.add(fid);
+        const srcIdx = items.findIndex((it) => it.id === fid);
+        if (srcIdx >= 0) {
+          g.lastSweptItem = items[srcIdx];
+          g.lastSweptIndex = srcIdx;
+        }
+      }
+    }
+
+    // Also include virtualized rows between anchor content Y and current content Y.
+    if (isVirtualized) {
+      const currContentY = clientY - vpRect.top + vp.scrollTop;
+      const y0 = Math.min(g.sweepAnchorContentY, currContentY);
+      const y1 = Math.max(g.sweepAnchorContentY, currContentY);
+      const i0 = Math.max(0, Math.floor(y0 / rowHeight));
+      const i1 = Math.min(flattened.length - 1, Math.floor(y1 / rowHeight));
+      for (let i = i0; i <= i1; i++) {
+        const fl = flattened[i];
+        next.add(fl.item.id);
+        g.lastSweptItem = fl.item;
+        g.lastSweptIndex = fl.sourceIndex;
+      }
+    }
+
+    g.sweepIds = next;
+    sweepIdSet = next;
+    const ordered = orderedIdsFromSet(next);
+    if (ordered.length > 0) {
+      onSelectionChange?.(ordered, g.lastSweptIndex >= 0 ? g.lastSweptIndex : g.startIndex);
+    }
+
+    const overReader = isPointOverReader(clientX, clientY);
+    if (overReader && ordered.length > 0) {
+      dragGhost = {
+        x: clientX,
+        y: clientY,
+        label: makeDragLabel(ordered),
+        count: ordered.length,
+        overReader: true,
+      };
+      onDragStateChange?.({ active: true, count: ordered.length, overReader: true });
+    } else {
+      dragGhost = null;
+      onDragStateChange?.({ active: false, count: 0, overReader: false });
+    }
+  }
+
+  function stepAutoScroll(): void {
+    const g = gesture;
+    const vp = viewportEl;
+    if (!g || g.mode !== "sweep" || !vp) {
+      autoScrollRaf = null;
+      return;
+    }
+    const vpRect = vp.getBoundingClientRect();
+    let delta = 0;
+    if (g.lastY < vpRect.top + AUTOSCROLL_EDGE_PX && vp.scrollTop > 0) {
+      delta = -AUTOSCROLL_STEP_PX;
+    } else if (
+      g.lastY > vpRect.bottom - AUTOSCROLL_EDGE_PX &&
+      vp.scrollTop + vp.clientHeight < vp.scrollHeight
+    ) {
+      delta = AUTOSCROLL_STEP_PX;
+    }
+    if (delta !== 0) {
+      vp.scrollTop += delta;
+      scrollTop = vp.scrollTop;
+      updateSweepHitTest(g, g.lastX, g.lastY);
+    }
+    autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+  }
+
+  function clearHoldTimer(): void {
+    if (holdTimer !== null) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+  }
+
+  function stopAutoScroll(): void {
+    if (autoScrollRaf !== null) {
+      cancelAnimationFrame(autoScrollRaf);
+      autoScrollRaf = null;
+    }
+  }
+
+  function detachWindowListeners(): void {
+    if (!windowListenersAttached || typeof window === "undefined") return;
+    windowListenersAttached = false;
+    window.removeEventListener("pointermove", onWindowPointerMove);
+    window.removeEventListener("pointerup", onWindowPointerUp);
+    window.removeEventListener("pointercancel", onWindowPointerCancel);
+    window.removeEventListener("keydown", onWindowKeyDown, true);
+  }
+
+  function resetGesture(): void {
+    clearHoldTimer();
+    stopAutoScroll();
+    detachWindowListeners();
+    gesture = null;
+    sweepActive = false;
+    sweepIdSet = new Set();
+    sweepBox = null;
+    dragGhost = null;
+    onDragStateChange?.({ active: false, count: 0, overReader: false });
+  }
+
+  function enterSweepMode(g: GestureState): void {
+    const vp = viewportEl;
+    if (!vp) return;
+    clearHoverCard();
+    g.mode = "sweep";
+    sweepActive = true;
+    if (g.startItem) {
+      g.sweepIds = new Set([g.startItem.id]);
+      sweepIdSet = new Set([g.startItem.id]);
+      onSelectionChange?.([g.startItem.id], g.startIndex);
+    }
+    updateSweepHitTest(g, g.lastX, g.lastY);
+    if (autoScrollRaf === null && typeof requestAnimationFrame === "function") {
+      autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+    }
+  }
+
+  function onWindowPointerMove(event: PointerEvent): void {
+    const g = gesture;
+    if (!g || event.pointerId !== g.pointerId) return;
+    g.lastX = event.clientX;
+    g.lastY = event.clientY;
+
+    if (g.mode === "pending") {
+      const dist = Math.hypot(event.clientX - g.startX, event.clientY - g.startY);
+      if (dist < DRAG_THRESHOLD_PX) return;
+      clearHoldTimer();
+      clearHoverCard();
+
+      if (!g.startItem) {
+        enterSweepMode(g);
+        return;
+      }
+
+      g.mode = "drag";
+      const overReader = isPointOverReader(event.clientX, event.clientY);
+      dragGhost = {
+        x: event.clientX,
+        y: event.clientY,
+        label: g.dragLabel,
+        count: g.dragIds.length,
+        overReader,
+      };
+      onDragStateChange?.({ active: true, count: g.dragIds.length, overReader });
+      return;
+    }
+
+    if (g.mode === "drag") {
+      const overReader = isPointOverReader(event.clientX, event.clientY);
+      dragGhost = {
+        x: event.clientX,
+        y: event.clientY,
+        label: g.dragLabel,
+        count: g.dragIds.length,
+        overReader,
+      };
+      onDragStateChange?.({ active: true, count: g.dragIds.length, overReader });
+      return;
+    }
+
+    if (g.mode === "sweep") {
+      updateSweepHitTest(g, event.clientX, event.clientY);
+    }
+  }
+
+  function onWindowPointerUp(event: PointerEvent): void {
+    const g = gesture;
+    if (!g || event.pointerId !== g.pointerId) return;
+    const mode = g.mode;
+    const overReader = isPointOverReader(event.clientX, event.clientY);
+    const dragIds = [...g.dragIds];
+    const sweepIdsOrdered = orderedIdsFromSet(g.sweepIds);
+    const menuItem = g.lastSweptItem ?? g.startItem;
+    const menuIndex = g.lastSweptIndex >= 0 ? g.lastSweptIndex : g.startIndex;
+    const clientX = event.clientX;
+    const clientY = event.clientY;
+
+    resetGesture();
+
+    if (mode === "drag") {
+      suppressClickUntil = performance.now() + 260;
+      if (overReader && dragIds.length > 0) {
+        onDropOpenFiles?.(dragIds);
+      }
+      return;
+    }
+
+    if (mode === "sweep") {
+      suppressClickUntil = performance.now() + 260;
+      if (sweepIdsOrdered.length === 0) return;
+      onSelectionChange?.(sweepIdsOrdered, menuIndex);
+      onSelect(menuIndex);
+
+      if (overReader) {
+        onDropOpenFiles?.(sweepIdsOrdered);
+      } else if (menuItem && onRowContextMenu) {
+        // Open the native context menu automatically right after hold-sweep selection completes.
+        setTimeout(() => {
+          const ev = new MouseEvent("contextmenu", {
+            clientX,
+            clientY,
+            bubbles: true,
+            cancelable: true,
+          });
+          onRowContextMenu(menuItem, menuIndex, ev);
+        }, 0);
+      }
+    }
+  }
+
+  function onWindowPointerCancel(event: PointerEvent): void {
+    if (!gesture || event.pointerId !== gesture.pointerId) return;
+    suppressClickUntil = performance.now() + 200;
+    resetGesture();
+  }
+
+  function onWindowKeyDown(event: KeyboardEvent): void {
+    if (event.key === "Escape" && gesture !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      suppressClickUntil = performance.now() + 200;
+      resetGesture();
+    }
+  }
+
+  function attachWindowListeners(): void {
+    if (windowListenersAttached || typeof window === "undefined") return;
+    windowListenersAttached = true;
+    window.addEventListener("pointermove", onWindowPointerMove);
+    window.addEventListener("pointerup", onWindowPointerUp);
+    window.addEventListener("pointercancel", onWindowPointerCancel);
+    window.addEventListener("keydown", onWindowKeyDown, true);
+  }
+
+  function beginRowPointerDown(
+    item: FileRow,
+    idx: number,
+    event: PointerEvent,
+  ): void {
+    clearHoverCard();
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target?.closest(".stack-chevron, .diff-chip-btn")) return;
+    const vp = viewportEl;
+    if (!vp) return;
+
+    const dragIds =
+      selectedIdSet.has(item.id) && selectedIds && selectedIds.length > 0
+        ? items.filter((it) => selectedIdSet.has(it.id)).map((it) => it.id)
+        : [item.id];
+    const vpRect = vp.getBoundingClientRect();
+    const g: GestureState = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      startItem: item,
+      startIndex: idx,
+      mode: "pending",
+      dragIds,
+      dragLabel: makeDragLabel(dragIds),
+      sweepIds: new Set(),
+      sweepAnchorContentY: event.clientY - vpRect.top + vp.scrollTop,
+      lastSweptItem: item,
+      lastSweptIndex: idx,
+    };
+    gesture = g;
+    attachWindowListeners();
+
+    clearHoldTimer();
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      if (gesture === g && g.mode === "pending") {
+        enterSweepMode(g);
+      }
+    }, HOLD_SELECT_DELAY_MS);
+  }
+
+  function beginViewportPointerDown(event: PointerEvent): void {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target?.closest(".file-row")) return;
+    const vp = viewportEl;
+    if (!vp) return;
+    clearHoverCard();
+    const vpRect = vp.getBoundingClientRect();
+    const g: GestureState = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      startItem: null,
+      startIndex: 0,
+      mode: "pending",
+      dragIds: [],
+      dragLabel: "",
+      sweepIds: new Set(),
+      sweepAnchorContentY: event.clientY - vpRect.top + vp.scrollTop,
+      lastSweptItem: null,
+      lastSweptIndex: -1,
+    };
+    gesture = g;
+    attachWindowListeners();
+  }
+
   function handleScroll(event: Event): void {
     clearHoverCard();
     const target = event.currentTarget as HTMLDivElement;
@@ -297,10 +724,16 @@
   }
 
   $effect(() => {
-    return () => clearHoverCard();
+    return () => {
+      clearHoverCard();
+      resetGesture();
+    };
   });
 
   function isRowSelected(item: FileRow, idx: number): boolean {
+    if (sweepActive) {
+      return sweepIdSet.has(item.id);
+    }
     if (selectedIds !== undefined) {
       return selectedIdSet.has(item.id);
     }
@@ -308,6 +741,11 @@
   }
 
   function handleRowClick(item: FileRow, idx: number, event: MouseEvent): void {
+    if (performance.now() < suppressClickUntil) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     if (event.metaKey || event.ctrlKey) {
       const current = selectedIds ? [...selectedIds] : [];
       const next = selectedIdSet.has(item.id)
@@ -348,14 +786,16 @@
   }
 </script>
 
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
-  class="file-list-viewport"
+  class={["file-list-viewport", { "is-sweeping": sweepActive, "is-dragging": dragGhost !== null }]}
   role="listbox"
   aria-label="Markdown files"
   aria-multiselectable={onSelectionChange !== undefined ? true : undefined}
   tabindex="-1"
   bind:this={viewportEl}
   onscroll={handleScroll}
+  onpointerdown={beginViewportPointerDown}
 >
   <div
     class="file-list-inner"
@@ -377,6 +817,7 @@
             "file-row",
             {
               selected: isRowSelected(row.item, row.sourceIndex),
+              "sweep-selected": sweepActive && sweepIdSet.has(row.item.id),
               compact: density === "compact",
               "stack-child": row.stackChild,
             },
@@ -388,7 +829,7 @@
           }}
           onpointerenter={(e) => scheduleHoverCard(row.item, e.currentTarget)}
           onpointerleave={clearHoverCard}
-          onpointerdown={clearHoverCard}
+          onpointerdown={(e) => beginRowPointerDown(row.item, row.sourceIndex, e)}
         >
           {#if row.stackHead && row.stackKey}
             <button
@@ -507,6 +948,38 @@
   </div>
 </div>
 
+{#if sweepBox}
+  <div
+    class="sweep-marquee"
+    aria-hidden="true"
+    style:left={`${sweepBox.left}px`}
+    style:top={`${sweepBox.top}px`}
+    style:width={`${sweepBox.width}px`}
+    style:height={`${sweepBox.height}px`}
+  ></div>
+{/if}
+
+{#if dragGhost}
+  <div
+    class={["file-drag-ghost", { "over-reader": dragGhost.overReader }]}
+    aria-hidden="true"
+    style:left={`${dragGhost.x + 14}px`}
+    style:top={`${dragGhost.y - 16}px`}
+  >
+    {#if dragGhost.count > 1}
+      <Files size={14} strokeWidth={1.75} />
+    {:else}
+      <FileText size={14} strokeWidth={1.75} />
+    {/if}
+    <span>{dragGhost.label}</span>
+    {#if dragGhost.overReader}
+      <span class="ghost-hint">
+        {dragGhost.count > 1 ? "Split" : "Open"}
+      </span>
+    {/if}
+  </div>
+{/if}
+
 <FileHoverCard data={hoverCard} />
 
 <style>
@@ -515,6 +988,12 @@
     min-height: 0;
     overflow-y: auto;
     padding: 8px;
+  }
+
+  .file-list-viewport.is-sweeping,
+  .file-list-viewport.is-dragging {
+    user-select: none;
+    -webkit-user-select: none;
   }
 
   .file-list-inner {
@@ -539,6 +1018,55 @@
 
   .file-row.selected {
     background: var(--selected);
+  }
+
+  .file-row.sweep-selected {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+
+  .sweep-marquee {
+    position: fixed;
+    z-index: 88;
+    pointer-events: none;
+    border-radius: 6px;
+    border: 1.5px solid var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+
+  .file-drag-ghost {
+    position: fixed;
+    z-index: 95;
+    pointer-events: none;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--sidebar);
+    color: var(--text);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--ui-font);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .file-drag-ghost.over-reader {
+    border-color: var(--accent);
+    box-shadow:
+      0 10px 24px rgba(0, 0, 0, 0.32),
+      0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
+  }
+
+  .ghost-hint {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+    padding-left: 4px;
+    border-left: 1px solid var(--line);
   }
 
   .file-row-hit {
