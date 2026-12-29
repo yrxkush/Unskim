@@ -3,6 +3,7 @@
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import X from "@lucide/svelte/icons/x";
   import { isWindowsPlatform, resolveUiAppIcon } from "$lib/appIcon";
+  import { isDarkTheme, type ThemePref } from "$lib/themes";
   import type { DemoState } from "$lib/types";
 
   interface Callout {
@@ -21,7 +22,7 @@
   }
 
   interface Props {
-    themeMode: "system" | "light" | "dark" | "sepia" | "high-contrast";
+    themeMode: ThemePref;
     demoState: DemoState;
     demoBusy: boolean;
     onClose: () => void;
@@ -84,7 +85,7 @@
     {
       id: 5,
       title: "Split view, centring, task view, navigator",
-      copy: "Open up to 8 files side by side. The chosen pane glides to the centre, and Task view (⇧⌘O) lets you overview and reorder everything.",
+      copy: "Open up to 15 files side by side. The chosen pane glides to the centre, and Task view (⇧⌘O) lets you overview and reorder everything.",
       callouts: [
         { num: 1, label: "Same width, text size, Close all", x: 500, y: 38 },
         { num: 2, label: "Active pane stays centred", x: 690, y: 300 },
@@ -142,15 +143,10 @@
   ];
 
   let resolvedVariant = $derived.by(() => {
-    if (themeMode === "dark" || themeMode === "high-contrast") return "dark";
-    if (themeMode === "light" || themeMode === "sepia") return "light";
-    if (
+    const sysDark =
       typeof window !== "undefined" &&
-      window.matchMedia("(prefers-color-scheme: dark)").matches
-    ) {
-      return "dark";
-    }
-    return "light";
+      window.matchMedia("(prefers-color-scheme: dark)").matches;
+    return isDarkTheme(themeMode, sysDark) ? "dark" : "light";
   });
 
   let currentPage = $derived(PAGES[pageIndex]);

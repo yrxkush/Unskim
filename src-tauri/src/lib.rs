@@ -50,7 +50,7 @@ use tauri_plugin_dialog::DialogExt;
 const MAX_PENDING_ITEMS: usize = 100;
 const MAX_SESSION_BASELINES: usize = 8;
 const MAX_COMMENT_TEXT_BYTES: usize = 16 * 1024;
-const MAX_OPEN_PANES: usize = 8;
+const MAX_OPEN_PANES: usize = 15;
 const OPEN_PANES_SETTING_KEY: &str = "open_panes_v1";
 
 #[derive(Default)]
@@ -2089,6 +2089,19 @@ fn find_bundled_cli_binary() -> Option<PathBuf> {
     if beside.is_file() {
         return Some(beside);
     }
+    // In local dev runs (target/debug or target/release outside an .app bundle),
+    // allow one-click symlink install when `unskim` has been built in the sibling target folder.
+    let in_bundle = dir
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().ends_with(".app"));
+    if !in_bundle && let Some(target_dir) = dir.parent() {
+        for profile in ["release", "debug"] {
+            let candidate = target_dir.join(profile).join("unskim");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
     None
 }
 
@@ -2167,6 +2180,7 @@ async fn install_cli_symlink() -> Result<String, String> {
                 ));
             }
         }
+        let target_bin = std::fs::canonicalize(&target_bin).unwrap_or(target_bin);
         std::os::unix::fs::symlink(&target_bin, &dest)
             .map_err(|err| format!("Could not create symlink at {}: {err}", dest.display()))?;
         Ok(dest.to_string_lossy().into_owned())
@@ -4659,18 +4673,23 @@ mod tests {
 
     #[test]
     fn sanitize_open_panes_dedups_caps_and_filters() {
-        let valid: HashSet<i64> = (1..=12).collect();
+        let valid: HashSet<i64> = (1..=20).collect();
         let raw = OpenPanesState {
-            file_ids: vec![2, 99, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-            focused_file_id: Some(10),
-            minimized_file_ids: vec![3, 10, 99, 3, 7],
+            file_ids: vec![
+                2, 99, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+            ],
+            focused_file_id: Some(18),
+            minimized_file_ids: vec![3, 18, 99, 3, 12],
         };
         let clean = sanitize_open_panes(raw, &valid);
-        assert_eq!(clean.file_ids, vec![2, 3, 4, 5, 6, 7, 8, 9]);
-        // 10 was truncated by MAX_OPEN_PANES, so focus falls back to first valid pane.
+        assert_eq!(
+            clean.file_ids,
+            vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        // 18 was truncated by MAX_OPEN_PANES (15), so focus falls back to first valid pane.
         assert_eq!(clean.focused_file_id, Some(2));
         // Minimized keeps only deduplicated IDs present in final file_ids.
-        assert_eq!(clean.minimized_file_ids, vec![3, 7]);
+        assert_eq!(clean.minimized_file_ids, vec![3, 12]);
 
         let kept_focus = sanitize_open_panes(
             OpenPanesState {

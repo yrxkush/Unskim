@@ -32,6 +32,7 @@
   import Wrench from "@lucide/svelte/icons/wrench";
   import X from "@lucide/svelte/icons/x";
   import { isWindowsPlatform, resolveUiAppIcon } from "$lib/appIcon";
+  import { THEMES, type ThemePref } from "$lib/themes";
   import type {
     CliStatusInfo,
     DocFont,
@@ -54,7 +55,6 @@
     | "shortcuts"
     | "advanced";
 
-  type ThemePref = "system" | "light" | "dark" | "sepia" | "high-contrast";
   type SurfaceMode = "solid" | "translucent";
   type TranslucentArea = "full" | "sidebars" | "document";
 
@@ -63,11 +63,14 @@
     autoHideSidebar: boolean;
     showPaneNavigator: boolean;
     defaultView: "inbox" | "all";
+    restoreOpenPanes?: boolean;
     showStatsFooter: boolean;
     confirmCloseMultiple: boolean;
     rowDensity: RowDensity;
     theme: ThemePref;
     isDark: boolean;
+    refreshRateCap?: 60 | 120;
+    reduceMotionOverride?: "system" | "reduce";
     surface: SurfaceMode;
     effectiveSurface: SurfaceMode;
     reduceTransparency: boolean;
@@ -87,6 +90,10 @@
     maxFontSize: number;
     sameTextSize: boolean;
     lineWidth: LineWidth;
+    docLineHeight?: number;
+    paragraphSpacing?: number;
+    codeWordWrap?: boolean;
+    preferredDiffMode?: "auto" | "lines" | "split" | "sections";
     autoOpenOutline: boolean;
     defaultDiffView: boolean;
     expandFrontMatter: boolean;
@@ -97,6 +104,8 @@
     editorCommand: string;
     editors: ReadonlyArray<{ id: string; label: string }>;
     vimMode: boolean;
+    editorTabSize?: 2 | 4;
+    editorWordWrap?: boolean;
     editorDefaultPreview: boolean;
     interactiveCheckboxes: boolean;
     projects: ProjectSummary[];
@@ -116,10 +125,13 @@
     onSetAutoHideSidebar: (v: boolean) => void;
     onSetShowPaneNavigator: (v: boolean) => void;
     onSetDefaultView: (v: "inbox" | "all") => void;
+    onSetRestoreOpenPanes?: (v: boolean) => void;
     onSetShowStatsFooter: (v: boolean) => void;
     onSetConfirmCloseMultiple: (v: boolean) => void;
     onSetRowDensity: (v: RowDensity) => void;
     onSetTheme: (v: ThemePref) => void;
+    onSetRefreshRateCap?: (v: 60 | 120) => void;
+    onSetReduceMotionOverride?: (v: "system" | "reduce") => void;
     onSetSurface: (v: SurfaceMode) => void;
     onSetTranslucentArea: (v: TranslucentArea) => void;
     onSetBlurRadius: (v: number) => void;
@@ -130,6 +142,10 @@
     onSetFontSize: (v: number) => void;
     onSetSameTextSize: (v: boolean) => void;
     onSetLineWidth: (v: LineWidth) => void;
+    onSetDocLineHeight?: (v: number) => void;
+    onSetParagraphSpacing?: (v: number) => void;
+    onSetCodeWordWrap?: (v: boolean) => void;
+    onSetPreferredDiffMode?: (v: "auto" | "lines" | "split" | "sections") => void;
     onSetAutoOpenOutline: (v: boolean) => void;
     onSetDefaultDiffView: (v: boolean) => void;
     onSetExpandFrontMatter: (v: boolean) => void;
@@ -139,6 +155,8 @@
     onSetGroupStacks?: (v: boolean) => void;
     onSetEditor: (v: string) => void;
     onSetVimMode: (v: boolean) => void;
+    onSetEditorTabSize?: (v: 2 | 4) => void;
+    onSetEditorWordWrap?: (v: boolean) => void;
     onSetEditorDefaultPreview: (v: boolean) => void;
     onSetInteractiveCheckboxes: (v: boolean) => void;
     onAddClaudePlans: () => void;
@@ -201,7 +219,7 @@
     { keys: "⌘E", desc: "Toggle source editor" },
     { keys: "⌘W", desc: "Close focused pane" },
     { keys: "⌥⌘W", desc: "Close all panes" },
-    { keys: "⌘1 – ⌘8", desc: "Jump to open pane" },
+    { keys: "⌘1 – ⌘9", desc: "Jump to open pane (up to 15 in Task view)" },
     { keys: "⌘= / ⌘- / ⌘0", desc: "Text size up, down, reset" },
     { keys: "⌘R", desc: "Reload focused document" },
     { keys: "⌘,", desc: "Open or close Settings" },
@@ -478,6 +496,26 @@
 
               <div class="card-row">
                 <div class="row-left">
+                  <span class="tile tile-teal"><History size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Restore open panes on launch</span>
+                    <span class="row-desc">Reopen your last split-view files (up to 15) when starting.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.restoreOpenPanes ?? true}
+                  aria-label="Restore open panes on launch"
+                  class={["switch", { on: props.restoreOpenPanes ?? true }]}
+                  onclick={() => props.onSetRestoreOpenPanes?.(!(props.restoreOpenPanes ?? true))}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
                   <span class="tile tile-red"><TriangleAlert size={14} strokeWidth={1.9} /></span>
                   <div class="row-text">
                     <span class="row-title">Confirm before Close all</span>
@@ -507,27 +545,41 @@
               </button>
             </div>
             <div class="settings-card">
-              <div class="card-row">
+              <div class="card-row theme-picker-row">
                 <div class="row-left">
                   <span class="tile tile-blue"><Palette size={14} strokeWidth={1.9} /></span>
                   <div class="row-text">
                     <span class="row-title">Theme</span>
+                    <span class="row-desc">{THEMES.length} themes — light, tinted, and dark.</span>
                   </div>
                 </div>
-                <div class="segmented" role="group" aria-label="Theme">
-                  {#each [
-                    ["system", "System"],
-                    ["light", "Light"],
-                    ["dark", "Dark"],
-                    ["sepia", "Sepia"],
-                    ["high-contrast", "High contrast"],
-                  ] as [id, label] (id)}
+                <div class="theme-grid" role="group" aria-label="Theme">
+                  {#each THEMES as t (t.id)}
                     <button
                       type="button"
-                      class={["seg-opt", { active: props.theme === id }]}
-                      onclick={() => props.onSetTheme(id as ThemePref)}
+                      class={["theme-swatch-btn", { active: props.theme === t.id }]}
+                      aria-pressed={props.theme === t.id}
+                      onclick={() => props.onSetTheme(t.id)}
                     >
-                      {label}
+                      <span
+                        class="theme-swatch-preview"
+                        style:background={t.swatch.reader}
+                        aria-hidden="true"
+                      >
+                        <span
+                          class="swatch-rail"
+                          style:background={t.swatch.sidebar}
+                        ></span>
+                        <span
+                          class="swatch-dot"
+                          style:background={t.swatch.accent}
+                        ></span>
+                        <span
+                          class="swatch-bar"
+                          style:background={t.swatch.text}
+                        ></span>
+                      </span>
+                      <span class="theme-swatch-label">{t.label}</span>
                     </button>
                   {/each}
                 </div>
@@ -754,6 +806,74 @@
                   {/each}
                 </div>
               </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-blue"><Type size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Line spacing</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Line spacing">
+                  {#each [
+                    [1.45, "Compact"],
+                    [1.6, "Default"],
+                    [1.8, "Relaxed"],
+                  ] as [val, label] (val)}
+                    <button
+                      type="button"
+                      class={["seg-opt", { active: Math.abs((props.docLineHeight ?? 1.6) - (val as number)) < 0.02 }]}
+                      onclick={() => props.onSetDocLineHeight?.(val as number)}
+                    >
+                      {label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-gray"><LayoutList size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Paragraph spacing</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Paragraph spacing">
+                  {#each [
+                    [10, "Tight"],
+                    [16, "Default"],
+                    [24, "Airy"],
+                  ] as [val, label] (val)}
+                    <button
+                      type="button"
+                      class={["seg-opt", { active: (props.paragraphSpacing ?? 16) === val }]}
+                      onclick={() => props.onSetParagraphSpacing?.(val as number)}
+                    >
+                      {label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-teal"><FileText size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Wrap long code lines</span>
+                    <span class="row-desc">Off scrolls fenced code blocks horizontally.</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.codeWordWrap ?? true}
+                  aria-label="Wrap long code lines"
+                  class={["switch", { on: props.codeWordWrap ?? true }]}
+                  onclick={() => props.onSetCodeWordWrap?.(!(props.codeWordWrap ?? true))}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -782,6 +902,31 @@
                   >
                     Name
                   </button>
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-purple"><FileDiff size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Default diff layout</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Default diff layout">
+                  {#each [
+                    ["auto", "Auto"],
+                    ["lines", "Lines"],
+                    ["split", "Split"],
+                    ["sections", "Sections"],
+                  ] as [id, label] (id)}
+                    <button
+                      type="button"
+                      class={["seg-opt", { active: (props.preferredDiffMode ?? "auto") === id }]}
+                      onclick={() => props.onSetPreferredDiffMode?.(id as "auto" | "lines" | "split" | "sections")}
+                    >
+                      {label}
+                    </button>
+                  {/each}
                 </div>
               </div>
 
@@ -965,6 +1110,50 @@
                   aria-label="Vim keys in editor"
                   class={["switch", { on: props.vimMode }]}
                   onclick={() => props.onSetVimMode(!props.vimMode)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-teal"><SlidersHorizontal size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Tab width</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Tab width">
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: (props.editorTabSize ?? 2) === 2 }]}
+                    onclick={() => props.onSetEditorTabSize?.(2)}
+                  >
+                    2 spaces
+                  </button>
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: (props.editorTabSize ?? 2) === 4 }]}
+                    onclick={() => props.onSetEditorTabSize?.(4)}
+                  >
+                    4 spaces
+                  </button>
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-purple"><FileText size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Word wrap in editor</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.editorWordWrap ?? true}
+                  aria-label="Word wrap in editor"
+                  class={["switch", { on: props.editorWordWrap ?? true }]}
+                  onclick={() => props.onSetEditorWordWrap?.(!(props.editorWordWrap ?? true))}
                 >
                   <span class="switch-thumb"></span>
                 </button>
@@ -1179,7 +1368,7 @@
                       {:else if props.cliStatus?.bundledCliFound}
                         Creates symlink at {props.cliStatus.installPath} (never edits shell rc files).
                       {:else}
-                        Build <code>unskim</code> inside the app bundle to enable one-click install.
+                        Replace /Applications/Unskim.app with the latest release build (or run <code>cargo build -p md-cli</code> in dev) to enable one-click install.
                       {/if}
                     </span>
                   </div>
@@ -1246,6 +1435,63 @@
           </div>
 
         {:else}
+          <div class="group-block">
+            <div class="group-label">Motion &amp; Refresh Rate</div>
+            <div class="settings-card">
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-teal"><Gauge size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Frame rate cap</span>
+                    <span class="row-desc">Capped at 60 Hz by default. Choose 120 Hz for ProMotion displays.</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Frame rate cap">
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: (props.refreshRateCap ?? 60) === 60 }]}
+                    onclick={() => props.onSetRefreshRateCap?.(60)}
+                  >
+                    60 Hz
+                  </button>
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: (props.refreshRateCap ?? 60) === 120 }]}
+                    onclick={() => props.onSetRefreshRateCap?.(120)}
+                  >
+                    120 Hz
+                  </button>
+                </div>
+              </div>
+
+              <div class="card-row">
+                <div class="row-left">
+                  <span class="tile tile-indigo"><Sparkles size={14} strokeWidth={1.9} /></span>
+                  <div class="row-text">
+                    <span class="row-title">Animations</span>
+                    <span class="row-desc">Override macOS Reduce motion inside Unskim.</span>
+                  </div>
+                </div>
+                <div class="segmented" role="group" aria-label="Animations">
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: (props.reduceMotionOverride ?? "system") === "system" }]}
+                    onclick={() => props.onSetReduceMotionOverride?.("system")}
+                  >
+                    System
+                  </button>
+                  <button
+                    type="button"
+                    class={["seg-opt", { active: (props.reduceMotionOverride ?? "system") === "reduce" }]}
+                    onclick={() => props.onSetReduceMotionOverride?.("reduce")}
+                  >
+                    Reduce
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="group-block">
             <div class="group-label">Diagnostics &amp; Reset</div>
             <div class="settings-card">
@@ -1658,6 +1904,86 @@
     border-radius: 6px;
     background: var(--reader);
     flex-shrink: 0;
+  }
+
+  .theme-picker-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+
+  .theme-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .theme-swatch-btn {
+    appearance: none;
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--reader);
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-family: var(--ui-font);
+    font-size: 12px;
+    text-align: left;
+  }
+
+  .theme-swatch-btn:hover {
+    border-color: var(--muted);
+  }
+
+  .theme-swatch-btn.active {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+
+  .theme-swatch-preview {
+    position: relative;
+    width: 24px;
+    height: 18px;
+    flex-shrink: 0;
+    border-radius: 4px;
+    border: 1px solid rgba(128, 128, 128, 0.25);
+    overflow: hidden;
+  }
+
+  .swatch-rail {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 8px;
+  }
+
+  .swatch-dot {
+    position: absolute;
+    right: 3px;
+    top: 3px;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+  }
+
+  .swatch-bar {
+    position: absolute;
+    left: 11px;
+    right: 3px;
+    bottom: 4px;
+    height: 2px;
+    border-radius: 1px;
+    opacity: 0.7;
+  }
+
+  .theme-swatch-label {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .seg-opt {

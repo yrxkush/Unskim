@@ -50,6 +50,12 @@
     fontSize?: number;
     docFontStack?: string;
     lineWidth?: LineWidth;
+    docLineHeight?: number;
+    paragraphSpacing?: number;
+    codeWordWrap?: boolean;
+    preferredDiffMode?: "auto" | "lines" | "split" | "sections";
+    editorTabSize?: 2 | 4;
+    editorWordWrap?: boolean;
     historyBackupAvailable?: boolean;
     docRenderKey?: number;
     copiedFeedback?: boolean;
@@ -134,6 +140,12 @@
     fontSize = 17,
     docFontStack = "Charter, ui-serif, Georgia, serif",
     lineWidth = 72,
+    docLineHeight = 1.6,
+    paragraphSpacing = 16,
+    codeWordWrap = true,
+    preferredDiffMode = "auto",
+    editorTabSize = 2,
+    editorWordWrap = true,
     historyBackupAvailable = true,
     docRenderKey = 0,
     copiedFeedback = false,
@@ -246,7 +258,7 @@
   let canGoBack = $derived(pane.navIndex > 0);
   let canGoForward = $derived(pane.navIndex < pane.navHistory.length - 1);
   let docCssVars = $derived(
-    `--doc-font-size: ${fontSize}px; --doc-font-family: ${docFontStack}; --doc-max-width: ${lineWidth}ch;`,
+    `--doc-font-size: ${fontSize}px; --doc-font-family: ${docFontStack}; --doc-max-width: ${lineWidth}ch; --doc-line-height: ${docLineHeight}; --doc-paragraph-gap: ${paragraphSpacing}px; --doc-code-wrap: ${codeWordWrap ? "pre-wrap" : "pre"}; --doc-code-overflow: ${codeWordWrap ? "hidden" : "auto"}; --doc-code-break: ${codeWordWrap ? "anywhere" : "normal"};`,
   );
   let diffChipCount = $derived.by(() => {
     if (!pane.diff) return "";
@@ -364,7 +376,12 @@
       : `${wordCount.toLocaleString()} ${wordCount === 1 ? "word" : "words"} · ${Math.max(1, Math.ceil(wordCount / 220))} min read`,
   );
   let activeDiffMode = $derived(
-    pane.diffViewMode ?? (paneWidth >= SPLIT_DIFF_BREAKPOINT ? "split" : "lines"),
+    pane.diffViewMode ??
+      (preferredDiffMode !== "auto"
+        ? preferredDiffMode
+        : paneWidth >= SPLIT_DIFF_BREAKPOINT
+          ? "split"
+          : "lines"),
   );
   let useSplitDiff = $derived(
     activeDiffMode === "split" &&
@@ -1378,6 +1395,8 @@
             {translucent}
             {fontSize}
             {vimMode}
+            tabSize={editorTabSize}
+            wordWrap={editorWordWrap}
             conflict={pane.editorConflict}
             saveError={pane.editorSaveError}
             previewDoc={pane.editorPreviewDoc}
@@ -2799,7 +2818,7 @@
   .doc-body {
     font-family: var(--doc-font-family, Charter, ui-serif, Georgia, serif);
     font-size: var(--doc-font-size, 17px);
-    line-height: 1.6;
+    line-height: var(--doc-line-height, 1.6);
     color: var(--text);
     overflow-wrap: anywhere;
   }
@@ -2837,7 +2856,7 @@
   .doc-body :global(blockquote),
   .doc-body :global(pre),
   .doc-body :global(table) {
-    margin: 0 0 16px;
+    margin: 0 0 var(--doc-paragraph-gap, 16px);
   }
 
   .doc-body :global(ul:has(> li > input[type="checkbox"])) {
@@ -2886,9 +2905,9 @@
     border: 1px solid var(--line);
     border-radius: 6px;
     padding: 12px 16px;
-    overflow-x: hidden;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    overflow-x: var(--doc-code-overflow, hidden);
+    white-space: var(--doc-code-wrap, pre-wrap);
+    overflow-wrap: var(--doc-code-break, anywhere);
     line-height: 1.5;
   }
 
@@ -2897,8 +2916,8 @@
     border: 0;
     padding: 0;
     font-size: 0.85em;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    white-space: var(--doc-code-wrap, pre-wrap);
+    overflow-wrap: var(--doc-code-break, anywhere);
   }
 
   .doc-body :global(table) {

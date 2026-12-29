@@ -1,4 +1,4 @@
-import { stepSpring, type Spring } from "./spring";
+import { getTargetMaxHz, stepSpring, type Spring } from "./spring";
 
 export const SPRING_KEYFRAME_DURATION_MS = 420;
 
@@ -50,7 +50,11 @@ export function buildRectFlightKeyframes(
   const radius = opts?.radiusPx ?? 8;
   const maxW = Math.max(1, from.width, to.width);
   const maxH = Math.max(1, from.height, to.height);
-  const progress = sampleSpringProgress(durationMs, response, bounce, 24);
+  const defaultSteps = Math.min(
+    60,
+    Math.max(20, Math.ceil((durationMs / 1000) * getTargetMaxHz())),
+  );
+  const progress = sampleSpringProgress(durationMs, response, bounce, defaultSteps);
 
   return progress.map((t, idx) => {
     const x = from.left + (to.left - from.left) * t;
@@ -88,7 +92,11 @@ export function buildTranslateSpringKeyframes(
   const bounce = opts?.bounce ?? 0.2;
   const fromScale = opts?.fromScale ?? 1;
   const toScale = opts?.toScale ?? 1;
-  const progress = sampleSpringProgress(durationMs, response, bounce, 20);
+  const defaultSteps = Math.min(
+    52,
+    Math.max(18, Math.ceil((durationMs / 1000) * getTargetMaxHz())),
+  );
+  const progress = sampleSpringProgress(durationMs, response, bounce, defaultSteps);
 
   return progress.map((t, idx) => {
     const x = fromX + (toX - fromX) * t;

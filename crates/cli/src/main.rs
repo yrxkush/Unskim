@@ -567,7 +567,7 @@ fn collect_markdown_files_in_dir(dir: &Path, out: &mut Vec<PathBuf>, max_seen: u
 
 fn cmd_open_dir(args: &[String]) -> Result<i32, client::ClientError> {
     let mut dir_arg: Option<String> = None;
-    let mut max_open: usize = 8;
+    let mut max_open: usize = 15;
     let mut allow_launch = true;
     let mut prov = IpcProvenance::default();
 
@@ -577,7 +577,7 @@ fn cmd_open_dir(args: &[String]) -> Result<i32, client::ClientError> {
             "--max" => {
                 i += 1;
                 let raw = require_arg(args, i, "--max")?;
-                max_open = raw.parse::<usize>().unwrap_or(8).clamp(1, 8);
+                max_open = raw.parse::<usize>().unwrap_or(15).clamp(1, 15);
             }
             "--no-launch" => allow_launch = false,
             "--agent" => {
@@ -653,7 +653,7 @@ fn cmd_open_dir(args: &[String]) -> Result<i32, client::ClientError> {
         println!("opened: {}", file.display());
     }
     if total > opened {
-        println!("note: {total} Markdown files found; opened first {opened} (pane cap = 8).");
+        println!("note: {total} Markdown files found; opened first {opened} (pane cap = 15).");
     }
     Ok(EXIT_OK)
 }

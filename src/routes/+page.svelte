@@ -47,9 +47,12 @@
     isSpringSettled,
     prefersReducedMotion,
     scheduleSpringTask,
+    setTargetMaxHz,
     stepSpring,
+    type RefreshRateCap,
     type Spring,
   } from "$lib/spring";
+  import { isDarkTheme, isThemePref, type ThemePref } from "$lib/themes";
   import {
     isNativeMenuOpen,
     showFileListMenu,
@@ -103,7 +106,6 @@
   } from "$lib/types";
 
   type ViewMode = "inbox" | "all" | number;
-  type ThemePref = "system" | "light" | "dark" | "sepia" | "high-contrast";
   type SurfaceMode = "solid" | "translucent";
   type TranslucentArea = "full" | "sidebars" | "document";
 
@@ -130,7 +132,7 @@
   const MAX_DRAWER_PROJECTS_HEIGHT = 440;
   const DEFAULT_DRAWER_PROJECTS_HEIGHT = 228;
   const NARROW_BREAKPOINT = 900;
-  const MAX_OPEN_PANES = 8;
+  const MAX_OPEN_PANES = 15;
   const UI_PREFS_KEY = "ui-prefs-v1";
   const GUIDE_SEEN_KEY = "guide-seen-v1";
   const SAFE_DATA_URI = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
@@ -156,7 +158,7 @@
   let selectedFileIds = $state<number[]>([]);
   let selectionAnchorIndex = $state<number | null>(null);
 
-  // Multi-file pane state (max 8)
+  // Multi-file pane state (max 15)
   let panes = $state<DocumentPaneState[]>([]);
   let focusedPaneId = $state<string | null>(null);
   let minimizedPaneIds = $state<string[]>([]);
@@ -242,16 +244,21 @@
   let isNarrow = $state(false);
   let theme = $state<ThemePref>("system");
   let systemIsDark = $state(false);
-  let resolvedIsDark = $derived(
-    theme === "dark" ||
-      theme === "high-contrast" ||
-      (theme === "system" && systemIsDark),
-  );
+  let resolvedIsDark = $derived(isDarkTheme(theme, systemIsDark));
   let appIconSrc = $derived(
     resolveUiAppIcon(isWindowsPlatform(), resolvedIsDark),
   );
   let vimMode = $state(false);
   let defaultView = $state<"inbox" | "all">("inbox");
+  let restoreOpenPanesPref = $state(true);
+  let refreshRateCap = $state<RefreshRateCap>(60);
+  let reduceMotionOverride = $state<"system" | "reduce">("system");
+  let docLineHeight = $state(1.6);
+  let paragraphSpacing = $state(16);
+  let codeWordWrap = $state(true);
+  let preferredDiffMode = $state<"auto" | "lines" | "split" | "sections">("auto");
+  let editorTabSize = $state<2 | 4>(2);
+  let editorWordWrap = $state(true);
   let showStatsFooter = $state(true);
   let confirmCloseMultiple = $state(true);
   let autoOpenOutline = $state(false);
@@ -803,7 +810,7 @@
         }
         if (startup.fileIds.length > 0) {
           await openBySessionFileId(startup.fileIds[startup.fileIds.length - 1]);
-        } else {
+        } else if (restoreOpenPanesPref) {
           const savedPanes = await invoke<OpenPanesState>("get_open_panes").catch(
             () => null,
           );
@@ -898,6 +905,15 @@
         drawerPinned: boolean;
         vimMode: boolean;
         defaultView: "inbox" | "all";
+        restoreOpenPanes: boolean;
+        refreshRateCap: RefreshRateCap;
+        reduceMotionOverride: "system" | "reduce";
+        docLineHeight: number;
+        paragraphSpacing: number;
+        codeWordWrap: boolean;
+        preferredDiffMode: "auto" | "lines" | "split" | "sections";
+        editorTabSize: 2 | 4;
+        editorWordWrap: boolean;
         showStatsFooter: boolean;
         confirmCloseMultiple: boolean;
         autoOpenOutline: boolean;
@@ -910,14 +926,54 @@
         realityCheckSymbols: boolean;
         groupStacks: boolean;
       }>;
-      if (
-        parsed.theme === "system" ||
-        parsed.theme === "light" ||
-        parsed.theme === "dark" ||
-        parsed.theme === "sepia" ||
-        parsed.theme === "high-contrast"
-      ) {
+      if (isThemePref(parsed.theme)) {
         theme = parsed.theme;
+      }
+      if (typeof parsed.restoreOpenPanes === "boolean") {
+        restoreOpenPanesPref = parsed.restoreOpenPanes;
+      }
+      if (parsed.refreshRateCap === 60 || parsed.refreshRateCap === 120) {
+        refreshRateCap = parsed.refreshRateCap;
+      }
+      setTargetMaxHz(refreshRateCap);
+      if (
+        parsed.reduceMotionOverride === "system" ||
+        parsed.reduceMotionOverride === "reduce"
+      ) {
+        reduceMotionOverride = parsed.reduceMotionOverride;
+      }
+      if (typeof document !== "undefined") {
+        document.documentElement.dataset.reduceMotion =
+          reduceMotionOverride === "reduce" ? "true" : "false";
+      }
+      if (
+        typeof parsed.docLineHeight === "number" &&
+        Number.isFinite(parsed.docLineHeight)
+      ) {
+        docLineHeight = Math.min(2.0, Math.max(1.3, parsed.docLineHeight));
+      }
+      if (
+        typeof parsed.paragraphSpacing === "number" &&
+        Number.isFinite(parsed.paragraphSpacing)
+      ) {
+        paragraphSpacing = Math.min(32, Math.max(6, Math.round(parsed.paragraphSpacing)));
+      }
+      if (typeof parsed.codeWordWrap === "boolean") {
+        codeWordWrap = parsed.codeWordWrap;
+      }
+      if (
+        parsed.preferredDiffMode === "auto" ||
+        parsed.preferredDiffMode === "lines" ||
+        parsed.preferredDiffMode === "split" ||
+        parsed.preferredDiffMode === "sections"
+      ) {
+        preferredDiffMode = parsed.preferredDiffMode;
+      }
+      if (parsed.editorTabSize === 2 || parsed.editorTabSize === 4) {
+        editorTabSize = parsed.editorTabSize;
+      }
+      if (typeof parsed.editorWordWrap === "boolean") {
+        editorWordWrap = parsed.editorWordWrap;
       }
       if (typeof parsed.vimMode === "boolean") {
         vimMode = parsed.vimMode;
@@ -1010,6 +1066,15 @@
           drawerPinned,
           vimMode,
           defaultView,
+          restoreOpenPanes: restoreOpenPanesPref,
+          refreshRateCap,
+          reduceMotionOverride,
+          docLineHeight,
+          paragraphSpacing,
+          codeWordWrap,
+          preferredDiffMode,
+          editorTabSize,
+          editorWordWrap,
           showStatsFooter,
           confirmCloseMultiple,
           autoOpenOutline,
@@ -1812,6 +1877,19 @@
     bgOpacity = DEFAULT_BG_OPACITY;
     vimMode = false;
     defaultView = "inbox";
+    restoreOpenPanesPref = true;
+    refreshRateCap = 60;
+    setTargetMaxHz(60);
+    reduceMotionOverride = "system";
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.reduceMotion = "false";
+    }
+    docLineHeight = 1.6;
+    paragraphSpacing = 16;
+    codeWordWrap = true;
+    preferredDiffMode = "auto";
+    editorTabSize = 2;
+    editorWordWrap = true;
     showStatsFooter = true;
     confirmCloseMultiple = true;
     autoOpenOutline = false;
@@ -4656,7 +4734,7 @@
         perfOverlayOpen = !perfOverlayOpen;
         return;
       }
-      if (!event.shiftKey && !event.altKey && key >= "1" && key <= "8") {
+      if (!event.shiftKey && !event.altKey && key >= "1" && key <= "9") {
         const idx = Number(key) - 1;
         const target = panes[idx];
         if (target && !compareOpen) {
@@ -5070,6 +5148,12 @@
     fontSize={effectivePaneFontSize(ctx.item)}
     {docFontStack}
     {lineWidth}
+    {docLineHeight}
+    {paragraphSpacing}
+    {codeWordWrap}
+    {preferredDiffMode}
+    {editorTabSize}
+    {editorWordWrap}
     historyBackupAvailable={historyStatus.enabled && historyStatus.healthy}
     {docRenderKey}
     {copiedFeedback}
@@ -6030,11 +6114,14 @@
     {autoHideSidebar}
     {showPaneNavigator}
     {defaultView}
+    restoreOpenPanes={restoreOpenPanesPref}
     {showStatsFooter}
     {confirmCloseMultiple}
     {rowDensity}
     {theme}
     isDark={resolvedIsDark}
+    {refreshRateCap}
+    {reduceMotionOverride}
     {surface}
     {effectiveSurface}
     {reduceTransparency}
@@ -6054,6 +6141,10 @@
     maxFontSize={MAX_FONT_SIZE}
     {sameTextSize}
     {lineWidth}
+    {docLineHeight}
+    {paragraphSpacing}
+    {codeWordWrap}
+    {preferredDiffMode}
     {autoOpenOutline}
     {defaultDiffView}
     {expandFrontMatter}
@@ -6064,6 +6155,8 @@
     {editorCommand}
     editors={EDITORS}
     {vimMode}
+    {editorTabSize}
+    {editorWordWrap}
     {editorDefaultPreview}
     {interactiveCheckboxes}
     {projects}
@@ -6083,10 +6176,27 @@
     onSetAutoHideSidebar={setAutoHideSidebar}
     onSetShowPaneNavigator={setShowPaneNavigator}
     onSetDefaultView={setDefaultView}
+    onSetRestoreOpenPanes={(v) => {
+      restoreOpenPanesPref = v;
+      saveUiPrefs();
+    }}
     onSetShowStatsFooter={setShowStatsFooter}
     onSetConfirmCloseMultiple={setConfirmCloseMultiple}
     onSetRowDensity={setRowDensity}
     onSetTheme={setTheme}
+    onSetRefreshRateCap={(v) => {
+      refreshRateCap = v;
+      setTargetMaxHz(v);
+      saveUiPrefs();
+    }}
+    onSetReduceMotionOverride={(v) => {
+      reduceMotionOverride = v;
+      if (typeof document !== "undefined") {
+        document.documentElement.dataset.reduceMotion =
+          v === "reduce" ? "true" : "false";
+      }
+      saveUiPrefs();
+    }}
     onSetSurface={setSurface}
     onSetTranslucentArea={setTranslucentArea}
     onSetBlurRadius={setBlurRadius}
@@ -6097,6 +6207,22 @@
     onSetFontSize={setFontSize}
     onSetSameTextSize={setSameTextSize}
     onSetLineWidth={setLineWidth}
+    onSetDocLineHeight={(v) => {
+      docLineHeight = v;
+      saveUiPrefs();
+    }}
+    onSetParagraphSpacing={(v) => {
+      paragraphSpacing = v;
+      saveUiPrefs();
+    }}
+    onSetCodeWordWrap={(v) => {
+      codeWordWrap = v;
+      saveUiPrefs();
+    }}
+    onSetPreferredDiffMode={(v) => {
+      preferredDiffMode = v;
+      saveUiPrefs();
+    }}
     onSetAutoOpenOutline={setAutoOpenOutline}
     onSetDefaultDiffView={setDefaultDiffView}
     onSetExpandFrontMatter={setExpandFrontMatter}
@@ -6106,6 +6232,14 @@
     onSetGroupStacks={setGroupStacks}
     onSetEditor={setEditor}
     onSetVimMode={setVimMode}
+    onSetEditorTabSize={(v) => {
+      editorTabSize = v;
+      saveUiPrefs();
+    }}
+    onSetEditorWordWrap={(v) => {
+      editorWordWrap = v;
+      saveUiPrefs();
+    }}
     onSetEditorDefaultPreview={setEditorDefaultPreview}
     onSetInteractiveCheckboxes={setInteractiveCheckboxes}
     onAddClaudePlans={() => void addClaudePlans()}
@@ -6359,7 +6493,7 @@
     <X size={16} strokeWidth={1.75} />
   </button>
 {/if}
-<PerfOverlay visible={perfOverlayOpen} />
+<PerfOverlay visible={perfOverlayOpen} maxHz={refreshRateCap} />
 
 <style>
   :root,
@@ -6401,6 +6535,57 @@
     color-scheme: dark;
   }
 
+  :global(html[data-theme="paper"]) {
+    --reader: #faf8f5;
+    --list: #f3f0eb;
+    --sidebar: #ece8e1;
+    --line: #dcd6cb;
+    --selected: #e5dfd4;
+    --text: #1f1d1b;
+    --muted: #615b53;
+    --accent: #1d5a96;
+    --diff-add: #e2f1e4;
+    --diff-del: #f7dfd9;
+    --diff-add-word: #c0e2c5;
+    --diff-del-word: #eab9ae;
+    --window-hairline: rgba(31, 29, 27, 0.1);
+    color-scheme: light;
+  }
+
+  :global(html[data-theme="solarized-light"]) {
+    --reader: #fdf6e3;
+    --list: #f5eedb;
+    --sidebar: #eee8d5;
+    --line: #d8d1bd;
+    --selected: #e6dfc8;
+    --text: #3b4b52;
+    --muted: #657b83;
+    --accent: #268bd2;
+    --diff-add: #e5edd3;
+    --diff-del: #f5ded4;
+    --diff-add-word: #cbdba8;
+    --diff-del-word: #eabca7;
+    --window-hairline: rgba(59, 75, 82, 0.12);
+    color-scheme: light;
+  }
+
+  :global(html[data-theme="sage"]) {
+    --reader: #f4f7f4;
+    --list: #ecf1ec;
+    --sidebar: #e4eae4;
+    --line: #cfdad0;
+    --selected: #dce5dc;
+    --text: #1d261f;
+    --muted: #526155;
+    --accent: #2e6f4e;
+    --diff-add: #dcefe0;
+    --diff-del: #f4dfdc;
+    --diff-add-word: #b5dfc0;
+    --diff-del-word: #e9bab3;
+    --window-hairline: rgba(29, 38, 31, 0.1);
+    color-scheme: light;
+  }
+
   :global(html[data-theme="sepia"]) {
     --reader: #f7f1e3;
     --list: #efe7d6;
@@ -6416,6 +6601,61 @@
     --diff-del-word: #e5b3a7;
     --window-hairline: rgba(59, 47, 30, 0.12);
     color-scheme: light;
+  }
+
+  :global(html[data-theme="nord"]) {
+    --reader: #2e3440;
+    --list: #292e39;
+    --sidebar: #242933;
+    --line: #3b4252;
+    --selected: #434c5e;
+    --text: #e5e9f0;
+    --muted: #aeb6c4;
+    --accent: #88c0d0;
+    --diff-add: #283f37;
+    --diff-del: #4a2d34;
+    --diff-add-word: #365c4f;
+    --diff-del-word: #6e3d49;
+    --window-hairline: rgba(229, 233, 240, 0.14);
+    color-scheme: dark;
+  }
+
+  :global(html[data-theme="dracula"]) {
+    --reader: #21222c;
+    --list: #1d1e26;
+    --sidebar: #191a21;
+    --line: #343746;
+    --selected: #383b4d;
+    --text: #f1f2f6;
+    --muted: #a6aac4;
+    --accent: #a78bfa;
+    --diff-add: #1f3b2e;
+    --diff-del: #482732;
+    --diff-add-word: #2f5e48;
+    --diff-del-word: #71374a;
+    --window-hairline: rgba(241, 242, 246, 0.14);
+    color-scheme: dark;
+  }
+
+  :global(html[data-theme="gruvbox-dark"]) {
+    --reader: #282828;
+    --list: #232323;
+    --sidebar: #1d2021;
+    --line: #3c3836;
+    --selected: #45403d;
+    --text: #ebdbb2;
+    --muted: #bdae93;
+    --accent: #d79921;
+    --diff-add: #323c26;
+    --diff-del: #4a2623;
+    --diff-add-word: #475734;
+    --diff-del-word: #73342f;
+    --window-hairline: rgba(235, 219, 178, 0.14);
+    color-scheme: dark;
+  }
+
+  :global(html[data-reduce-motion="true"]) {
+    --motion-duration: 0ms;
   }
 
   :global(html[data-theme="high-contrast"]) {

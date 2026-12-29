@@ -1,4 +1,5 @@
 import mermaid from "mermaid";
+import { isDarkTheme, type ThemePref } from "$lib/themes";
 
 const ALLOWED_SVG_TAGS = new Set([
   "svg",
@@ -32,15 +33,13 @@ const URL_FUNC_PATTERN = /url\(\s*([^)]*?)\s*\)/gi;
 let currentTheme: "dark" | "neutral" | null = null;
 let diagramCounter = 0;
 
-type MermaidThemeMode = "system" | "light" | "dark" | "sepia" | "high-contrast";
+type MermaidThemeMode = ThemePref;
 
 function resolveIsDark(mode: MermaidThemeMode): boolean {
-  if (mode === "dark" || mode === "high-contrast") return true;
-  if (mode === "light" || mode === "sepia") return false;
-  return (
+  const sysDark =
     typeof window !== "undefined" &&
-    window.matchMedia("(prefers-color-scheme: dark)").matches
-  );
+    window.matchMedia("(prefers-color-scheme: dark)").matches;
+  return isDarkTheme(mode, sysDark);
 }
 
 function configureMermaid(themeMode: MermaidThemeMode): void {

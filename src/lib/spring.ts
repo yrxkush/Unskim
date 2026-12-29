@@ -87,10 +87,21 @@ export function snapSpring(s: Spring, target: number): void {
 }
 
 export function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
+  if (typeof window === "undefined") return false;
+  if (document.documentElement?.dataset.reduceMotion === "true") return true;
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+// Refresh-rate cap: defaults to 60 Hz (calm, battery-friendly); switchable to 120 Hz.
+export type RefreshRateCap = 60 | 120;
+let targetMaxHz: RefreshRateCap = 60;
+
+export function setTargetMaxHz(hz: RefreshRateCap): void {
+  targetMaxHz = hz === 120 ? 120 : 60;
+}
+
+export function getTargetMaxHz(): RefreshRateCap {
+  return targetMaxHz;
 }
 
 // One shared requestAnimationFrame loop for every spring & drag auto-scroll.
@@ -101,7 +112,13 @@ let rafId: number | null = null;
 let lastNow = 0;
 
 function tickAll(nowMs: number): void {
-  const rawDt = lastNow > 0 ? (nowMs - lastNow) / 1000 : 1 / 60;
+  // 0.5 ms slack prevents exact VSync ticks (16.67 ms / 8.33 ms) from skipping frames.
+  const minFrameMs = 1000 / targetMaxHz - 0.5;
+  if (lastNow > 0 && nowMs - lastNow < minFrameMs) {
+    rafId = requestAnimationFrame(tickAll);
+    return;
+  }
+  const rawDt = lastNow > 0 ? (nowMs - lastNow) / 1000 : 1 / targetMaxHz;
   lastNow = nowMs;
   const dt = Math.min(Math.max(rawDt, 0.001), MAX_DT);
 

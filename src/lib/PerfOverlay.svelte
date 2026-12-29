@@ -3,9 +3,12 @@
 
   interface Props {
     visible: boolean;
+    maxHz?: 60 | 120;
   }
 
-  let { visible }: Props = $props();
+  let { visible, maxHz = 60 }: Props = $props();
+  let targetMs = $derived(maxHz === 120 ? 8.3 : 16.7);
+  let badMs = $derived(maxHz === 120 ? 11.0 : 20.0);
 
   let lastMs = $state(0);
   let avgMs = $state(0);
@@ -105,24 +108,24 @@
 {#if visible}
   <aside class="perf-overlay" aria-label="Frame timing overlay">
     <div class="perf-header">
-      <span class="perf-title">Frames (60Hz target 16.7ms)</span>
+      <span class="perf-title">Frames ({maxHz}Hz cap · {targetMs.toFixed(1)}ms)</span>
       <button type="button" class="perf-reset" onclick={reset}>Reset</button>
     </div>
     <div class="perf-grid">
       <span class="perf-label">last</span>
-      <span class={["perf-val", { warn: lastMs > 16.7, bad: lastMs > 20 }]}>
+      <span class={["perf-val", { warn: lastMs > targetMs, bad: lastMs > badMs }]}>
         {lastMs.toFixed(1)} ms
       </span>
       <span class="perf-label">avg</span>
-      <span class={["perf-val", { warn: avgMs > 16.7, bad: avgMs > 20 }]}>
+      <span class={["perf-val", { warn: avgMs > targetMs, bad: avgMs > badMs }]}>
         {avgMs.toFixed(1)} ms
       </span>
       <span class="perf-label">p95</span>
-      <span class={["perf-val", { warn: p95Ms > 16.7, bad: p95Ms > 20 }]}>
+      <span class={["perf-val", { warn: p95Ms > targetMs, bad: p95Ms > badMs }]}>
         {p95Ms.toFixed(1)} ms
       </span>
       <span class="perf-label">max</span>
-      <span class={["perf-val", { warn: maxMs > 16.7, bad: maxMs > 20 }]}>
+      <span class={["perf-val", { warn: maxMs > targetMs, bad: maxMs > badMs }]}>
         {maxMs.toFixed(1)} ms
       </span>
       <span class="perf-label">&gt;16.7ms</span>

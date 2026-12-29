@@ -21,10 +21,9 @@ export function motionEase(t: number): number {
 }
 
 export function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
+  if (typeof window === "undefined") return false;
+  if (document.documentElement?.dataset.reduceMotion === "true") return true;
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
 export function motionDuration(): number {

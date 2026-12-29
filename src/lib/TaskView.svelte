@@ -51,7 +51,9 @@
     onCloseView,
   }: Props = $props();
 
-  let cols = $derived(panes.length <= 4 ? 2 : panes.length <= 6 ? 3 : 4);
+  let cols = $derived(
+    panes.length <= 4 ? 2 : panes.length <= 9 ? 3 : panes.length <= 12 ? 4 : 5,
+  );
   let rows = $derived(Math.max(1, Math.ceil(panes.length / cols)));
 
   let selectedIndex = $state(0);

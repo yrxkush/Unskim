@@ -11,7 +11,7 @@
     type DecorationSet,
   } from "@codemirror/view";
   import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-  import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+  import { HighlightStyle, indentUnit, syntaxHighlighting } from "@codemirror/language";
   import { markdown } from "@codemirror/lang-markdown";
   import { tags } from "@lezer/highlight";
   import Columns2 from "@lucide/svelte/icons/columns-2";
@@ -29,6 +29,8 @@
     translucent?: boolean;
     fontSize?: number;
     vimMode?: boolean;
+    tabSize?: 2 | 4;
+    wordWrap?: boolean;
     conflict: { diskHash: string; diskContent: string | null } | null;
     saveError: string | null;
     previewDoc: RenderedDocument | null;
@@ -52,6 +54,8 @@
     translucent = false,
     fontSize = 17,
     vimMode = false,
+    tabSize = 2,
+    wordWrap = true,
     conflict,
     saveError,
     previewDoc,
@@ -80,7 +84,11 @@
   const readOnlyCompartment = new Compartment();
   const fontSizeCompartment = new Compartment();
   const vimCompartment = new Compartment();
+  const wrapCompartment = new Compartment();
+  const tabCompartment = new Compartment();
   let lastAppliedVim = false;
+  let lastAppliedWrap = true;
+  let lastAppliedTabSize: 2 | 4 = 2;
   let vimLoadToken = 0;
   let applyingExternalReset = false;
   let lastSourceKey = "";
@@ -291,6 +299,8 @@
     lastSourceKey = sourceKey(fileName, source);
     lastReadOnly = source.readOnly;
     lastAppliedFontSize = fontSize;
+    lastAppliedWrap = wordWrap;
+    lastAppliedTabSize = tabSize === 4 ? 4 : 2;
     reportDirty(false);
 
     const state = EditorState.create({
@@ -302,7 +312,11 @@
         highlightActiveLine(),
         history(),
         markdown(),
-        EditorView.lineWrapping,
+        wrapCompartment.of(wordWrap ? EditorView.lineWrapping : []),
+        tabCompartment.of([
+          EditorState.tabSize.of(tabSize),
+          indentUnit.of(" ".repeat(tabSize)),
+        ]),
         jumpHighlightField,
         calmTheme,
         fontSizeCompartment.of(fontSizeTheme(fontSize)),
@@ -434,6 +448,29 @@
         view.dispatch({ effects: vimCompartment.reconfigure(vim()) });
       })
       .catch(() => {});
+  });
+
+  $effect(() => {
+    const nextWrap = wordWrap;
+    if (!view || nextWrap === lastAppliedWrap) return;
+    lastAppliedWrap = nextWrap;
+    view.dispatch({
+      effects: wrapCompartment.reconfigure(
+        nextWrap ? EditorView.lineWrapping : [],
+      ),
+    });
+  });
+
+  $effect(() => {
+    const nextTab: 2 | 4 = tabSize === 4 ? 4 : 2;
+    if (!view || nextTab === lastAppliedTabSize) return;
+    lastAppliedTabSize = nextTab;
+    view.dispatch({
+      effects: tabCompartment.reconfigure([
+        EditorState.tabSize.of(nextTab),
+        indentUnit.of(" ".repeat(nextTab)),
+      ]),
+    });
   });
 
   $effect(() => {
