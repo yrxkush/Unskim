@@ -71,15 +71,6 @@ jobs:
           }
           $exe | Select-Object Name, Length
 
-      - name: Upload Windows .exe Installer
-        uses: actions/upload-artifact@v4
-        with:
-          name: Unskim-Windows-Setup-exe
-          path: |
-            target/release/bundle/nsis/*-setup.exe
-            target/release/unskim.exe
-          if-no-files-found: error
-
       - name: Publish direct .exe download to GitHub Releases
         if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
         shell: pwsh
@@ -103,6 +94,9 @@ jobs:
             gh release view $tag --json tagName > $null 2>&1
             if ($LASTEXITCODE -ne 0) {
               gh release create $tag $exe.FullName $stableExe --title "Unskim $tag" --generate-notes
+              if ($LASTEXITCODE -ne 0) {
+                gh release upload $tag $exe.FullName $stableExe --clobber
+              }
             } else {
               gh release upload $tag $exe.FullName $stableExe --clobber
             }

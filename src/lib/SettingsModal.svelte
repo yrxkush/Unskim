@@ -1690,18 +1690,13 @@
                   <div class="row-text">
                     <span class="row-title">Report bugs &amp; glitches</span>
                     <span class="row-desc">
-                      Placeholder link — support website URL will be added here later.
+                      Open an issue on GitHub Issues to report bugs, crashes, or glitches.
                     </span>
                   </div>
                 </div>
-                <a
-                  href="#support-placeholder"
-                  class="about-placeholder-link"
-                  aria-disabled="true"
-                  onclick={(e) => e.preventDefault()}
-                >
-                  support.example.com/unskim
-                </a>
+                <span class="about-placeholder-link" style="user-select: text;">
+                  github.com/yrxkush/Unskim/issues
+                </span>
               </div>
             </div>
           </div>

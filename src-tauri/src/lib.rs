@@ -5350,4 +5350,38 @@ mod tests {
         assert!(html.contains("<details class=\"props\">"));
         assert!(!html.to_ascii_lowercase().contains("<script"));
     }
+
+    #[test]
+    fn default_capability_allows_window_controls_and_blocks_fs_and_shell() {
+        let raw = include_str!("../capabilities/default.json");
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let perms: Vec<&str> = parsed["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+
+        for required in [
+            "core:default",
+            "core:window:allow-start-dragging",
+            "core:window:allow-minimize",
+            "core:window:allow-maximize",
+            "core:window:allow-unmaximize",
+            "core:window:allow-toggle-maximize",
+            "core:window:allow-close",
+        ] {
+            assert!(
+                perms.contains(&required),
+                "missing required permission in capabilities/default.json: {required}"
+            );
+        }
+
+        for perm in &perms {
+            assert!(
+                !perm.starts_with("fs:") && !perm.starts_with("shell:"),
+                "forbidden plugin permission in capabilities/default.json: {perm}"
+            );
+        }
+    }
 }

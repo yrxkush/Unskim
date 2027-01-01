@@ -55,7 +55,7 @@ export class VelocityTracker {
   }
 }
 
-/** Critically/under-damped spring integrator matching docs/motion-spec.md Rule 3. */
+/** Critically/under-damped spring integrator with fixed substeps for stable motion. */
 export function stepSpring(
   s: Spring,
   target: number,

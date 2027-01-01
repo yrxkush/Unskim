@@ -16,6 +16,8 @@
   import X from "@lucide/svelte/icons/x";
   import TiledStrip from "$lib/TiledStrip.svelte";
   import ToolbarToggle from "$lib/ToolbarToggle.svelte";
+  import WindowControls from "$lib/WindowControls.svelte";
+  import { IS_WINDOWS } from "$lib/platform";
   import type {
     CompareCardData,
     CompareLineCell,
@@ -700,7 +702,10 @@
 
 <div class="compare-root" role="region" aria-label="Compare versions">
   <!-- Single 52px top bar: Same width, Scroll sync, change arrows, Back -->
-  <header class="compare-topbar" data-tauri-drag-region>
+  <header
+    class={["compare-topbar", { "win-controls-bar": IS_WINDOWS }]}
+    data-tauri-drag-region
+  >
     <div class="topbar-controls">
       <ToolbarToggle
         label="Same width"
@@ -765,6 +770,10 @@
     >
       Back
     </button>
+
+    {#if IS_WINDOWS}
+      <WindowControls />
+    {/if}
   </header>
 
   {#if banner}
@@ -1318,6 +1327,10 @@
     padding: 0 16px 0 84px;
     background: var(--sidebar);
     border-bottom: 1px solid var(--line);
+  }
+
+  .compare-topbar.win-controls-bar {
+    padding-left: 16px;
   }
 
   .topbar-controls {

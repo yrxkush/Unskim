@@ -7659,6 +7659,7 @@
   .reader-actions {
     display: flex;
     align-items: center;
+    align-self: stretch;
     gap: 8px;
     flex-shrink: 0;
   }
