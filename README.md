@@ -4,6 +4,14 @@ A quiet macOS and Windows desktop inbox for Markdown files written by coding age
 
 Pick your project folders once. Files stay right where they are — Unskim never writes, moves, or deletes anything inside a watched folder unless you explicitly press Save or confirm Restore — and new or changed Markdown shows up in one keyboard-driven inbox with exact diffs since your last read.
 
+![Unskim split view in the Nord theme with three Markdown files open side by side](assets/split-view-nord.webp)
+
+## Screenshots
+
+| Paper theme — 3 files open side by side | Side-by-side version compare |
+| --- | --- |
+| ![Unskim split view in the Paper light theme](assets/split-view-paper.webp) | ![Unskim comparing multiple versions side by side](assets/compare-versions.webp) |
+
 ## Download
 
 Direct installer downloads — no `.zip` files and no GitHub sign-in required:
